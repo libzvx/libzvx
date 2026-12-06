@@ -1,0 +1,134 @@
+{
+  "clips": {
+    "ball": {
+      "width": 320,
+      "height": 240,
+      "frames": 60,
+      "raw_bytes": 13824000,
+      "raw_sha256": "8d48d6637fd41f55880e5a9bd1b50d9bd6f988951914301c0802af26597b1892",
+      "codecs": {
+        "zvx": {
+          "size_bytes": 306066,
+          "pct_of_raw": 2.2140190972222222,
+          "encode_s": [
+            1.2311346559999947,
+            1.2640934999999445,
+            1.2402842080009577
+          ],
+          "encode_s_median": 1.2402842080009577,
+          "decode_s": [
+            0.2631880680000904,
+            0.2967759949988249,
+            0.33672369299893035
+          ],
+          "decode_s_median": 0.2967759949988249,
+          "bit_exact": true
+        },
+        "ffv1": {
+          "size_bytes": 2091069,
+          "pct_of_raw": 15.1263671875,
+          "encode_s": [
+            0.33639318799941975,
+            0.2776765910002723,
+            0.31947105700055545
+          ],
+          "encode_s_median": 0.31947105700055545,
+          "decode_s": [
+            0.32825334900007874,
+            0.30828957999983686,
+            0.31442007800069405
+          ],
+          "decode_s_median": 0.31442007800069405,
+          "bit_exact": true
+        }
+      }
+    },
+    "pan": {
+      "width": 1280,
+      "height": 720,
+      "frames": 30,
+      "raw_bytes": 82944000,
+      "raw_sha256": "27eb8eb06dab4e306037543bc2ba0a60a8673fe5f649a637d2d2b3ff6189438d",
+      "codecs": {
+        "zvx": {
+          "size_bytes": 587395,
+          "pct_of_raw": 0.7081826292438271,
+          "encode_s": [
+            8.77246664300037,
+            8.575332677000915,
+            8.602494232998652
+          ],
+          "encode_s_median": 8.602494232998652,
+          "decode_s": [
+            1.1545327870007895,
+            1.2054168840004422,
+            1.2712779279991082
+          ],
+          "decode_s_median": 1.2054168840004422,
+          "bit_exact": true
+        },
+        "ffv1": {
+          "size_bytes": 6300313,
+          "pct_of_raw": 7.595863474151234,
+          "encode_s": [
+            1.1915659470014361,
+            0.9888260789994092,
+            1.026302995000151
+          ],
+          "encode_s_median": 1.026302995000151,
+          "decode_s": [
+            0.9272219260001293,
+            0.9637189029999718,
+            0.8217692090001947
+          ],
+          "decode_s_median": 0.9272219260001293,
+          "bit_exact": true
+        }
+      }
+    },
+    "noise": {
+      "width": 320,
+      "height": 240,
+      "frames": 30,
+      "raw_bytes": 6912000,
+      "raw_sha256": "dba915f95a57abdb438d876d3d23d5dc01489820d6e87df3d97134dc382a38e2",
+      "codecs": {
+        "zvx": {
+          "size_bytes": 6941195,
+          "pct_of_raw": 100.42238136574075,
+          "encode_s": [
+            0.8472957840003801,
+            0.8143839910007955,
+            0.853592571000263
+          ],
+          "encode_s_median": 0.8472957840003801,
+          "decode_s": [
+            0.05285021400050027,
+            0.06478519100164704,
+            0.10515674400085118
+          ],
+          "decode_s_median": 0.06478519100164704,
+          "bit_exact": true
+        },
+        "ffv1": {
+          "size_bytes": 7669607,
+          "pct_of_raw": 110.9607494212963,
+          "encode_s": [
+            0.37704215600024327,
+            0.31057066900029895,
+            0.3089847009996447
+          ],
+          "encode_s_median": 0.31057066900029895,
+          "decode_s": [
+            0.2954396719997021,
+            0.3086888280013227,
+            0.28804900599971006
+          ],
+          "decode_s_median": 0.2954396719997021,
+          "bit_exact": true
+        }
+      }
+    }
+  },
+  "reading": "Measured on this VM, on ball ZVX is 0.15x the size of FFV1 (2.2% vs 15.1% of raw); on pan ZVX is 0.09x the size of FFV1 (0.7% vs 7.6% of raw); on noise ZVX is 0.91x the size of FFV1 (100.4% vs 111.0% of raw). On pure noise ZVX stores essentially the raw frame (raw fallback, as designed \u2014 incompressible data cannot be compressed losslessly), so it neither wins nor loses there; FFV1 behaves the same way. ZVX's win on smooth synthetic content comes from its inter prediction and rANS coding, but these are clean synthetic clips \u2014 real camera footage with sensor noise and fine texture will compress worse for every codec here, so the gap should be re-checked on real footage before any claim is made."
+}

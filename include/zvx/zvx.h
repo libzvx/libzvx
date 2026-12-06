@@ -11,7 +11,7 @@ extern "C" {
 #endif
 
 #define ZVX_VERSION_MAJOR 0
-#define ZVX_VERSION_MINOR 4
+#define ZVX_VERSION_MINOR 5
 #define ZVX_VERSION_PATCH 0
 
 /* Magic bytes at the start of every .zvx file: "ZVX1" */
@@ -78,7 +78,7 @@ typedef struct {
 typedef struct zvx_encoder zvx_encoder;
 typedef struct zvx_decoder zvx_decoder;
 
-/* Library version as "0.4.0". */
+/* Library version as "0.5.0". */
 const char *zvx_version_string(void);
 
 /* --- Encoder (v0.4: HDR bit depths, alpha, inter, tiles, rANS) --- */

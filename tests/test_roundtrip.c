@@ -1069,8 +1069,15 @@ int main(void)
     uint16_t *r, *g, *b;
     size_t coded_flat, coded_grad, coded_noise;
 
-    CHECK(strcmp(zvx_version_string(), "0.4.0") == 0,
-          "version string is 0.4.0");
+    /* Version string must match the ZVX_VERSION_* macros in zvx.h. */
+    {
+        char expect[16];
+        snprintf(expect, sizeof(expect), "%d.%d.%d",
+                 ZVX_VERSION_MAJOR, ZVX_VERSION_MINOR,
+                 ZVX_VERSION_PATCH);
+        CHECK(strcmp(zvx_version_string(), expect) == 0,
+              "version string matches header macros");
+    }
     CHECK(zvx_check_magic(good, 4) == ZVX_OK, "good magic accepted");
     CHECK(zvx_check_magic(bad, 4) == ZVX_ERR_BAD_MAGIC,
           "bad magic rejected");

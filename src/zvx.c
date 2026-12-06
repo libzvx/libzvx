@@ -39,7 +39,14 @@
 
 const char *zvx_version_string(void)
 {
-    return "0.4.0";
+    /* Built from the ZVX_VERSION_* macros in zvx.h, so the string
+     * can never drift from the header version again. */
+    static char buf[16];
+    if (buf[0] == '\0')
+        snprintf(buf, sizeof(buf), "%d.%d.%d",
+                 ZVX_VERSION_MAJOR, ZVX_VERSION_MINOR,
+                 ZVX_VERSION_PATCH);
+    return buf;
 }
 
 int zvx_check_magic(const uint8_t *data, size_t len)

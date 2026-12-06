@@ -1,17 +1,19 @@
 # ZVX — Zero-loss Video eXtended
 
-## Specification v0.4 (DRAFT)
+## Specification v0.5 (DRAFT)
 
 - **Format name:** ZVX — *Zero-loss Video eXtended*
 - **File extension:** `.zvx`
 - **MIME type:** `video/x-zvx` (proposed)
 - **Magic bytes:** `ZVX1` (`0x5A 0x56 0x58 0x31`) at offset 0
-- **License:** MIT (proposed, royalty-free, patent-free goal)
+- **License:** MIT (see LICENSE)
 - **Status:** DRAFT — open questions marked with [?]. Container v3
-  and the v0.4 codec below are implemented in libzvx 0.4.0.
+  and the v0.5 codec below are implemented in libzvx 0.5.0.
   Container v1 (v0.2) and v2 (v0.3) files still decode; the v1
   payload format is documented in the v0.2 spec for reference,
-  the v2 payload in §3.3/§4.4 below.
+  the v2 payload in §3.3/§4.4 below. v0.5 adds no container
+  changes: benchmarks vs FFV1, a demo clip, release polish and
+  the MIT license file (see BENCHMARKS.md).
 
 ## 1. Goals
 
@@ -264,6 +266,9 @@ u32 tile_w, u32 tile_h, u8 tile_flags, then pixel data
 - Reference test clips: synthetic (gradients, noise, text, flat
   colors) + real footage, SD through 4K.
 - Benchmarks vs FFV1 and H.264 lossless: file size + encode/decode time.
+  Measured by `bench/run_bench.py` on deterministic synthetic clips
+  (see BENCHMARKS.md); a smoke version runs in `ctest` when ffmpeg
+  is available.
 
 ## 8. Roadmap
 
@@ -274,7 +279,10 @@ u32 tile_w, u32 tile_h, u8 tile_flags, then pixel data
    Done (libzvx 0.3.0).
 4. **v0.4** — Index/seeking, chapters, HDR + alpha.
    Done (libzvx 0.4.0).
-5. **v1.0** — Public release on GitHub, demo clips, README, benchmarks.
+5. **v0.5** — Benchmarks vs FFV1, demo clip, release polish, MIT
+   license file. Done (libzvx 0.5.0).
+6. **v0.6** — Next incremental release; scope set by the next cycle
+   run (candidates: §9 open questions).
 
 ## 9. Open questions [?]
 

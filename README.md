@@ -6,11 +6,12 @@ decode, and a complete container (video + audio + chapters + metadata).
 
 - **Extension:** `.zvx`
 - **Magic bytes:** `ZVX1`
-- **License:** MIT (proposed)
+- **License:** MIT (see [LICENSE](LICENSE))
 - **Language:** C11, no dependencies
-- **Status:** v0.4 — working codec with inter prediction, rANS
+- **Status:** v0.5 — working codec with inter prediction, rANS
   entropy coding, tiled multithreaded decode, seek index, chapters,
-  HDR bit depths (10/12/16-bit) and alpha. Encode → decode
+  HDR bit depths (10/12/16-bit) and alpha, plus measured benchmarks
+  against FFV1 and a demo clip. Encode → decode
   round-trips are bit-exact, verified by tests.
 
 ## What is ZVX?
@@ -49,6 +50,50 @@ Files written by v0.2 and v0.3 still decode bit-exact. Verified by
 `ctest` (rANS unit tests, library round-trips, HDR/alpha sequences,
 v1/v2 compatibility, container v2/v3 I/O, CLI end-to-end with PCM
 audio, chapters and seeking).
+
+## v0.5 results
+
+Benchmarks vs FFV1, measured on this VM (ffmpeg 8.1.2, median of 3
+runs, all decodes verified bit-exact) — full method in
+[BENCHMARKS.md](BENCHMARKS.md):
+
+| Clip | ZVX | FFV1 | ZVX vs FFV1 |
+|------|-----|------|-------------|
+| ball 320x240x60 (13.18 MiB raw) | 298.9 KiB (2.21%) | 1.99 MiB (15.13%) | **0.15x** |
+| pan 1280x720x30 (79.10 MiB raw) | 573.6 KiB (0.71%) | 6.01 MiB (7.60%) | **0.09x** |
+| noise 320x240x30 (6.59 MiB raw) | 6.62 MiB (100.42%) | 7.31 MiB (110.96%) | 0.91x |
+
+On smooth synthetic content ZVX files are 7–11x smaller than FFV1
+(inter prediction + rANS); on pure noise both store essentially raw
+data. The trade-off is encode speed: ZVX encodes the 720p clip in
+8.6 s vs FFV1's 1.0 s (single-threaded encode — the next thing to
+fix). Decode is comparable (1.21 s vs 0.93 s). These are clean
+synthetic clips; real camera footage will compress worse for every
+codec, so the gap needs re-checking on real footage.
+
+## Benchmarks
+
+Measured against FFV1 (via ffmpeg) on deterministic synthetic clips;
+full method and numbers in [BENCHMARKS.md](BENCHMARKS.md). Reproduce
+them with:
+
+```sh
+python3 bench/run_bench.py
+```
+
+## Demo clip
+
+`demo/gradient-ball.zvx` — a 320x240, 30-frame clip (gradient + moving
+ball) encoded with ZVX. Decode it back to raw video and play it:
+
+```sh
+./build/zvxdec -o demo-out.raw demo/gradient-ball.zvx
+ffmpeg -f rawvideo -pix_fmt rgb24 -s 320x240 -r 30 -i demo-out.raw \
+       -c:v libx264 -pix_fmt yuv420p demo.mp4
+```
+
+Regenerate the clip with `python3 bench/gen_clip.py ball demo.raw`
+(see `bench/`).
 
 ## Building
 
@@ -100,7 +145,10 @@ zvxdec --seek 7 -o frame7.raw clip.zvx
 2. **v0.2** — prototype: intra-only codec, PCM audio, round-trip tests (done)
 3. **v0.3** — inter prediction + rANS + tiles (multithreaded decode) (done)
 4. **v0.4** — index/seeking, chapters, HDR + alpha (done)
-5. **v1.0** — public release, demo clips, benchmarks vs FFV1
+5. **v0.5** — benchmarks vs FFV1, demo clips, release polish, MIT
+   license file (done)
+6. **v0.6** — next incremental release (scope set by the next cycle
+   run; candidates in SPEC §9)
 
 ## Contributing
 
