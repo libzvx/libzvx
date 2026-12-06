@@ -1,9 +1,10 @@
-/* zvxinfo - print the header and frame table of a .zvx file (v0.2). */
+/* zvxinfo - print the header and frame table of a .zvx file (v0.4). */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "zvx/zvx.h"
+#include "../src/index.h"
 
 static const char *color_name(zvx_color_format c)
 {
@@ -43,6 +44,11 @@ int main(int argc, char **argv)
     int has_audio = 0, version = 2, r;
     size_t video_frames = 0, audio_frames = 0, video_bytes = 0,
            audio_bytes = 0, keyframes = 0, predicted = 0;
+    long frames_end = -1;
+    zvx_index_entry *index_entries = NULL;
+    zvx_chapter *index_chapters = NULL;
+    size_t index_count = 0, index_nchapters = 0, i;
+    int index_rc;
 
     if (argc < 2 || strcmp(argv[1], "--version") == 0) {
         printf("zvxinfo %s (libzvx %s)\n",
@@ -57,6 +63,14 @@ int main(int argc, char **argv)
     f = fopen(argv[1], "rb");
     if (f == NULL) {
         fprintf(stderr, "zvxinfo: cannot open %s\n", argv[1]);
+        return 1;
+    }
+    /* Where the frame data ends (start of the index trailer), or -1
+     * when the file has no index. The file position is restored. */
+    frames_end = zvx_index_frames_end(f);
+    if (fseek(f, 0, SEEK_SET) != 0) {
+        fprintf(stderr, "zvxinfo: cannot read %s\n", argv[1]);
+        fclose(f);
         return 1;
     }
     r = zvx_read_header_ex(f, &vi, &ai, &has_audio, &version);
@@ -85,6 +99,9 @@ int main(int argc, char **argv)
         uint8_t *payload = NULL;
         size_t payload_len = 0;
 
+        /* Stop at the index trailer instead of parsing its bytes. */
+        if (frames_end >= 0 && ftell(f) >= frames_end)
+            break;
         r = zvx_read_frame(f, &type, &frame_no, &payload, &payload_len);
         if (r == ZVX_ERR_EOF)
             break;
@@ -110,11 +127,37 @@ int main(int argc, char **argv)
         }
         free(payload);
     }
-    fclose(f);
+
+    index_rc = zvx_read_index(f, &index_entries, &index_count,
+                              &index_chapters, &index_nchapters);
 
     printf("frames: %zu video (%zu keyframes, %zu predicted, "
            "%zu bytes coded), %zu audio (%zu bytes)\n",
            video_frames, keyframes, predicted, video_bytes,
            audio_frames, audio_bytes);
+    if (index_rc == 0) {
+        size_t i, kkeys = 0;
+        for (i = 0; i < index_nchapters; i++)
+            printf("chapter %u: %s\n", index_chapters[i].start_frame,
+                   index_chapters[i].title);
+        for (i = 0; i < index_count; i++) {
+            if (index_entries[i].type == 'V' &&
+                index_entries[i].keyframe != 0)
+                kkeys++;
+        }
+        printf("index: %zu entries, %zu keyframes\n", index_count,
+               kkeys);
+    } else if (index_rc == 1) {
+        printf("index: none\n");
+    } else {
+        fprintf(stderr, "zvxinfo: corrupt index\n");
+        fclose(f);
+        return 1;
+    }
+    for (i = 0; i < index_nchapters; i++)
+        free(index_chapters[i].title);
+    free(index_chapters);
+    free(index_entries);
+    fclose(f);
     return 0;
 }

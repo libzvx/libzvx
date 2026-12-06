@@ -81,3 +81,47 @@ fi
 "$ZVXINFO" "$TMP/move.zvx" | grep -q "1 keyframes, 11 predicted"
 "$ZVXINFO" "$TMP/move-intra.zvx" | grep -q "12 keyframes, 0 predicted"
 echo "cli inter ok: inter $inter_size bytes vs intra-only $intra_size bytes"
+
+# Chapters + seek index (v0.4): encode with chapters, check zvxinfo,
+# then seek to a middle frame and compare it against the source.
+"$ZVXENC" -w 64 -h 48 -r 30 --chapter 0:Intro --chapter 6:Chase \
+    -o "$TMP/chap.zvx" "$TMP/move.raw"
+"$ZVXINFO" "$TMP/chap.zvx" | grep -q "chapter 0: Intro"
+"$ZVXINFO" "$TMP/chap.zvx" | grep -q "chapter 6: Chase"
+"$ZVXINFO" "$TMP/chap.zvx" | grep -q "index: 12 entries, 1 keyframes"
+"$ZVXDEC" --seek 7 -o "$TMP/seek7.raw" "$TMP/chap.zvx"
+python3 - "$TMP/move.raw" "$TMP/seek7.raw" <<'PYEOF'
+import sys
+w, h = 64, 48
+fb = w * h * 3
+with open(sys.argv[1], "rb") as f:
+    f.seek(7 * fb)
+    frame7 = f.read(fb)
+with open(sys.argv[2], "rb") as f:
+    got = f.read()
+assert got == frame7, "seek frame 7 mismatch"
+PYEOF
+echo "cli chapters/seek ok: chapters listed, --seek 7 bit-exact"
+
+# HDR + alpha (v0.4): 10-bit RGBA clip, encode and decode bit-exact.
+python3 - "$TMP/hdr.raw" <<'PYEOF'
+import sys
+w, h, frames = 64, 48, 6
+with open(sys.argv[1], "wb") as f:
+    for n in range(frames):
+        for y in range(h):
+            for x in range(w):
+                r = ((x + n * 2) % w) * 1023 // (w - 1)
+                g = ((x + y) * 1023) // (w + h - 2)
+                b = 1023 - r
+                a = 1023 if not (w // 3 < x < 2 * w // 3 and h // 3 < y < 2 * h // 3) else 0
+                for v in (r, g, b, a):
+                    f.write(v.to_bytes(2, "little"))
+PYEOF
+"$ZVXENC" -w 64 -h 48 -r 30 --depth 10 --alpha -o "$TMP/hdr.zvx" "$TMP/hdr.raw"
+"$ZVXINFO" "$TMP/hdr.zvx" | grep -q "10-bit"
+"$ZVXINFO" "$TMP/hdr.zvx" | grep -q "alpha"
+"$ZVXINFO" "$TMP/hdr.zvx" | grep -q "container v3"
+"$ZVXDEC" -o "$TMP/hdr-out.raw" "$TMP/hdr.zvx"
+cmp "$TMP/hdr.raw" "$TMP/hdr-out.raw"
+echo "cli HDR+alpha ok: 10-bit RGBA round-trip bit-exact"

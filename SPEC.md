@@ -1,16 +1,17 @@
 # ZVX — Zero-loss Video eXtended
 
-## Specification v0.3 (DRAFT)
+## Specification v0.4 (DRAFT)
 
 - **Format name:** ZVX — *Zero-loss Video eXtended*
 - **File extension:** `.zvx`
 - **MIME type:** `video/x-zvx` (proposed)
 - **Magic bytes:** `ZVX1` (`0x5A 0x56 0x58 0x31`) at offset 0
 - **License:** MIT (proposed, royalty-free, patent-free goal)
-- **Status:** DRAFT — open questions marked with [?]. Container v2
-  and the v0.3 codec below are implemented in libzvx 0.3.0.
-  Container v1 files (written by v0.2) still decode; the v1
-  payload format is documented in the v0.2 spec for reference.
+- **Status:** DRAFT — open questions marked with [?]. Container v3
+  and the v0.4 codec below are implemented in libzvx 0.4.0.
+  Container v1 (v0.2) and v2 (v0.3) files still decode; the v1
+  payload format is documented in the v0.2 spec for reference,
+  the v2 payload in §3.3/§4.4 below.
 
 ## 1. Goals
 
@@ -41,18 +42,18 @@ All integers are little-endian. A `.zvx` file is:
 ```
 [ File Header (8 bytes) ] [ Video Descriptor (24 bytes) ]
 [ Audio Descriptor (8 bytes, only if the audio flag is set) ]
-[ Frame ... ] [ Index ] [ Metadata ]
+[ Frame ... ] [ Metadata (only if chapters exist) ] [ Index ] [ Footer ]
 ```
 
-The index and metadata sections are defined in §3.4/§3.5 and land
-in v0.4; v0.2 files end after the last frame.
+The index and metadata sections are defined in §3.4/§3.5; v0.2
+and v0.3 files end after the last frame (no trailer).
 
 ### 3.1 File header (8 bytes, fixed size)
 
 | Field | Size | Value |
 |---|---|---|
 | magic | 4 bytes | `ZVX1` |
-| version | 1 byte | `2` (files written by v0.3; `1` for v0.2 files) |
+| version | 1 byte | `3` (files written by v0.4 when the stream needs HDR or alpha; `2` for 8-bit RGB files, `1` for v0.2 files) |
 | flags | 1 byte | bit 0: has audio, bit 1: has alpha, bit 2: has index |
 | header size | 2 bytes | `8` |
 
@@ -93,30 +94,77 @@ Each frame starts with a 12-byte header:
 | payload_len | u32 |
 | reserved | u16 (0) |
 
-- Video payload (v2): `u32 width, u32 height, u8 flags`
-  (bit 0: predicted frame), then motion data for predicted
-  frames (one byte per 16x16 block: 0 intra, 1 inter; inter
-  blocks add two zigzag LEB128 varints, the motion vector in
-  half-pel units), then tiles in raster order, each prefixed
-  with its `u32` length. Tile layout is defined in §4.4.
-- Audio payload: raw PCM bytes. In v0.3 the whole audio track is
+- Video payload (v3, container version 3): `u32 width, u32 height,
+  u8 flags` (bit 0: predicted frame), `u8 bit_depth, u8 has_alpha,
+  u8 reserved`, then motion data for predicted frames (one byte
+  per 16x16 block: 0 intra, 1 inter; inter blocks add two zigzag
+  LEB128 varints, the motion vector in half-pel units), then tiles
+  in raster order, each prefixed with its `u32` length. Tile layout
+  is defined in §4.4.
+- Video payload (v2, container version 2): the same, without the
+  `bit_depth` / `has_alpha` / `reserved` bytes (9-byte payload
+  header instead of 12); always 8-bit RGB.
+- Audio payload: raw PCM bytes. In v0.4 the whole audio track is
   stored as a single audio frame after the video frames.
 
 ### 3.4 Index
 
-Optional but recommended: a table of byte offsets for every Nth frame
-(default every 30 frames) so players can seek without scanning the file.
+The file ends with an index and a 16-byte footer, written by the
+encoder after the last frame (v0.4 and later). The full trailer
+layout is:
+
+```
+[ Frame ... ] [ Metadata (only if chapters exist) ] [ Index ] [ Footer ]
+```
+
+Footer (16 bytes, the last bytes of the file):
+
+| Field | Size | Value |
+|---|---|---|
+| magic | 4 bytes | `ZVXI` |
+| index_offset | u32 | absolute file offset of the index |
+| index_count | u32 | number of index entries |
+| metadata_offset | u32 | absolute file offset of the metadata, or 0 when there are no chapters |
+
+Index (at index_offset): `u32 count`, then `count` entries of
+20 bytes each:
+
+| Field | Size |
+|---|---|
+| frame_no | u32 |
+| offset | u64 (absolute offset of the frame's 12-byte frame header) |
+| payload_len | u32 |
+| type | u8 (`V` = 0x56 video, `A` = 0x41 audio) |
+| keyframe | u8 (1 or 0; audio frames are 0) |
+| reserved | u16 (0) |
+
+A player seeks by reading the footer, loading the index, finding
+the last video keyframe at or before the wanted frame, and decoding
+forward from there. A file without the `ZVXI` footer has no index
+(older files); that is not an error. Readers must validate the
+offsets and counts (index_count <= 10,000,000, every entry must
+point at a frame inside the file); anything implausible is corrupt.
 
 ### 3.5 Metadata
 
-Key/value text (UTF-8): title, creator, creation time, chapters
-(start time + title), encoder name and version.
+Metadata (at metadata_offset, present only when chapters exist):
+
+| Field | Size |
+|---|---|
+| chapter_count | u32 (<= 10000) |
+| per chapter: start_frame | u32 |
+| per chapter: title_len | u16 (<= 1024) |
+| per chapter: title | title_len bytes, UTF-8, no NUL terminator |
+
+Chapters mark the start frame of a named section (for example the
+start of a scene). There is no other metadata in v0.4; title,
+creator and encoder name stay out of scope until v1.0.
 
 ## 4. Video codec (lossless core)
 
 Pipeline per tile: **predict → residual → entropy-code**.
 
-### 4.1 Prediction (implemented in v0.3)
+### 4.1 Prediction (implemented in v0.3, extended in v0.4)
 
 - **Intra prediction:** the MED (median edge detector) predictor
   from JPEG-LS, applied per channel. For a pixel with left neighbour
@@ -124,7 +172,9 @@ Pipeline per tile: **predict → residual → entropy-code**.
   if `c >= max(a, b)` predict `min(a, b)`; if `c <= min(a, b)`
   predict `max(a, b)`; otherwise predict `a + b - c`. Missing
   neighbours at the tile edges are 0 (prediction never crosses a
-  tile boundary).
+  tile boundary). In v0.4 the same predictor runs on planar
+  uint16 samples at 8/10/12/16 bits, with an optional 4th (alpha)
+  channel predicted like the others.
 - **Inter prediction:** block-based motion compensation, 16x16
   blocks, integer search range ±32 pixels (diamond search) plus
   half-pel refinement (bilinear interpolation). A block is coded
@@ -137,16 +187,21 @@ Pipeline per tile: **predict → residual → entropy-code**.
   For lossless coding there is no transform/quantization step — the
   residual is coded directly (like FFV1 and JPEG-LS).
 
-### 4.2 Entropy coding (implemented in v0.3)
+### 4.2 Entropy coding (implemented in v0.3, extended in v0.4)
 
-- Residuals are zigzag-mapped to unsigned values 0..510 and coded
-  with **rANS (range Asymmetric Numeral Systems)**, MSB-first
-  byte output, state in [2^23, 2^31), frequencies normalized to
+- Residuals are zigzag-mapped to unsigned values 0..2*(2^bit_depth
+  - 1) (0..510 at 8-bit, 0..131070 at 16-bit) and coded with
+  **rANS (range Asymmetric Numeral Systems)**, MSB-first byte
+  output, state in [2^23, 2^31), frequencies normalized to
   sum 4096 (12 bits). Each tile carries its own frequency table
   (see §4.4), built from that tile's residuals.
 - **Raw fallback:** if the coded form is larger than the raw pixels,
   the tile is stored raw instead. A tile therefore never grows
-  beyond raw size + 9 bytes. Pure noise hits this fallback.
+  beyond raw size + 9 bytes. Pure noise hits this fallback. A tile
+  with more than 4096 distinct residual symbols cannot be rANS-coded
+  at all (each present symbol needs a frequency slot, and the
+  total is 4096), so it is stored raw too — 16-bit noise hits
+  this path.
 - A small adaptive context model per residual magnitude class [?]
   may replace the single table per tile later.
 
@@ -158,26 +213,32 @@ Pipeline per tile: **predict → residual → entropy-code**.
 - Modern inter prediction (FFV1 is intra-only) cuts size a lot on
   normal video with little camera/subject motion.
 
-### 4.4 Tiles and tile payload (implemented in v0.3)
+### 4.4 Tiles and tile payload (implemented in v0.3, extended in v0.4)
 
 - Tile grid: `ceil(width / 512)` x `ceil(height / 512)`. Tiles are
   independent: own predictor state and own rANS table, so they can
   be decoded in parallel. (16x16 blocks never straddle a tile
   boundary, because 512 is a multiple of 16.)
-- Tile payload:
+- Tile payload (v3):
 ```
 u32 tile_w, u32 tile_h, u8 tile_flags, then pixel data
 ```
-- tile_flags bit 0: 1 = raw packed RGB24 follows, 0 = rANS-coded.
+- tile_flags bit 0: 1 = raw samples follow, 0 = rANS-coded.
+  Raw samples are channel-interleaved (R,G,B, then A when present),
+  raster order within the tile: 1 byte per sample at 8-bit,
+  2 bytes (little-endian uint16) at 10/12/16-bit.
 - Coded form: `u16 table_count`, then that many
-  `(u16 symbol, u16 freq)` pairs (symbols sorted ascending,
+  `(u32 symbol, u16 freq)` pairs (symbols sorted ascending,
   frequencies summing to 4096), then the rANS stream: `u32` final
   state (little-endian) followed by the emitted bytes in reverse
-  emission order. The decoder decodes exactly `tile_w * tile_h * 3`
-  symbols; a stream that does not end at the initial state
+  emission order. The decoder decodes exactly
+  `tile_w * tile_h * channels` symbols (channels = 3, or 4 with
+  alpha); a stream that does not end at the initial state
   (2^23) with every byte consumed is corrupt.
-- v0.3 supports RGB 8-bit only; other colour formats and bit
-  depths are rejected by the encoder until v0.4.
+- Tile payload (v2): the same, except the table entries are
+  `(u16 symbol, u16 freq)` and raw samples are packed RGB24 bytes.
+- v0.4 supports RGB 8/10/12/16-bit, with or without alpha; YCbCr
+  is still rejected by the encoder.
 
 ## 5. Audio
 
@@ -188,10 +249,13 @@ u32 tile_w, u32 tile_h, u8 tile_flags, then pixel data
 ## 6. Tools
 
 - `libzvx` — C11 library: encoder + decoder, no dependencies.
-- `zvxenc` — CLI: raw RGB24 video (+ optional PCM audio) → `.zvx`.
-- `zvxdec` — CLI: `.zvx` → raw video / PCM audio; also verifies
-  bit-exact round-trip.
-- `zvxinfo` — CLI: print header, streams, frame table.
+- `zvxenc` — CLI: raw video (+ optional PCM audio) → `.zvx`;
+  `--depth <8|10|12|16>`, `--alpha`, `--chapter <frame>:<title>`,
+  `--keyint <n>`, `--no-inter`.
+- `zvxdec` — CLI: `.zvx` → raw video / PCM audio; `--seek <N>`
+  decodes only frame N (via the seek index).
+- `zvxinfo` — CLI: print header, streams, frame table, chapters
+  and index summary.
 
 ## 7. Testing
 
@@ -209,6 +273,7 @@ u32 tile_w, u32 tile_h, u8 tile_flags, then pixel data
 3. **v0.3** — Inter prediction + rANS + tiles (multithreaded decode).
    Done (libzvx 0.3.0).
 4. **v0.4** — Index/seeking, chapters, HDR + alpha.
+   Done (libzvx 0.4.0).
 5. **v1.0** — Public release on GitHub, demo clips, README, benchmarks.
 
 ## 9. Open questions [?]

@@ -1,10 +1,11 @@
-/* test_roundtrip.c - bit-exact round-trip tests for the v0.3 codec.
+/* test_roundtrip.c - bit-exact round-trip tests for the v0.4 codec.
  *
  * Encodes synthetic frames with the library, decodes them back and
  * byte-compares against the source. Any single differing pixel is
  * a failure. Covers: rANS unit round-trips, intra round-trips,
  * inter (predicted) sequences, keyframe-only mode, error paths,
- * and decoding of v0.2 (container v1) payloads.
+ * decoding of v0.2 (container v1) and v0.3 (container v2) payloads,
+ * HDR bit depths (10/12/16-bit), alpha, and container v2/v3 I/O.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -107,12 +108,13 @@ static void fill_moving(uint16_t *r, uint16_t *g, uint16_t *b,
 /* rANS unit tests.                                                   */
 /* ------------------------------------------------------------------ */
 
-static int rans_roundtrip(uint16_t *syms, size_t n, const char *name,
+static int rans_roundtrip(uint32_t *syms, size_t n, const char *name,
                           size_t *out_bytes)
 {
     uint32_t counts[511];
-    uint16_t freq[511], cum[511], slot_table[4096];
-    uint16_t *back;
+    uint16_t freq[511], cum[511];
+    uint32_t slot_table[4096];
+    uint32_t *back;
     uint8_t *stream;
     size_t stream_len;
     int i, rc = 0;
@@ -125,7 +127,7 @@ static int rans_roundtrip(uint16_t *syms, size_t n, const char *name,
     zvx_rans_build_tables(freq, 511, cum, slot_table);
 
     stream = (uint8_t *)malloc(2 * n + 16);
-    back = (uint16_t *)malloc(n * sizeof(uint16_t));
+    back = (uint32_t *)malloc(n * sizeof(uint32_t));
     if (stream == NULL || back == NULL) {
         free(stream);
         free(back);
@@ -138,7 +140,7 @@ static int rans_roundtrip(uint16_t *syms, size_t n, const char *name,
                              back, n) != 0)
         rc = 0;
     else
-        rc = (memcmp(syms, back, n * sizeof(uint16_t)) == 0);
+        rc = (memcmp(syms, back, n * sizeof(uint32_t)) == 0);
     if (out_bytes != NULL)
         *out_bytes = stream_len;
     free(stream);
@@ -149,16 +151,16 @@ static int rans_roundtrip(uint16_t *syms, size_t n, const char *name,
 
 static void test_rans(void)
 {
-    uint16_t *syms;
+    uint32_t *syms;
     size_t n = 20000, i, bytes = 0;
     uint32_t s = 987654321u;
 
-    syms = (uint16_t *)malloc(n * sizeof(uint16_t));
+    syms = (uint32_t *)malloc(n * sizeof(uint32_t));
 
     /* Uniform symbols 0..510. */
     for (i = 0; i < n; i++) {
         s = s * 1664525u + 1013904223u;
-        syms[i] = (uint16_t)((s >> 16) % 511);
+        syms[i] = (uint32_t)((s >> 16) % 511);
     }
     CHECK(rans_roundtrip(syms, n, "uniform", &bytes),
           "rANS uniform round-trip");
@@ -170,7 +172,7 @@ static void test_rans(void)
         if ((s % 10) < 9)
             syms[i] = 0;
         else
-            syms[i] = (uint16_t)((s >> 16) % 20);
+            syms[i] = (uint32_t)((s >> 16) % 20);
     }
     CHECK(rans_roundtrip(syms, n, "skewed", &bytes),
           "rANS skewed round-trip");
@@ -188,13 +190,14 @@ static void test_rans(void)
     /* Truncation must fail. */
     {
         uint32_t counts[511];
-        uint16_t freq[511], cum[511], slot_table[4096];
-        uint16_t *back = (uint16_t *)malloc(n * sizeof(uint16_t));
+        uint16_t freq[511], cum[511];
+    uint32_t slot_table[4096];
+        uint32_t *back = (uint32_t *)malloc(n * sizeof(uint32_t));
         uint8_t *stream = (uint8_t *)malloc(2 * n + 16);
         size_t stream_len;
         for (i = 0; i < n; i++) {
             s = s * 1664525u + 1013904223u;
-            syms[i] = (uint16_t)((s >> 16) % 511);
+            syms[i] = (uint32_t)((s >> 16) % 511);
         }
         memset(counts, 0, sizeof(counts));
         for (i = 0; i < n; i++)
@@ -328,6 +331,9 @@ static void test_inter_sequence(void)
         CHECK(0, "inter sequence setup");
         return;
     }
+    /* The 8-bit frames below are v2 payloads; the decoder must be
+     * told (in real use the version comes from the file header). */
+    zvx_decoder_set_container_version(dec, 2);
     r = (uint16_t *)malloc(n * sizeof(uint16_t));
     g = (uint16_t *)malloc(n * sizeof(uint16_t));
     b = (uint16_t *)malloc(n * sizeof(uint16_t));
@@ -439,6 +445,7 @@ static void test_predicted_without_ref(void)
     vi.transfer = ZVX_TRANSFER_SDR;
     enc = zvx_encoder_create(&vi, NULL);
     dec = zvx_decoder_create();
+    zvx_decoder_set_container_version(dec, 2);
     r = (uint16_t *)malloc(n * sizeof(uint16_t));
     g = (uint16_t *)malloc(n * sizeof(uint16_t));
     b = (uint16_t *)malloc(n * sizeof(uint16_t));
@@ -559,6 +566,497 @@ out:
     zvx_decoder_destroy(dec);
 }
 
+/* ------------------------------------------------------------------ */
+/* v0.4: HDR bit depths + alpha + container v2/v3 compat.             */
+/* ------------------------------------------------------------------ */
+
+#include "codec2.h"
+
+/* Gradient scaled to the bit depth, shifted by `shift` pixels. */
+static void fill_gradient_depth(uint16_t *r, uint16_t *g, uint16_t *b,
+                                uint32_t w, uint32_t h, int bit_depth,
+                                int shift)
+{
+    uint32_t x, y;
+    int maxv = (1 << bit_depth) - 1;
+    for (y = 0; y < h; y++) {
+        for (x = 0; x < w; x++) {
+            size_t d = (size_t)y * w + x;
+            uint32_t sx = (x + (uint32_t)shift) % w;
+            r[d] = (uint16_t)(sx * (uint32_t)maxv / (w - 1));
+            g[d] = (uint16_t)((sx + y) * (uint32_t)maxv /
+                              (w + h - 2));
+            b[d] = (uint16_t)(maxv - (int)(sx * (uint32_t)maxv /
+                                           (w - 1)));
+        }
+    }
+}
+
+/* Varying alpha: gradient plus a fully transparent square. */
+static void fill_alpha_grad(uint16_t *a, uint32_t w, uint32_t h,
+                            int bit_depth, int shift)
+{
+    uint32_t x, y;
+    int maxv = (1 << bit_depth) - 1;
+    for (y = 0; y < h; y++) {
+        for (x = 0; x < w; x++) {
+            size_t d = (size_t)y * w + x;
+            uint32_t sx = (x + (uint32_t)shift) % w;
+            a[d] = (uint16_t)((sx * 3 + y) * (uint32_t)maxv /
+                              (w * 3 + h));
+            if (sx > w / 3 && sx < 2 * w / 3 && y > h / 3 &&
+                y < 2 * h / 3)
+                a[d] = 0;
+        }
+    }
+}
+
+/* Deterministic noise scaled to the bit depth. */
+static void fill_noise_depth(uint16_t *r, uint16_t *g, uint16_t *b,
+                             uint32_t w, uint32_t h, int bit_depth)
+{
+    size_t n = (size_t)w * h, i;
+    uint32_t s = 987654321u;
+    uint32_t mask = (uint32_t)((1 << bit_depth) - 1);
+    for (i = 0; i < n; i++) {
+        s = s * 1664525u + 1013904223u;
+        r[i] = (uint16_t)((s >> 16) & mask);
+        s = s * 1664525u + 1013904223u;
+        g[i] = (uint16_t)((s >> 16) & mask);
+        s = s * 1664525u + 1013904223u;
+        b[i] = (uint16_t)((s >> 16) & mask);
+    }
+}
+
+/* Encode + decode a short sequence at one bit depth, with or
+ * without alpha; every frame must come back bit-exact. */
+static void test_hdr_sequence(int bit_depth, int has_alpha)
+{
+    const uint32_t w = 64, h = 48;
+    const int frames = 4;
+    size_t n = (size_t)w * h;
+    uint16_t *r, *g, *b, *a;
+    zvx_video_info vi;
+    zvx_encoder *enc;
+    zvx_decoder *dec;
+    uint8_t *coded;
+    size_t max_coded, key_size = 0, pred_total = 0;
+    int f;
+    char name[64];
+
+    snprintf(name, sizeof(name), "HDR %d-bit%s setup", bit_depth,
+             has_alpha ? " + alpha" : "");
+    memset(&vi, 0, sizeof(vi));
+    vi.width = w;
+    vi.height = h;
+    vi.fps_num = 30;
+    vi.fps_den = 1;
+    vi.color = ZVX_COLOR_RGB;
+    vi.bit_depth = (uint8_t)bit_depth;
+    vi.transfer = ZVX_TRANSFER_SDR;
+    vi.has_alpha = (uint8_t)has_alpha;
+    enc = zvx_encoder_create(&vi, NULL);
+    dec = zvx_decoder_create();
+    r = (uint16_t *)malloc(n * sizeof(uint16_t));
+    g = (uint16_t *)malloc(n * sizeof(uint16_t));
+    b = (uint16_t *)malloc(n * sizeof(uint16_t));
+    a = (uint16_t *)malloc(n * sizeof(uint16_t));
+    max_coded = zvx_encode_frame_max_size(&vi);
+    coded = (uint8_t *)malloc(max_coded);
+    CHECK(enc != NULL && dec != NULL && r != NULL && g != NULL &&
+              b != NULL && a != NULL && coded != NULL,
+          name);
+    if (enc == NULL || dec == NULL || r == NULL || g == NULL ||
+        b == NULL || a == NULL || coded == NULL) {
+        free(r);
+        free(g);
+        free(b);
+        free(a);
+        free(coded);
+        if (enc != NULL)
+            zvx_encoder_destroy(enc);
+        if (dec != NULL)
+            zvx_decoder_destroy(dec);
+        return;
+    }
+
+    for (f = 0; f < frames; f++) {
+        zvx_frame in, out;
+        uint16_t *dr, *dg, *db, *da;
+        size_t out_len = 0;
+        int rc, ok;
+        char buf[96];
+
+        fill_gradient_depth(r, g, b, w, h, bit_depth, f * 2);
+        if (has_alpha)
+            fill_alpha_grad(a, w, h, bit_depth, f * 2);
+        dr = (uint16_t *)malloc(n * sizeof(uint16_t));
+        dg = (uint16_t *)malloc(n * sizeof(uint16_t));
+        db = (uint16_t *)malloc(n * sizeof(uint16_t));
+        da = (uint16_t *)malloc(n * sizeof(uint16_t));
+        if (dr == NULL || dg == NULL || db == NULL || da == NULL) {
+            CHECK(0, "HDR sequence alloc");
+            free(dr);
+            free(dg);
+            free(db);
+            free(da);
+            break;
+        }
+        memset(&in, 0, sizeof(in));
+        in.width = w;
+        in.height = h;
+        in.planes[0] = r;
+        in.planes[1] = g;
+        in.planes[2] = b;
+        in.planes[3] = has_alpha ? a : NULL;
+        in.stride[0] = in.stride[1] = in.stride[2] = in.stride[3] = w;
+        rc = zvx_encode_frame(enc, &in, coded, max_coded, &out_len);
+        snprintf(buf, sizeof(buf), "HDR %d-bit%s frame %d encodes",
+                 bit_depth, has_alpha ? "+a" : "", f);
+        CHECK(rc == ZVX_OK, buf);
+        if (rc != ZVX_OK) {
+            free(dr);
+            free(dg);
+            free(db);
+            free(da);
+            break;
+        }
+        if (f == 0)
+            key_size = out_len;
+        else
+            pred_total += out_len;
+
+        memset(&out, 0, sizeof(out));
+        out.width = w;
+        out.height = h;
+        out.planes[0] = dr;
+        out.planes[1] = dg;
+        out.planes[2] = db;
+        out.planes[3] = has_alpha ? da : NULL;
+        out.stride[0] = out.stride[1] = out.stride[2] =
+            out.stride[3] = w;
+        rc = zvx_decode_frame(dec, coded, out_len, &out);
+        snprintf(buf, sizeof(buf), "HDR %d-bit%s frame %d decodes",
+                 bit_depth, has_alpha ? "+a" : "", f);
+        CHECK(rc == ZVX_OK, buf);
+        ok = (rc == ZVX_OK);
+        if (ok) {
+            ok = memcmp(r, dr, n * sizeof(uint16_t)) == 0 &&
+                 memcmp(g, dg, n * sizeof(uint16_t)) == 0 &&
+                 memcmp(b, db, n * sizeof(uint16_t)) == 0 &&
+                 (!has_alpha ||
+                  memcmp(a, da, n * sizeof(uint16_t)) == 0);
+        }
+        snprintf(buf, sizeof(buf), "HDR %d-bit%s frame %d bit-exact",
+                 bit_depth, has_alpha ? "+a" : "", f);
+        CHECK(ok, buf);
+        free(dr);
+        free(dg);
+        free(db);
+        free(da);
+    }
+    snprintf(name, sizeof(name),
+             "HDR %d-bit%s predicted smaller than keyframes",
+             bit_depth, has_alpha ? "+a" : "");
+    CHECK(key_size > 0 && pred_total < key_size * (frames - 1), name);
+
+    /* 16-bit noise must hit the raw fallback, never grow. */
+    if (bit_depth == 16 && !has_alpha) {
+        zvx_frame in, out;
+        uint16_t *dr, *dg, *db;
+        size_t out_len = 0, raw = n * 3 * 2;
+        int rc;
+        zvx_encoder *enc2 = zvx_encoder_create(&vi, NULL);
+        zvx_decoder *dec2 = zvx_decoder_create();
+        fill_noise_depth(r, g, b, w, h, 16);
+        memset(&in, 0, sizeof(in));
+        in.width = w;
+        in.height = h;
+        in.planes[0] = r;
+        in.planes[1] = g;
+        in.planes[2] = b;
+        in.stride[0] = in.stride[1] = in.stride[2] = w;
+        rc = zvx_encode_frame(enc2, &in, coded, max_coded, &out_len);
+        CHECK(rc == ZVX_OK, "16-bit noise encodes");
+        CHECK(out_len > 0 && out_len <= raw + 512,
+              "16-bit noise never exceeds raw + 512 bytes");
+        dr = (uint16_t *)malloc(n * sizeof(uint16_t));
+        dg = (uint16_t *)malloc(n * sizeof(uint16_t));
+        db = (uint16_t *)malloc(n * sizeof(uint16_t));
+        memset(&out, 0, sizeof(out));
+        out.width = w;
+        out.height = h;
+        out.planes[0] = dr;
+        out.planes[1] = dg;
+        out.planes[2] = db;
+        out.stride[0] = out.stride[1] = out.stride[2] = w;
+        rc = zvx_decode_frame(dec2, coded, out_len, &out);
+        CHECK(rc == ZVX_OK &&
+                  memcmp(r, dr, n * sizeof(uint16_t)) == 0 &&
+                  memcmp(g, dg, n * sizeof(uint16_t)) == 0 &&
+                  memcmp(b, db, n * sizeof(uint16_t)) == 0,
+              "16-bit noise bit-exact");
+        free(dr);
+        free(dg);
+        free(db);
+        zvx_encoder_destroy(enc2);
+        zvx_decoder_destroy(dec2);
+    }
+
+    free(r);
+    free(g);
+    free(b);
+    free(a);
+    free(coded);
+    zvx_encoder_destroy(enc);
+    zvx_decoder_destroy(dec);
+}
+
+/* A v0.3 (container v2) payload must still decode bit-exact. */
+static void test_v2_compat(void)
+{
+    const uint32_t w = 64, h = 48;
+    size_t n = (size_t)w * h, i;
+    uint8_t *packed, *coded;
+    uint16_t *r, *g, *b, *dr, *dg, *db;
+    zvx_decoder *dec;
+    zvx_frame frame;
+    size_t max_coded, out_len;
+    int rc;
+
+    r = (uint16_t *)malloc(n * sizeof(uint16_t));
+    g = (uint16_t *)malloc(n * sizeof(uint16_t));
+    b = (uint16_t *)malloc(n * sizeof(uint16_t));
+    dr = (uint16_t *)malloc(n * sizeof(uint16_t));
+    dg = (uint16_t *)malloc(n * sizeof(uint16_t));
+    db = (uint16_t *)malloc(n * sizeof(uint16_t));
+    packed = (uint8_t *)malloc(n * 3);
+    max_coded = zvx_codec2_max_size(w, h);
+    coded = (uint8_t *)malloc(max_coded);
+    CHECK(r != NULL && g != NULL && b != NULL && dr != NULL &&
+              dg != NULL && db != NULL && packed != NULL &&
+              coded != NULL,
+          "v2 compat setup");
+    if (r == NULL || g == NULL || b == NULL || dr == NULL ||
+        dg == NULL || db == NULL || packed == NULL || coded == NULL) {
+        free(r);
+        free(g);
+        free(b);
+        free(dr);
+        free(dg);
+        free(db);
+        free(packed);
+        free(coded);
+        return;
+    }
+    fill_gradient(r, g, b, w, h);
+    for (i = 0; i < n; i++) {
+        packed[i * 3 + 0] = (uint8_t)r[i];
+        packed[i * 3 + 1] = (uint8_t)g[i];
+        packed[i * 3 + 2] = (uint8_t)b[i];
+    }
+    out_len = zvx_codec2_encode_frame(packed, NULL, 1, w, h, coded,
+                                      max_coded);
+    CHECK(out_len > 0, "v2 compat: codec2 encodes a keyframe");
+
+    dec = zvx_decoder_create();
+    zvx_decoder_set_container_version(dec, 2);
+    memset(&frame, 0, sizeof(frame));
+    frame.width = w;
+    frame.height = h;
+    frame.planes[0] = dr;
+    frame.planes[1] = dg;
+    frame.planes[2] = db;
+    frame.stride[0] = frame.stride[1] = frame.stride[2] = w;
+    rc = zvx_decode_frame(dec, coded, out_len, &frame);
+    CHECK(rc == ZVX_OK, "v2 compat: v2 payload decodes");
+    CHECK(rc == ZVX_OK &&
+              memcmp(r, dr, n * sizeof(uint16_t)) == 0 &&
+              memcmp(g, dg, n * sizeof(uint16_t)) == 0 &&
+              memcmp(b, db, n * sizeof(uint16_t)) == 0,
+          "v2 compat: bit-exact");
+    zvx_decoder_destroy(dec);
+    free(r);
+    free(g);
+    free(b);
+    free(dr);
+    free(dg);
+    free(db);
+    free(packed);
+    free(coded);
+}
+
+/* Container round-trip: a 10-bit file is written as version 3, an
+ * 8-bit file as version 2; both read back and decode. */
+static void test_container_io(void)
+{
+    const uint32_t w = 64, h = 48;
+    size_t n = (size_t)w * h;
+    uint16_t *r, *g, *b, *dr, *dg, *db;
+    zvx_video_info vi, vi2;
+    zvx_encoder *enc;
+    zvx_decoder *dec;
+    uint8_t *coded;
+    size_t max_coded, out_len = 0;
+    FILE *f;
+    int has_audio, version, rc;
+    uint8_t type;
+    uint32_t frame_no;
+    uint8_t *payload = NULL;
+    size_t payload_len = 0;
+    zvx_frame frame;
+
+    r = (uint16_t *)malloc(n * sizeof(uint16_t));
+    g = (uint16_t *)malloc(n * sizeof(uint16_t));
+    b = (uint16_t *)malloc(n * sizeof(uint16_t));
+    dr = (uint16_t *)malloc(n * sizeof(uint16_t));
+    dg = (uint16_t *)malloc(n * sizeof(uint16_t));
+    db = (uint16_t *)malloc(n * sizeof(uint16_t));
+    CHECK(r != NULL && g != NULL && b != NULL && dr != NULL &&
+              dg != NULL && db != NULL,
+          "container io setup");
+    if (r == NULL || g == NULL || b == NULL || dr == NULL ||
+        dg == NULL || db == NULL) {
+        free(r);
+        free(g);
+        free(b);
+        free(dr);
+        free(dg);
+        free(db);
+        return;
+    }
+
+    /* 10-bit -> container v3. */
+    memset(&vi, 0, sizeof(vi));
+    vi.width = w;
+    vi.height = h;
+    vi.fps_num = 30;
+    vi.fps_den = 1;
+    vi.color = ZVX_COLOR_RGB;
+    vi.bit_depth = 10;
+    vi.transfer = ZVX_TRANSFER_SDR;
+    enc = zvx_encoder_create(&vi, NULL);
+    max_coded = zvx_encode_frame_max_size(&vi);
+    coded = (uint8_t *)malloc(max_coded);
+    fill_gradient_depth(r, g, b, w, h, 10, 0);
+    memset(&frame, 0, sizeof(frame));
+    frame.width = w;
+    frame.height = h;
+    frame.planes[0] = r;
+    frame.planes[1] = g;
+    frame.planes[2] = b;
+    frame.stride[0] = frame.stride[1] = frame.stride[2] = w;
+    rc = zvx_encode_frame(enc, &frame, coded, max_coded, &out_len);
+    CHECK(rc == ZVX_OK, "container io: 10-bit frame encodes");
+    f = tmpfile();
+    CHECK(f != NULL, "container io: tmpfile");
+    if (f == NULL) {
+        free(coded);
+        zvx_encoder_destroy(enc);
+        goto out;
+    }
+    CHECK(zvx_write_header(f, &vi, NULL) == ZVX_OK,
+          "container io: v3 header written");
+    CHECK(zvx_write_frame_header(f, 'V', 0, (uint32_t)out_len) ==
+              ZVX_OK,
+          "container io: v3 frame header written");
+    CHECK(fwrite(coded, 1, out_len, f) == out_len,
+          "container io: v3 payload written");
+    rewind(f);
+    rc = zvx_read_header_ex(f, &vi2, NULL, &has_audio, &version);
+    CHECK(rc == ZVX_OK && version == 3 && !has_audio,
+          "container io: 10-bit file reads back as version 3");
+    rc = zvx_read_frame(f, &type, &frame_no, &payload, &payload_len);
+    CHECK(rc == ZVX_OK && type == 'V' && frame_no == 0 &&
+              payload_len == out_len,
+          "container io: v3 frame read back");
+    dec = zvx_decoder_create();
+    memset(&frame, 0, sizeof(frame));
+    frame.width = w;
+    frame.height = h;
+    frame.planes[0] = dr;
+    frame.planes[1] = dg;
+    frame.planes[2] = db;
+    frame.stride[0] = frame.stride[1] = frame.stride[2] = w;
+    rc = zvx_decode_frame(dec, payload, payload_len, &frame);
+    CHECK(rc == ZVX_OK &&
+              memcmp(r, dr, n * sizeof(uint16_t)) == 0 &&
+              memcmp(g, dg, n * sizeof(uint16_t)) == 0 &&
+              memcmp(b, db, n * sizeof(uint16_t)) == 0,
+          "container io: v3 frame bit-exact");
+    zvx_decoder_destroy(dec);
+    free(payload);
+    payload = NULL;
+    fclose(f);
+    free(coded);
+    zvx_encoder_destroy(enc);
+
+    /* 8-bit -> container v2. */
+    vi.bit_depth = 8;
+    enc = zvx_encoder_create(&vi, NULL);
+    max_coded = zvx_encode_frame_max_size(&vi);
+    coded = (uint8_t *)malloc(max_coded);
+    fill_gradient(r, g, b, w, h);
+    memset(&frame, 0, sizeof(frame));
+    frame.width = w;
+    frame.height = h;
+    frame.planes[0] = r;
+    frame.planes[1] = g;
+    frame.planes[2] = b;
+    frame.stride[0] = frame.stride[1] = frame.stride[2] = w;
+    rc = zvx_encode_frame(enc, &frame, coded, max_coded, &out_len);
+    CHECK(rc == ZVX_OK, "container io: 8-bit frame encodes");
+    f = tmpfile();
+    CHECK(f != NULL, "container io: tmpfile 2");
+    if (f == NULL) {
+        free(coded);
+        zvx_encoder_destroy(enc);
+        goto out;
+    }
+    CHECK(zvx_write_header(f, &vi, NULL) == ZVX_OK,
+          "container io: v2 header written");
+    CHECK(zvx_write_frame_header(f, 'V', 0, (uint32_t)out_len) ==
+              ZVX_OK,
+          "container io: v2 frame header written");
+    CHECK(fwrite(coded, 1, out_len, f) == out_len,
+          "container io: v2 payload written");
+    rewind(f);
+    rc = zvx_read_header_ex(f, &vi2, NULL, &has_audio, &version);
+    CHECK(rc == ZVX_OK && version == 2,
+          "container io: 8-bit file reads back as version 2");
+    rc = zvx_read_frame(f, &type, &frame_no, &payload, &payload_len);
+    CHECK(rc == ZVX_OK && type == 'V',
+          "container io: v2 frame read back");
+    dec = zvx_decoder_create();
+    zvx_decoder_set_container_version(dec, 2);
+    memset(&frame, 0, sizeof(frame));
+    frame.width = w;
+    frame.height = h;
+    frame.planes[0] = dr;
+    frame.planes[1] = dg;
+    frame.planes[2] = db;
+    frame.stride[0] = frame.stride[1] = frame.stride[2] = w;
+    rc = zvx_decode_frame(dec, payload, payload_len, &frame);
+    CHECK(rc == ZVX_OK &&
+              memcmp(r, dr, n * sizeof(uint16_t)) == 0 &&
+              memcmp(g, dg, n * sizeof(uint16_t)) == 0 &&
+              memcmp(b, db, n * sizeof(uint16_t)) == 0,
+          "container io: v2 frame bit-exact");
+    zvx_decoder_destroy(dec);
+    free(payload);
+    fclose(f);
+    free(coded);
+    zvx_encoder_destroy(enc);
+
+out:
+    free(r);
+    free(g);
+    free(b);
+    free(dr);
+    free(dg);
+    free(db);
+}
+
 int main(void)
 {
     const uint8_t good[4] = { 'Z', 'V', 'X', '1' };
@@ -571,8 +1069,8 @@ int main(void)
     uint16_t *r, *g, *b;
     size_t coded_flat, coded_grad, coded_noise;
 
-    CHECK(strcmp(zvx_version_string(), "0.3.0") == 0,
-          "version string is 0.3.0");
+    CHECK(strcmp(zvx_version_string(), "0.4.0") == 0,
+          "version string is 0.4.0");
     CHECK(zvx_check_magic(good, 4) == ZVX_OK, "good magic accepted");
     CHECK(zvx_check_magic(bad, 4) == ZVX_ERR_BAD_MAGIC,
           "bad magic rejected");
@@ -591,6 +1089,9 @@ int main(void)
     vi.transfer = ZVX_TRANSFER_SDR;
     enc = zvx_encoder_create(&vi, NULL);
     dec = zvx_decoder_create();
+    /* The 8-bit frames below are v2 payloads; the decoder must be
+     * told (in real use the version comes from the file header). */
+    zvx_decoder_set_container_version(dec, 2);
     CHECK(enc != NULL, "encoder context created");
     CHECK(dec != NULL, "decoder context created");
     if (enc == NULL || dec == NULL)
@@ -703,6 +1204,13 @@ int main(void)
     test_inter_sequence();
     test_predicted_without_ref();
     test_v1_compat();
+    test_v2_compat();
+    test_container_io();
+    test_hdr_sequence(10, 0);
+    test_hdr_sequence(12, 0);
+    test_hdr_sequence(16, 0);
+    test_hdr_sequence(8, 1);
+    test_hdr_sequence(10, 1);
 
     if (failures == 0) {
         printf("all tests passed\n");

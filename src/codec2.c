@@ -342,7 +342,7 @@ static void tile_residuals(const uint8_t *rgb, const uint8_t *ref,
                            const uint8_t *modes, const int16_t *mvs,
                            uint32_t w, uint32_t h,
                            uint32_t tx0, uint32_t ty0,
-                           uint32_t tw, uint32_t th, uint16_t *symbols)
+                           uint32_t tw, uint32_t th, uint32_t *symbols)
 {
     uint32_t bw = (w + BLOCK_SIZE - 1) / BLOCK_SIZE;
     uint32_t lx, ly;
@@ -375,7 +375,7 @@ static void tile_residuals(const uint8_t *rgb, const uint8_t *ref,
                     pred = med_predict(a, b, c);
                 }
                 r = pixel_at(rgb, w, x, y, ch) - pred;
-                symbols[idx++] = (uint16_t)zigzag(r);
+                symbols[idx++] = zigzag(r);
             }
         }
     }
@@ -392,7 +392,7 @@ static size_t tile_encode(const uint8_t *rgb, const uint8_t *ref,
 {
     size_t n = (size_t)tw * th * 3;
     size_t raw_len = 9 + n;
-    uint16_t *symbols;
+    uint32_t *symbols;
     uint32_t counts[511];
     uint16_t freq[511], cum[511];
     uint8_t *rans_out;
@@ -402,7 +402,7 @@ static size_t tile_encode(const uint8_t *rgb, const uint8_t *ref,
 
     if (out_cap < raw_len)
         return 0;
-    symbols = (uint16_t *)malloc(n * sizeof(uint16_t));
+    symbols = (uint32_t *)malloc(n * sizeof(uint32_t));
     if (symbols == NULL)
         return 0;
     tile_residuals(rgb, ref, modes, mvs, w, h, tx0, ty0, tw, th,
@@ -514,8 +514,9 @@ static void decode_tile_job(tile_job *job)
 
     /* Coded: frequency table + rANS stream. */
     {
-        uint16_t freq[511], cum[511], slot_table[ZVX_RANS_PROB_SIZE];
-        uint16_t *symbols;
+        uint16_t freq[511], cum[511];
+        uint32_t slot_table[ZVX_RANS_PROB_SIZE];
+        uint32_t *symbols;
         const uint8_t *rans_data;
         size_t rans_len, idx = 0;
         int count, s, e;
@@ -543,7 +544,7 @@ static void decode_tile_job(tile_job *job)
 
         rans_data = data + 11 + (size_t)count * 4;
         rans_len = len - (11 + (size_t)count * 4);
-        symbols = (uint16_t *)malloc(n * sizeof(uint16_t));
+        symbols = (uint32_t *)malloc(n * sizeof(uint32_t));
         if (symbols == NULL)
             return;
         if (zvx_rans_decode(rans_data, rans_len, freq, cum,

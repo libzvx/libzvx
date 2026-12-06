@@ -68,7 +68,7 @@ int zvx_rans_normalize_freq(const uint32_t *counts, int nsyms,
 }
 
 void zvx_rans_build_tables(const uint16_t *freq, int nsyms,
-                           uint16_t *cum, uint16_t *slot_table)
+                           uint16_t *cum, uint32_t *slot_table)
 {
     uint32_t run = 0;
     int s, j;
@@ -77,7 +77,7 @@ void zvx_rans_build_tables(const uint16_t *freq, int nsyms,
         cum[s] = (uint16_t)run;
         if (slot_table != NULL) {
             for (j = 0; j < freq[s]; j++)
-                slot_table[run + (uint32_t)j] = (uint16_t)s;
+                slot_table[run + (uint32_t)j] = (uint32_t)s;
         }
         run += freq[s];
     }
@@ -97,7 +97,7 @@ static uint32_t read_u32le(const uint8_t *p)
            ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
-size_t zvx_rans_encode(const uint16_t *syms, size_t n,
+size_t zvx_rans_encode(const uint32_t *syms, size_t n,
                        const uint16_t *freq, const uint16_t *cum,
                        uint8_t *out, size_t out_cap)
 {
@@ -141,7 +141,7 @@ size_t zvx_rans_encode(const uint16_t *syms, size_t n,
 
 int zvx_rans_decode(const uint8_t *data, size_t len,
                     const uint16_t *freq, const uint16_t *cum,
-                    const uint16_t *slot_table, uint16_t *syms,
+                    const uint32_t *slot_table, uint32_t *syms,
                     size_t n)
 {
     uint32_t x;
@@ -161,7 +161,7 @@ int zvx_rans_decode(const uint8_t *data, size_t len,
 
     for (i = 0; i < n; i++) {
         uint32_t slot = x & (ZVX_RANS_PROB_SIZE - 1);
-        uint16_t s = slot_table[slot];
+        uint32_t s = slot_table[slot];
         uint32_t f = freq[s];
         uint32_t c = cum[s];
         syms[i] = s;

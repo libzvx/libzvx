@@ -1,0 +1,361 @@
+/* test_index.c - round-trip tests for the v0.4 seek index + chapters.
+ *
+ * Writes index entries and chapters with zvx_write_index into a
+ * tmpfile, reads them back with zvx_read_index and compares
+ * everything. Also checks keyframe lookup, files without an index,
+ * and corrupted footers.
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "../src/index.h"
+
+static int failures = 0;
+
+#define CHECK(cond, name) do { \
+    if (cond) { printf("PASS %s\n", name); } \
+    else { printf("FAIL %s\n", name); failures++; } \
+} while (0)
+
+static void test_roundtrip(void)
+{
+    static const zvx_index_entry entries[] = {
+        { 0, 32, 1200, 'V', 1 },
+        { 1, 1244, 300, 'V', 0 },
+        { 2, 1556, 280, 'V', 0 },
+        { 0, 1848, 512, 'A', 0 },
+        { 30, 2372, 1100, 'V', 1 },
+        { 31, 3484, 290, 'V', 0 },
+    };
+    static const zvx_chapter chapters[] = {
+        { 0, (char *)"Intro" },
+        { 30, (char *)"The chase" },
+    };
+    FILE *f = tmpfile();
+    zvx_index_entry *back = NULL;
+    zvx_chapter *back_ch = NULL;
+    size_t count = 0, nchapters = 0, i;
+    int rc;
+
+    if (f == NULL) {
+        CHECK(0, "roundtrip tmpfile");
+        return;
+    }
+    /* A fake frame region before the trailer: 32 bytes, so the
+     * entry offsets (32, 1244, ...) stay inside the file. */
+    {
+        uint8_t pad[32];
+        memset(pad, 0, sizeof(pad));
+        CHECK(fwrite(pad, 1, sizeof(pad), f) == sizeof(pad),
+              "roundtrip pad written");
+    }
+    /* Pad the file so every entry offset + payload fits. */
+    {
+        long need = 3484 + 12 + 290;
+        long pos = ftell(f);
+        uint8_t zero = 0;
+        while (pos < need) {
+            if (fwrite(&zero, 1, 1, f) != 1)
+                break;
+            pos++;
+        }
+    }
+    rc = zvx_write_index(f, entries, 6, chapters, 2);
+    CHECK(rc == 0, "write index with chapters");
+    if (rc != 0) {
+        fclose(f);
+        return;
+    }
+
+    rc = zvx_read_index(f, &back, &count, &back_ch, &nchapters);
+    CHECK(rc == 0, "read index back");
+    if (rc != 0) {
+        fclose(f);
+        return;
+    }
+    CHECK(count == 6, "index entry count matches");
+    CHECK(nchapters == 2, "chapter count matches");
+    for (i = 0; i < 6 && i < count; i++) {
+        char name[64];
+        snprintf(name, sizeof(name), "entry %zu matches", i);
+        CHECK(back[i].frame_no == entries[i].frame_no &&
+                  back[i].offset == entries[i].offset &&
+                  back[i].payload_len == entries[i].payload_len &&
+                  back[i].type == entries[i].type &&
+                  back[i].keyframe == entries[i].keyframe,
+              name);
+    }
+    if (nchapters == 2) {
+        CHECK(back_ch[0].start_frame == 0 &&
+                  strcmp(back_ch[0].title, "Intro") == 0,
+              "chapter 0 matches");
+        CHECK(back_ch[1].start_frame == 30 &&
+                  strcmp(back_ch[1].title, "The chase") == 0,
+              "chapter 1 matches");
+    }
+    for (i = 0; i < nchapters; i++)
+        free(back_ch[i].title);
+    free(back_ch);
+    free(back);
+    fclose(f);
+}
+
+static void test_no_chapters(void)
+{
+    static const zvx_index_entry entries[] = {
+        { 0, 32, 100, 'V', 1 },
+        { 1, 144, 90, 'V', 0 },
+    };
+    FILE *f = tmpfile();
+    zvx_index_entry *back = NULL;
+    zvx_chapter *back_ch = NULL;
+    size_t count = 0, nchapters = 0;
+    int rc;
+
+    if (f == NULL) {
+        CHECK(0, "no-chapters tmpfile");
+        return;
+    }
+    {
+        uint8_t pad[256];
+        memset(pad, 0, sizeof(pad));
+        CHECK(fwrite(pad, 1, sizeof(pad), f) == sizeof(pad),
+              "no-chapters pad written");
+    }
+    rc = zvx_write_index(f, entries, 2, NULL, 0);
+    CHECK(rc == 0, "write index without chapters");
+    rc = zvx_read_index(f, &back, &count, &back_ch, &nchapters);
+    CHECK(rc == 0, "read index without chapters");
+    CHECK(count == 2, "no-chapters entry count matches");
+    CHECK(nchapters == 0, "no-chapters chapter count is 0");
+    CHECK(back_ch == NULL, "no-chapters chapters pointer is NULL");
+    free(back);
+    fclose(f);
+}
+
+static void test_find_keyframe(void)
+{
+    static const zvx_index_entry entries[] = {
+        { 0, 32, 1200, 'V', 1 },
+        { 1, 1244, 300, 'V', 0 },
+        { 2, 1556, 280, 'V', 0 },
+        { 5, 1848, 512, 'A', 1 }, /* audio: must be ignored */
+        { 30, 2372, 1100, 'V', 1 },
+        { 31, 3484, 290, 'V', 0 },
+        { 60, 3786, 1050, 'V', 1 },
+    };
+    size_t pos = 0;
+
+    CHECK(zvx_index_find_keyframe(entries, 7, 0, &pos) == 0 && pos == 0,
+          "find keyframe at exact keyframe 0");
+    CHECK(zvx_index_find_keyframe(entries, 7, 30, &pos) == 0 && pos == 4,
+          "find keyframe at exact keyframe 30");
+    CHECK(zvx_index_find_keyframe(entries, 7, 15, &pos) == 0 && pos == 0,
+          "find keyframe between keyframes -> earlier one");
+    CHECK(zvx_index_find_keyframe(entries, 7, 45, &pos) == 0 && pos == 4,
+          "find keyframe at 45 -> keyframe 30");
+    CHECK(zvx_index_find_keyframe(entries, 7, 1000, &pos) == 0 &&
+              pos == 6,
+          "find keyframe beyond last -> last keyframe");
+    CHECK(zvx_index_find_keyframe(entries, 7, 5, &pos) == 0 && pos == 0,
+          "find keyframe skips audio entry");
+    /* No keyframe at or before the target. */
+    {
+        static const zvx_index_entry pred_only[] = {
+            { 10, 32, 300, 'V', 0 },
+            { 11, 344, 280, 'V', 0 },
+        };
+        CHECK(zvx_index_find_keyframe(pred_only, 2, 11, &pos) != 0,
+              "find keyframe with none -> -1");
+        CHECK(zvx_index_find_keyframe(NULL, 0, 0, &pos) != 0,
+              "find keyframe with no entries -> -1");
+    }
+}
+
+static void test_no_index(void)
+{
+    FILE *f = tmpfile();
+    zvx_index_entry *back = NULL;
+    zvx_chapter *back_ch = NULL;
+    size_t count = 0, nchapters = 0;
+    int rc;
+
+    if (f == NULL) {
+        CHECK(0, "no-index tmpfile");
+        return;
+    }
+    /* Plain data, no footer at all. */
+    CHECK(fwrite("hello world, no index here", 1, 26, f) == 26,
+          "no-index data written");
+    rc = zvx_read_index(f, &back, &count, &back_ch, &nchapters);
+    CHECK(rc == 1, "file without footer returns 1");
+    CHECK(back == NULL && count == 0 && back_ch == NULL &&
+              nchapters == 0,
+          "no-index outputs are empty");
+    fclose(f);
+
+    /* File shorter than a footer. */
+    f = tmpfile();
+    if (f == NULL) {
+        CHECK(0, "short-file tmpfile");
+        return;
+    }
+    CHECK(fwrite("short", 1, 5, f) == 5, "short file written");
+    rc = zvx_read_index(f, &back, &count, &back_ch, &nchapters);
+    CHECK(rc == 1, "file shorter than footer returns 1");
+    fclose(f);
+}
+
+static void test_corrupt_footer(void)
+{
+    FILE *f = tmpfile();
+    zvx_index_entry *back = NULL;
+    zvx_chapter *back_ch = NULL;
+    size_t count = 0, nchapters = 0;
+    uint8_t foot[16];
+    int rc;
+
+    if (f == NULL) {
+        CHECK(0, "corrupt-footer tmpfile");
+        return;
+    }
+    /* Some payload, then a "ZVXI" footer with bogus offsets. */
+    CHECK(fwrite("0123456789abcdef", 1, 16, f) == 16,
+          "corrupt-footer payload written");
+    memcpy(foot, "ZVXI", 4);
+    foot[4] = 0xf0;
+    foot[5] = 0xff;
+    foot[6] = 0xff;
+    foot[7] = 0xff; /* index_offset = 0xfffffff0 */
+    foot[8] = 10;
+    foot[9] = 0;
+    foot[10] = 0;
+    foot[11] = 0; /* index_count = 10 */
+    foot[12] = 0;
+    foot[13] = 0;
+    foot[14] = 0;
+    foot[15] = 0; /* metadata_offset = 0 */
+    CHECK(fwrite(foot, 1, 16, f) == 16, "corrupt footer written");
+    rc = zvx_read_index(f, &back, &count, &back_ch, &nchapters);
+    CHECK(rc == -1, "footer with bogus offsets returns -1");
+    fclose(f);
+
+    /* Footer present but the index count field disagrees with the
+     * stored count: write a real index, then patch the footer. */
+    {
+        static const zvx_index_entry entries[] = {
+            { 0, 32, 100, 'V', 1 },
+        };
+        uint8_t pad[256];
+        f = tmpfile();
+        if (f == NULL) {
+            CHECK(0, "count-mismatch tmpfile");
+            return;
+        }
+        memset(pad, 0, sizeof(pad));
+        if (fwrite(pad, 1, sizeof(pad), f) != sizeof(pad)) {
+            CHECK(0, "count-mismatch pad written");
+            fclose(f);
+            return;
+        }
+        if (zvx_write_index(f, entries, 1, NULL, 0) != 0) {
+            CHECK(0, "count-mismatch index written");
+            fclose(f);
+            return;
+        }
+        /* Footer count lives at file_size - 8. */
+        if (fseek(f, -8, SEEK_END) != 0) {
+            CHECK(0, "count-mismatch seek");
+            fclose(f);
+            return;
+        }
+        {
+            uint8_t bad[4] = { 7, 0, 0, 0 };
+            if (fwrite(bad, 1, 4, f) != 4) {
+                CHECK(0, "count-mismatch patch written");
+                fclose(f);
+                return;
+            }
+        }
+        rc = zvx_read_index(f, &back, &count, &back_ch, &nchapters);
+        CHECK(rc == -1, "footer count mismatch returns -1");
+        fclose(f);
+    }
+}
+
+static void test_frames_end(void)
+{
+    static const zvx_index_entry entries[] = {
+        { 0, 32, 100, 'V', 1 },
+    };
+    static const zvx_chapter chapters[] = {
+        { 0, (char *)"Start" },
+    };
+    FILE *f = tmpfile();
+    uint8_t pad[256];
+    long end;
+
+    if (f == NULL) {
+        CHECK(0, "frames-end tmpfile");
+        return;
+    }
+    memset(pad, 0, sizeof(pad));
+    CHECK(fwrite(pad, 1, sizeof(pad), f) == sizeof(pad),
+          "frames-end pad written");
+    CHECK(zvx_write_index(f, entries, 1, chapters, 1) == 0,
+          "frames-end index written");
+    /* Frames end where the metadata starts: 256. */
+    end = zvx_index_frames_end(f);
+    CHECK(end == 256, "frames end is the metadata offset");
+    fclose(f);
+
+    /* No chapters: frames end at the index offset. */
+    f = tmpfile();
+    if (f == NULL) {
+        CHECK(0, "frames-end-2 tmpfile");
+        return;
+    }
+    if (fwrite(pad, 1, sizeof(pad), f) != sizeof(pad)) {
+        CHECK(0, "frames-end-2 pad written");
+        fclose(f);
+        return;
+    }
+    CHECK(zvx_write_index(f, entries, 1, NULL, 0) == 0,
+          "frames-end-2 index written");
+    end = zvx_index_frames_end(f);
+    CHECK(end == 256, "frames end is the index offset");
+    fclose(f);
+
+    /* No footer at all. */
+    f = tmpfile();
+    if (f == NULL) {
+        CHECK(0, "frames-end-3 tmpfile");
+        return;
+    }
+    if (fwrite(pad, 1, sizeof(pad), f) != sizeof(pad)) {
+        CHECK(0, "frames-end-3 pad written");
+        fclose(f);
+        return;
+    }
+    end = zvx_index_frames_end(f);
+    CHECK(end == -1, "frames end is -1 without footer");
+    fclose(f);
+}
+
+int main(void)
+{
+    test_roundtrip();
+    test_no_chapters();
+    test_find_keyframe();
+    test_no_index();
+    test_corrupt_footer();
+    test_frames_end();
+
+    if (failures == 0) {
+        printf("all tests passed\n");
+        return 0;
+    }
+    printf("%d test(s) failed\n", failures);
+    return 1;
+}

@@ -1,19 +1,25 @@
-/* zvxenc - encode raw RGB24 video into a .zvx file (v0.3).
+/* zvxenc - encode raw video into a .zvx file (v0.4).
  *
  * usage: zvxenc -w <width> -h <height> [-r <fps>] [-a <audio.pcm>
  *               --rate <sample-rate> --channels <n>]
- *               [--keyint <n>] [--no-inter] -o <out.zvx> <in.raw>
+ *               [--keyint <n>] [--no-inter]
+ *               [--depth <8|10|12|16>] [--alpha]
+ *               [--chapter <frame>:<title>] (repeatable)
+ *               -o <out.zvx> <in.raw>
  *
- * The input is packed RGB24 frames, width*height*3 bytes each.
- * The audio file is raw PCM, stored as one audio frame.
- * Frames 0, keyint, 2*keyint, ... are keyframes (default keyint 30);
- * --no-inter encodes every frame as a keyframe.
+ * The input is packed frames: 3 channels (RGB) or 4 with --alpha,
+ * 1 byte per sample at 8-bit, 2 bytes (little-endian uint16) at
+ * 10/12/16-bit. The audio file is raw PCM, stored as one audio
+ * frame. Frames 0, keyint, 2*keyint, ... are keyframes (default
+ * keyint 30); --no-inter encodes every frame as a keyframe.
+ * A seek index and the chapters are written after the last frame.
  */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "zvx/zvx.h"
+#include "../src/index.h"
 
 static void usage(const char *prog)
 {
@@ -22,6 +28,8 @@ static void usage(const char *prog)
         "usage: %s -w <width> -h <height> [-r <fps>] [-a <audio.pcm>\n"
         "               --rate <sample-rate> --channels <n>]\n"
         "               [--keyint <n>] [--no-inter]\n"
+        "               [--depth <8|10|12|16>] [--alpha]\n"
+        "               [--chapter <frame>:<title>]\n"
         "               -o <out.zvx> <in.raw>\n",
         zvx_version_string(), prog);
 }
@@ -62,7 +70,7 @@ int main(int argc, char **argv)
 {
     uint32_t width = 0, height = 0, fps = 30;
     uint32_t rate = 0, keyint = 30;
-    int channels = 0;
+    int channels = 0, bit_depth = 8, has_alpha = 0;
     const char *audio_path = NULL;
     const char *out_path = NULL;
     const char *in_path = NULL;
@@ -74,7 +82,11 @@ int main(int argc, char **argv)
     size_t frames, i;
     size_t total_out = 0;
     size_t keyframes = 0, predicted = 0, key_bytes = 0, pred_bytes = 0;
-    uint16_t *planes[3] = { NULL, NULL, NULL };
+    zvx_chapter *chapters = NULL;
+    size_t nchapters = 0, chapters_cap = 0;
+    zvx_index_entry *index_entries = NULL;
+    size_t nindex = 0;
+    uint16_t *planes[4] = { NULL, NULL, NULL, NULL };
     FILE *out = NULL;
     int rc = 1, r;
 
@@ -105,6 +117,53 @@ int main(int argc, char **argv)
             keyint = (uint32_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--no-inter") == 0)
             keyint = 1;
+        else if (strcmp(argv[i], "--depth") == 0 && i + 1 < (size_t)argc) {
+            bit_depth = atoi(argv[++i]);
+            if (bit_depth != 8 && bit_depth != 10 &&
+                bit_depth != 12 && bit_depth != 16) {
+                fprintf(stderr,
+                        "zvxenc: --depth must be 8, 10, 12 or 16\n");
+                return 1;
+            }
+        } else if (strcmp(argv[i], "--alpha") == 0)
+            has_alpha = 1;
+        else if (strcmp(argv[i], "--chapter") == 0 && i + 1 < (size_t)argc) {
+            const char *spec = argv[++i];
+            char *colon = strchr(spec, ':');
+            char *end = NULL;
+            long fno;
+            if (colon == NULL || colon == spec || colon[1] == '\0') {
+                fprintf(stderr,
+                        "zvxenc: --chapter needs <frame>:<title>\n");
+                return 1;
+            }
+            fno = strtol(spec, &end, 10);
+            if (end != colon || fno < 0) {
+                fprintf(stderr,
+                        "zvxenc: bad chapter frame number in '%s'\n", spec);
+                return 1;
+            }
+            if (nchapters == chapters_cap) {
+                size_t ncap = chapters_cap > 0 ? chapters_cap * 2 : 4;
+                zvx_chapter *nc = (zvx_chapter *)realloc(
+                    chapters, ncap * sizeof(*nc));
+                if (nc == NULL) {
+                    fprintf(stderr, "zvxenc: out of memory\n");
+                    return 1;
+                }
+                chapters = nc;
+                chapters_cap = ncap;
+            }
+            chapters[nchapters].start_frame = (uint32_t)fno;
+            chapters[nchapters].title = (char *)malloc(
+                strlen(colon + 1) + 1);
+            if (chapters[nchapters].title == NULL) {
+                fprintf(stderr, "zvxenc: out of memory\n");
+                return 1;
+            }
+            strcpy(chapters[nchapters].title, colon + 1);
+            nchapters++;
+        }
         else if (strcmp(argv[i], "-o") == 0 && i + 1 < (size_t)argc)
             out_path = argv[++i];
         else if (argv[i][0] != '-')
@@ -132,9 +191,9 @@ int main(int argc, char **argv)
     vi.fps_num = fps;
     vi.fps_den = 1;
     vi.color = ZVX_COLOR_RGB;
-    vi.bit_depth = 8;
+    vi.bit_depth = (uint8_t)bit_depth;
     vi.transfer = ZVX_TRANSFER_SDR;
-    vi.has_alpha = 0;
+    vi.has_alpha = (uint8_t)has_alpha;
 
     memset(&ai, 0, sizeof(ai));
     if (audio_path != NULL) {
@@ -154,13 +213,24 @@ int main(int argc, char **argv)
         fprintf(stderr, "zvxenc: cannot read %s\n", in_path);
         goto done;
     }
-    frame_bytes = (size_t)width * height * 3;
+    frame_bytes = (size_t)width * height * (size_t)(has_alpha ? 4 : 3) *
+                  (size_t)(bit_depth == 8 ? 1 : 2);
     if (raw_len == 0 || raw_len % frame_bytes != 0) {
         fprintf(stderr, "zvxenc: %s size is not a whole number of frames\n",
                 in_path);
         goto done;
     }
     frames = raw_len / frame_bytes;
+
+    for (i = 0; i < nchapters; i++) {
+        if (chapters[i].start_frame >= frames) {
+            fprintf(stderr,
+                    "zvxenc: chapter at frame %u is past the last "
+                    "frame (%zu)\n",
+                    chapters[i].start_frame, frames - 1);
+            goto done;
+        }
+    }
 
     if (audio_path != NULL) {
         pcm = read_whole_file(audio_path, &pcm_len);
@@ -183,11 +253,17 @@ int main(int argc, char **argv)
 
     max_coded = zvx_encode_frame_max_size(&vi);
     coded = (uint8_t *)malloc(max_coded);
+    index_entries = (zvx_index_entry *)malloc(
+        (frames + 1) * sizeof(*index_entries));
     planes[0] = (uint16_t *)malloc((size_t)width * height * sizeof(uint16_t));
     planes[1] = (uint16_t *)malloc((size_t)width * height * sizeof(uint16_t));
     planes[2] = (uint16_t *)malloc((size_t)width * height * sizeof(uint16_t));
-    if (coded == NULL || planes[0] == NULL || planes[1] == NULL ||
-        planes[2] == NULL) {
+    if (has_alpha)
+        planes[3] = (uint16_t *)malloc((size_t)width * height *
+                                       sizeof(uint16_t));
+    if (coded == NULL || index_entries == NULL || planes[0] == NULL ||
+        planes[1] == NULL || planes[2] == NULL ||
+        (has_alpha && planes[3] == NULL)) {
         fprintf(stderr, "zvxenc: out of memory\n");
         goto done;
     }
@@ -199,15 +275,25 @@ int main(int argc, char **argv)
             size_t out_len = 0;
             uint32_t x, y;
             int is_key = (i % keyint == 0);
+            int nch = has_alpha ? 4 : 3;
+            int sb = bit_depth == 8 ? 1 : 2;
 
-            /* Packed RGB24 -> planar. */
+            /* Packed samples -> planar. */
             for (y = 0; y < height; y++) {
                 for (x = 0; x < width; x++) {
-                    size_t s = ((size_t)y * width + x) * 3;
+                    size_t s = ((size_t)y * width + x) * (size_t)nch *
+                               (size_t)sb;
                     size_t d = (size_t)y * width + x;
-                    planes[0][d] = src[s + 0];
-                    planes[1][d] = src[s + 1];
-                    planes[2][d] = src[s + 2];
+                    int ch;
+                    for (ch = 0; ch < nch; ch++) {
+                        planes[ch][d] =
+                            sb == 1
+                                ? src[s + (size_t)ch]
+                                : (uint16_t)(src[s + (size_t)ch * 2] |
+                                             ((uint16_t)src[s + (size_t)ch * 2 +
+                                                           1]
+                                              << 8));
+                    }
                 }
             }
             memset(&frame, 0, sizeof(frame));
@@ -216,7 +302,9 @@ int main(int argc, char **argv)
             frame.planes[0] = planes[0];
             frame.planes[1] = planes[1];
             frame.planes[2] = planes[2];
-            frame.stride[0] = frame.stride[1] = frame.stride[2] = width;
+            frame.planes[3] = has_alpha ? planes[3] : NULL;
+            frame.stride[0] = frame.stride[1] = frame.stride[2] =
+                frame.stride[3] = width;
 
             r = is_key
                     ? zvx_encode_keyframe(enc, &frame, coded, max_coded,
@@ -226,6 +314,20 @@ int main(int argc, char **argv)
             if (r != ZVX_OK) {
                 fprintf(stderr, "zvxenc: frame %zu failed (%d)\n", i, r);
                 goto done;
+            }
+            {
+                long off = ftell(out);
+                if (off < 0) {
+                    fprintf(stderr,
+                            "zvxenc: cannot tell output position\n");
+                    goto done;
+                }
+                index_entries[nindex].frame_no = (uint32_t)i;
+                index_entries[nindex].offset = (uint64_t)off;
+                index_entries[nindex].payload_len = (uint32_t)out_len;
+                index_entries[nindex].type = 'V';
+                index_entries[nindex].keyframe = is_key ? 1 : 0;
+                nindex++;
             }
             r = zvx_write_frame_header(out, 'V', (uint32_t)i,
                                        (uint32_t)out_len);
@@ -245,6 +347,17 @@ int main(int argc, char **argv)
     }
 
     if (pcm != NULL) {
+        long off = ftell(out);
+        if (off < 0) {
+            fprintf(stderr, "zvxenc: cannot tell output position\n");
+            goto done;
+        }
+        index_entries[nindex].frame_no = 0;
+        index_entries[nindex].offset = (uint64_t)off;
+        index_entries[nindex].payload_len = (uint32_t)pcm_len;
+        index_entries[nindex].type = 'A';
+        index_entries[nindex].keyframe = 0;
+        nindex++;
         r = zvx_write_frame_header(out, 'A', 0, (uint32_t)pcm_len);
         if (r != ZVX_OK ||
             fwrite(pcm, 1, pcm_len, out) != pcm_len) {
@@ -253,6 +366,18 @@ int main(int argc, char **argv)
         }
         total_out += 12 + pcm_len;
     }
+
+    if (zvx_write_index(out, index_entries, nindex, chapters,
+                        nchapters) != 0) {
+        fprintf(stderr, "zvxenc: cannot write index\n");
+        goto done;
+    }
+    {
+        long end = ftell(out);
+        if (end >= 0)
+            total_out = (size_t)end;
+    }
+    printf("index: %zu entries, %zu chapters\n", nindex, nchapters);
 
     printf("encoded %zu frame(s) (%zu keyframes, %zu predicted), "
            "%zu bytes in, %zu bytes out (%.1f%%)\n",
@@ -275,9 +400,14 @@ done:
     free(raw);
     free(coded);
     free(pcm);
+    free(index_entries);
+    for (i = 0; i < nchapters; i++)
+        free(chapters[i].title);
+    free(chapters);
     free(planes[0]);
     free(planes[1]);
     free(planes[2]);
+    free(planes[3]);
     zvx_encoder_destroy(enc);
     return rc;
 }

@@ -1,14 +1,16 @@
-/* zvx.c - libzvx implementation (v0.3: inter, tiles, rANS).
+/* zvx.c - libzvx implementation (v0.4: HDR, alpha, index).
  *
  * The v1 tile codec (MED + Rice) lives in codec.c and is kept for
  * reading v0.2 files. The v2 frame codec (tiles, inter prediction,
- * rANS) lives in codec2.c. This file holds the public API: version,
- * magic check, encoder / decoder contexts, frame encode / decode,
- * and container I/O.
+ * rANS) lives in codec2.c and is kept for v0.3 files. The v3 frame
+ * codec (HDR bit depths, alpha) lives in codec3.c. This file holds
+ * the public API: version, magic check, encoder / decoder contexts,
+ * frame encode / decode, and container I/O.
  */
 #include "zvx/zvx.h"
 #include "codec.h"
 #include "codec2.h"
+#include "codec3.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -37,7 +39,7 @@
 
 const char *zvx_version_string(void)
 {
-    return "0.3.0";
+    return "0.4.0";
 }
 
 int zvx_check_magic(const uint8_t *data, size_t len)
@@ -97,16 +99,56 @@ struct zvx_encoder {
     zvx_video_info video;
     zvx_audio_info audio;
     int has_audio;
-    uint8_t *prev;      /* previous frame, packed RGB24 */
+    uint8_t *prev;      /* previous frame, packed RGB24 (v2) */
     int have_prev;
+    uint16_t *prev_planes[4]; /* previous frame, planar (v3) */
+    int have_prev_planes;
 };
 
 struct zvx_decoder {
-    uint8_t *ref;       /* last decoded frame, packed RGB24 */
+    uint8_t *ref;       /* last decoded frame, packed RGB24 (v2) */
     uint32_t ref_w, ref_h;
     int have_ref;
-    int container_version; /* 1 or 2, default 2 */
+    uint16_t *ref_planes[4]; /* last decoded frame, planar (v3) */
+    uint32_t ref_planes_w, ref_planes_h;
+    int have_ref_planes;
+    int container_version; /* 1, 2 or 3, default 3 */
 };
+
+/* Container version for a stream: v3 when it needs HDR or alpha,
+ * v2 otherwise (v1 is only ever read, never written). */
+static int container_version_for(const zvx_video_info *video)
+{
+    return (video->bit_depth > 8 || video->has_alpha) ? 3 : 2;
+}
+
+/* Free a planar reference and null the pointers. */
+static void free_planes(uint16_t *planes[4])
+{
+    int i;
+    for (i = 0; i < 4; i++) {
+        free(planes[i]);
+        planes[i] = NULL;
+    }
+}
+
+/* Allocate planar reference storage (stride = width), freeing any
+ * previous one. Returns 0 on success, -1 on allocation failure. */
+static int alloc_planes(uint16_t *planes[4], uint32_t w, uint32_t h,
+                        int has_alpha)
+{
+    int i, nch = has_alpha ? 4 : 3;
+
+    free_planes(planes);
+    for (i = 0; i < nch; i++) {
+        planes[i] = (uint16_t *)malloc((size_t)w * h * sizeof(uint16_t));
+        if (planes[i] == NULL) {
+            free_planes(planes);
+            return -1;
+        }
+    }
+    return 0;
+}
 
 static int video_info_valid(const zvx_video_info *video)
 {
@@ -152,6 +194,7 @@ void zvx_encoder_destroy(zvx_encoder *enc)
     if (enc == NULL)
         return;
     free(enc->prev);
+    free_planes(enc->prev_planes);
     free(enc);
 }
 
@@ -168,6 +211,7 @@ void zvx_decoder_destroy(zvx_decoder *dec)
     if (dec == NULL)
         return;
     free(dec->ref);
+    free_planes(dec->ref_planes);
     free(dec);
 }
 
@@ -175,7 +219,7 @@ void zvx_decoder_set_container_version(zvx_decoder *dec, int version)
 {
     if (dec == NULL)
         return;
-    if (version == 1 || version == 2)
+    if (version == 1 || version == 2 || version == 3)
         dec->container_version = version;
 }
 
@@ -185,7 +229,10 @@ size_t zvx_encode_frame_max_size(const zvx_video_info *video)
 {
     if (!video_info_valid(video))
         return 0;
-    return zvx_codec2_max_size(video->width, video->height);
+    if (video->bit_depth == 8 && !video->has_alpha)
+        return zvx_codec2_max_size(video->width, video->height);
+    return zvx_codec3_max_size(video->width, video->height,
+                               video->has_alpha);
 }
 
 /* Pack planar 16-bit planes into packed RGB24. Caller frees. */
@@ -227,18 +274,23 @@ static void unpack_frame(const uint8_t *packed, zvx_frame *frame,
     }
 }
 
+static int encode_frame_v2(zvx_encoder *enc, const zvx_frame *frame,
+                           int keyframe, uint8_t *out, size_t out_cap,
+                           size_t *out_len);
+static int encode_frame_v3(zvx_encoder *enc, const zvx_frame *frame,
+                           int keyframe, uint8_t *out, size_t out_cap,
+                           size_t *out_len);
+
 static int encode_frame_inner(zvx_encoder *enc, const zvx_frame *frame,
                               int keyframe, uint8_t *out, size_t out_cap,
                               size_t *out_len)
 {
-    uint8_t *packed;
     uint32_t w, h;
-    size_t need, got;
 
     if (enc == NULL || frame == NULL || out == NULL || out_len == NULL)
         return ZVX_ERR_BAD_PARAM;
-    /* v0.3: RGB 8-bit only. */
-    if (enc->video.color != ZVX_COLOR_RGB || enc->video.bit_depth != 8)
+    /* v0.4: RGB only (YCbCr still rejected); any bit depth. */
+    if (enc->video.color != ZVX_COLOR_RGB)
         return ZVX_ERR_BAD_PARAM;
     w = enc->video.width;
     h = enc->video.height;
@@ -247,9 +299,29 @@ static int encode_frame_inner(zvx_encoder *enc, const zvx_frame *frame,
     if (frame->planes[0] == NULL || frame->planes[1] == NULL ||
         frame->planes[2] == NULL)
         return ZVX_ERR_BAD_PARAM;
+    if (enc->video.has_alpha && frame->planes[3] == NULL)
+        return ZVX_ERR_BAD_PARAM;
     if (frame->stride[0] < w || frame->stride[1] < w ||
         frame->stride[2] < w)
         return ZVX_ERR_BAD_PARAM;
+    if (enc->video.has_alpha && frame->stride[3] < w)
+        return ZVX_ERR_BAD_PARAM;
+
+    if (enc->video.bit_depth == 8 && !enc->video.has_alpha)
+        return encode_frame_v2(enc, frame, keyframe, out, out_cap,
+                               out_len);
+    return encode_frame_v3(enc, frame, keyframe, out, out_cap, out_len);
+}
+
+/* 8-bit RGB, no alpha: v2 codec (packed RGB24, codec2.c). */
+static int encode_frame_v2(zvx_encoder *enc, const zvx_frame *frame,
+                           int keyframe, uint8_t *out, size_t out_cap,
+                           size_t *out_len)
+{
+    uint8_t *packed;
+    uint32_t w = enc->video.width, h = enc->video.height;
+    size_t need, got;
+
     need = zvx_codec2_max_size(w, h);
     if (need == 0 || out_cap < need)
         return ZVX_ERR_BUFFER;
@@ -284,6 +356,53 @@ static int encode_frame_inner(zvx_encoder *enc, const zvx_frame *frame,
     return ZVX_OK;
 }
 
+/* HDR (10/12/16-bit) or alpha: v3 codec (planar, codec3.c). */
+static int encode_frame_v3(zvx_encoder *enc, const zvx_frame *frame,
+                           int keyframe, uint8_t *out, size_t out_cap,
+                           size_t *out_len)
+{
+    uint32_t w = enc->video.width, h = enc->video.height;
+    uint32_t strides[4];
+    const uint16_t *planes[4];
+    size_t need, got;
+    int i, nch = enc->video.has_alpha ? 4 : 3;
+
+    need = zvx_codec3_max_size(w, h, enc->video.has_alpha);
+    if (need == 0 || out_cap < need)
+        return ZVX_ERR_BUFFER;
+    for (i = 0; i < 4; i++) {
+        strides[i] = (uint32_t)frame->stride[i];
+        planes[i] = frame->planes[i];
+    }
+    got = zvx_codec3_encode_frame(
+        planes, strides,
+        (keyframe || !enc->have_prev_planes) ? NULL
+                                            : (const uint16_t **)
+                                                  enc->prev_planes,
+        keyframe || !enc->have_prev_planes, w, h,
+        enc->video.bit_depth, enc->video.has_alpha, out, out_cap);
+    if (got == 0)
+        return ZVX_ERR_BUFFER;
+    /* Keep this frame as the reference for the next one. */
+    if (!enc->have_prev_planes ||
+        enc->prev_planes[0] == NULL) {
+        if (alloc_planes(enc->prev_planes, w, h,
+                         enc->video.has_alpha) != 0)
+            return ZVX_ERR_IO;
+    }
+    for (i = 0; i < nch; i++) {
+        uint32_t y;
+        for (y = 0; y < h; y++) {
+            memcpy(enc->prev_planes[i] + (size_t)y * w,
+                   frame->planes[i] + (size_t)y * frame->stride[i],
+                   (size_t)w * sizeof(uint16_t));
+        }
+    }
+    enc->have_prev_planes = 1;
+    *out_len = got;
+    return ZVX_OK;
+}
+
 int zvx_encode_frame(zvx_encoder *enc, const zvx_frame *frame,
                      uint8_t *out, size_t out_cap, size_t *out_len)
 {
@@ -296,12 +415,17 @@ int zvx_encode_keyframe(zvx_encoder *enc, const zvx_frame *frame,
     return encode_frame_inner(enc, frame, 1, out, out_cap, out_len);
 }
 
+static int decode_frame_v1(zvx_decoder *dec, const uint8_t *data,
+                           size_t len, zvx_frame *frame);
+static int decode_frame_v2(zvx_decoder *dec, const uint8_t *data,
+                           size_t len, zvx_frame *frame);
+static int decode_frame_v3(zvx_decoder *dec, const uint8_t *data,
+                           size_t len, zvx_frame *frame);
+
 int zvx_decode_frame(zvx_decoder *dec, const uint8_t *data, size_t len,
                      zvx_frame *frame)
 {
-    uint8_t *packed;
     uint32_t w, h;
-    int rc;
 
     if (dec == NULL || data == NULL || frame == NULL)
         return ZVX_ERR_BAD_PARAM;
@@ -316,17 +440,50 @@ int zvx_decode_frame(zvx_decoder *dec, const uint8_t *data, size_t len,
         frame->stride[2] < w)
         return ZVX_ERR_BAD_PARAM;
 
+    if (dec->container_version == 1)
+        return decode_frame_v1(dec, data, len, frame);
+    if (dec->container_version == 2)
+        return decode_frame_v2(dec, data, len, frame);
+    return decode_frame_v3(dec, data, len, frame);
+}
+
+/* v0.2 file: single-tile Rice payload, no reference. */
+static int decode_frame_v1(zvx_decoder *dec, const uint8_t *data,
+                           size_t len, zvx_frame *frame)
+{
+    uint8_t *packed;
+    uint32_t w = frame->width, h = frame->height;
+    int rc;
+
+    (void)dec;
+
     packed = (uint8_t *)malloc((size_t)w * h * 3);
     if (packed == NULL)
         return ZVX_ERR_IO;
-    if (dec->container_version == 1) {
-        /* v0.2 file: single-tile Rice payload, no reference. */
-        rc = zvx_codec_decode_tile(data, len, packed, w, h);
-    } else {
-        rc = zvx_codec2_decode_frame(data, len,
-                                     dec->have_ref ? dec->ref : NULL,
-                                     packed, w, h);
+    rc = zvx_codec_decode_tile(data, len, packed, w, h);
+    if (rc != 0) {
+        free(packed);
+        return ZVX_ERR_CORRUPT;
     }
+    unpack_frame(packed, frame, w, h);
+    free(packed);
+    return ZVX_OK;
+}
+
+/* v0.3 file: v2 codec (packed RGB24, codec2.c). */
+static int decode_frame_v2(zvx_decoder *dec, const uint8_t *data,
+                           size_t len, zvx_frame *frame)
+{
+    uint8_t *packed;
+    uint32_t w = frame->width, h = frame->height;
+    int rc;
+
+    packed = (uint8_t *)malloc((size_t)w * h * 3);
+    if (packed == NULL)
+        return ZVX_ERR_IO;
+    rc = zvx_codec2_decode_frame(data, len,
+                                 dec->have_ref ? dec->ref : NULL,
+                                 packed, w, h);
     if (rc != 0) {
         free(packed);
         return ZVX_ERR_CORRUPT;
@@ -349,6 +506,61 @@ int zvx_decode_frame(zvx_decoder *dec, const uint8_t *data, size_t len,
     return ZVX_OK;
 }
 
+/* v0.4 file: v3 codec (planar, HDR + alpha, codec3.c). The payload
+ * header carries the bit depth and the alpha flag, so the decoder
+ * needs no stream state beyond the reference frame. */
+static int decode_frame_v3(zvx_decoder *dec, const uint8_t *data,
+                           size_t len, zvx_frame *frame)
+{
+    uint32_t w = frame->width, h = frame->height;
+    uint32_t strides[4];
+    int bit_depth, has_alpha, i, nch;
+    int rc;
+
+    if (len < 12)
+        return ZVX_ERR_CORRUPT;
+    bit_depth = data[9];
+    has_alpha = data[10];
+    if (bit_depth != 8 && bit_depth != 10 && bit_depth != 12 &&
+        bit_depth != 16)
+        return ZVX_ERR_CORRUPT;
+    if (has_alpha != 0 && has_alpha != 1)
+        return ZVX_ERR_CORRUPT;
+    if (has_alpha) {
+        if (frame->planes[3] == NULL || frame->stride[3] < w)
+            return ZVX_ERR_BAD_PARAM;
+    }
+    for (i = 0; i < 4; i++)
+        strides[i] = (uint32_t)frame->stride[i];
+    rc = zvx_codec3_decode_frame(
+        data, len,
+        (dec->have_ref_planes && dec->ref_planes[0] != NULL)
+            ? (const uint16_t **)dec->ref_planes
+            : NULL,
+        frame->planes, strides, w, h, bit_depth, has_alpha);
+    if (rc != 0)
+        return ZVX_ERR_CORRUPT;
+    /* Keep this frame as the reference for the next one. */
+    nch = has_alpha ? 4 : 3;
+    if (!dec->have_ref_planes || dec->ref_planes[0] == NULL ||
+        dec->ref_planes_w != w || dec->ref_planes_h != h) {
+        if (alloc_planes(dec->ref_planes, w, h, has_alpha) != 0)
+            return ZVX_ERR_IO;
+        dec->ref_planes_w = w;
+        dec->ref_planes_h = h;
+    }
+    for (i = 0; i < nch; i++) {
+        uint32_t y;
+        for (y = 0; y < h; y++) {
+            memcpy(dec->ref_planes[i] + (size_t)y * w,
+                   frame->planes[i] + (size_t)y * frame->stride[i],
+                   (size_t)w * sizeof(uint16_t));
+        }
+    }
+    dec->have_ref_planes = 1;
+    return ZVX_OK;
+}
+
 /* --- container I/O --- */
 
 int zvx_write_header(FILE *f, const zvx_video_info *video,
@@ -367,7 +579,7 @@ int zvx_write_header(FILE *f, const zvx_video_info *video,
         return ZVX_ERR_BAD_PARAM;
 
     memcpy(hdr, ZVX_MAGIC, ZVX_MAGIC_LEN);
-    hdr[4] = ZVX_CONTAINER_VERSION;
+    hdr[4] = (uint8_t)container_version_for(video);
     hdr[5] = (uint8_t)((audio != NULL ? ZVX_FLAG_HAS_AUDIO : 0) |
                        (video->has_alpha ? ZVX_FLAG_HAS_ALPHA : 0));
     write_u16le(hdr + 6, ZVX_HEADER_LEN);
@@ -433,7 +645,7 @@ int zvx_read_header_ex(FILE *f, zvx_video_info *video,
         return rc == ZVX_ERR_EOF ? ZVX_ERR_CORRUPT : rc;
     if (zvx_check_magic(hdr, ZVX_MAGIC_LEN) != ZVX_OK)
         return ZVX_ERR_BAD_MAGIC;
-    if (hdr[4] != 1 && hdr[4] != ZVX_CONTAINER_VERSION)
+    if (hdr[4] != 1 && hdr[4] != 2 && hdr[4] != 3)
         return ZVX_ERR_CORRUPT;
     if (read_u16le(hdr + 6) != ZVX_HEADER_LEN)
         return ZVX_ERR_CORRUPT;
