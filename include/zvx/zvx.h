@@ -4,18 +4,22 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 #define ZVX_VERSION_MAJOR 0
-#define ZVX_VERSION_MINOR 1
+#define ZVX_VERSION_MINOR 2
 #define ZVX_VERSION_PATCH 0
 
 /* Magic bytes at the start of every .zvx file: "ZVX1" */
 #define ZVX_MAGIC "ZVX1"
 #define ZVX_MAGIC_LEN 4
+
+/* Container version written in the file header. */
+#define ZVX_CONTAINER_VERSION 1
 
 /* Error codes (0 = ok, negative = error). */
 #define ZVX_OK 0
@@ -23,6 +27,9 @@ extern "C" {
 #define ZVX_ERR_BAD_MAGIC (-2)
 #define ZVX_ERR_BAD_PARAM (-3)
 #define ZVX_ERR_IO (-4)
+#define ZVX_ERR_BUFFER (-5)
+#define ZVX_ERR_CORRUPT (-6)
+#define ZVX_ERR_EOF (-7)
 
 /* Colour formats supported by the video stream. */
 typedef enum {
@@ -70,22 +77,45 @@ typedef struct {
 typedef struct zvx_encoder zvx_encoder;
 typedef struct zvx_decoder zvx_decoder;
 
-/* Library version as "0.1.0". */
+/* Library version as "0.2.0". */
 const char *zvx_version_string(void);
 
-/* --- Encoder (v0.2: intra-only first) --- */
+/* --- Encoder (v0.2: intra-only, RGB 8-bit) --- */
 zvx_encoder *zvx_encoder_create(const zvx_video_info *video,
                                 const zvx_audio_info *audio);
 void zvx_encoder_destroy(zvx_encoder *enc);
-/* Encode one frame. Returns ZVX_ERR_NOT_IMPLEMENTED until v0.2. */
+/* Worst-case coded size of one frame (for sizing the output buffer). */
+size_t zvx_encode_frame_max_size(const zvx_video_info *video);
+/* Encode one frame into out (out_cap must hold the max size).
+ * Only RGB 8-bit is supported in v0.2. */
 int zvx_encode_frame(zvx_encoder *enc, const zvx_frame *frame,
                      uint8_t *out, size_t out_cap, size_t *out_len);
 
 /* --- Decoder --- */
 zvx_decoder *zvx_decoder_create(void);
 void zvx_decoder_destroy(zvx_decoder *dec);
+/* Decode one coded frame payload into frame. frame must have width,
+ * height and planes[0..2] allocated (stride = width samples). */
+int zvx_decode_frame(zvx_decoder *dec, const uint8_t *data, size_t len,
+                     zvx_frame *frame);
 /* Check the 4 magic bytes. Returns ZVX_OK or ZVX_ERR_BAD_MAGIC. */
 int zvx_check_magic(const uint8_t *data, size_t len);
+
+/* --- Container I/O (see SPEC.md §3) --- */
+/* Write the file header + stream descriptors. audio may be NULL. */
+int zvx_write_header(FILE *f, const zvx_video_info *video,
+                     const zvx_audio_info *audio);
+/* Write one frame header. type is 'V' (video) or 'A' (audio). */
+int zvx_write_frame_header(FILE *f, uint8_t type, uint32_t frame_no,
+                           uint32_t payload_len);
+/* Read the file header + stream descriptors. audio is filled only
+ * when *has_audio comes back 1. */
+int zvx_read_header(FILE *f, zvx_video_info *video,
+                    zvx_audio_info *audio, int *has_audio);
+/* Read one frame: type, frame number and a malloc'd payload the
+ * caller must free. Returns ZVX_ERR_EOF at a clean end of file. */
+int zvx_read_frame(FILE *f, uint8_t *type, uint32_t *frame_no,
+                   uint8_t **payload, size_t *payload_len);
 
 #ifdef __cplusplus
 }

@@ -1,17 +1,40 @@
-/* zvx.c - libzvx implementation (skeleton v0.1).
+/* zvx.c - libzvx implementation (v0.2: intra-only codec).
  *
- * The codec itself lands in v0.2 (intra-only) and v0.3 (inter + rANS).
- * This file only carries the parts that already have a meaning:
- * version reporting and magic-byte checking.
+ * The codec core (MED prediction + Rice coding) lives in codec.c.
+ * This file holds the public API: version, magic check, encoder /
+ * decoder contexts, frame encode / decode, and container I/O.
  */
 #include "zvx/zvx.h"
+#include "codec.h"
 
 #include <stdlib.h>
 #include <string.h>
 
+/* Container layout (SPEC.md §3), all integers little-endian:
+ *   header:  "ZVX1" u8 version u8 flags u16 header_size (= 8)
+ *   video:   u32 w u32 h u32 fps_num u32 fps_den
+ *            u8 color u8 bit_depth u8 transfer u8 has_alpha u32 reserved
+ *   audio:   u32 sample_rate u16 channels u8 bits u8 reserved
+ *   frame:   u8 type u8 flags u32 frame_no u32 payload_len u16 reserved
+ */
+#define ZVX_HEADER_LEN 8
+#define ZVX_VIDEO_DESC_LEN 24
+#define ZVX_AUDIO_DESC_LEN 8
+#define ZVX_FRAME_HEADER_LEN 12
+
+#define ZVX_FLAG_HAS_AUDIO 0x01
+#define ZVX_FLAG_HAS_ALPHA 0x02
+#define ZVX_FLAG_HAS_INDEX 0x04
+
+#define ZVX_FRAME_VIDEO 'V'
+#define ZVX_FRAME_AUDIO 'A'
+
+/* Largest single frame payload the container reader accepts (512 MiB). */
+#define ZVX_MAX_PAYLOAD (512u * 1024u * 1024u)
+
 const char *zvx_version_string(void)
 {
-    return "0.1.0";
+    return "0.2.0";
 }
 
 int zvx_check_magic(const uint8_t *data, size_t len)
@@ -23,6 +46,50 @@ int zvx_check_magic(const uint8_t *data, size_t len)
     return ZVX_OK;
 }
 
+/* --- little-endian helpers --- */
+
+static void write_u16le(uint8_t *p, uint16_t v)
+{
+    p[0] = (uint8_t)(v & 0xffu);
+    p[1] = (uint8_t)((v >> 8) & 0xffu);
+}
+
+static void write_u32le(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v & 0xffu);
+    p[1] = (uint8_t)((v >> 8) & 0xffu);
+    p[2] = (uint8_t)((v >> 16) & 0xffu);
+    p[3] = (uint8_t)((v >> 24) & 0xffu);
+}
+
+static uint16_t read_u16le(const uint8_t *p)
+{
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+static uint32_t read_u32le(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static int write_all(FILE *f, const uint8_t *buf, size_t len)
+{
+    return (f == NULL || fwrite(buf, 1, len, f) != len) ? ZVX_ERR_IO
+                                                       : ZVX_OK;
+}
+
+static int read_all(FILE *f, uint8_t *buf, size_t len)
+{
+    if (f == NULL)
+        return ZVX_ERR_IO;
+    if (fread(buf, 1, len, f) != len)
+        return feof(f) ? ZVX_ERR_EOF : ZVX_ERR_IO;
+    return ZVX_OK;
+}
+
+/* --- encoder / decoder contexts --- */
+
 struct zvx_encoder {
     zvx_video_info video;
     zvx_audio_info audio;
@@ -33,17 +100,39 @@ struct zvx_decoder {
     int unused;
 };
 
+static int video_info_valid(const zvx_video_info *video)
+{
+    if (video == NULL || video->width == 0 || video->height == 0)
+        return 0;
+    if (video->width > 16384 || video->height > 16384)
+        return 0;
+    if ((uint64_t)video->width * video->height > 268435456ull)
+        return 0;
+    if (video->fps_den == 0)
+        return 0;
+    if (video->bit_depth != 8 && video->bit_depth != 10 &&
+        video->bit_depth != 12 && video->bit_depth != 16)
+        return 0;
+    return 1;
+}
+
 zvx_encoder *zvx_encoder_create(const zvx_video_info *video,
                                 const zvx_audio_info *audio)
 {
     zvx_encoder *enc;
-    if (video == NULL || video->width == 0 || video->height == 0)
+    if (!video_info_valid(video))
         return NULL;
     enc = (zvx_encoder *)calloc(1, sizeof(*enc));
     if (enc == NULL)
         return NULL;
     enc->video = *video;
     if (audio != NULL) {
+        if (audio->sample_rate == 0 || audio->channels == 0 ||
+            (audio->bits_per_sample != 16 &&
+             audio->bits_per_sample != 24)) {
+            free(enc);
+            return NULL;
+        }
         enc->audio = *audio;
         enc->has_audio = 1;
     }
@@ -55,18 +144,6 @@ void zvx_encoder_destroy(zvx_encoder *enc)
     free(enc);
 }
 
-int zvx_encode_frame(zvx_encoder *enc, const zvx_frame *frame,
-                     uint8_t *out, size_t out_cap, size_t *out_len)
-{
-    (void)enc;
-    (void)frame;
-    (void)out;
-    (void)out_cap;
-    (void)out_len;
-    /* The codec lands in v0.2. */
-    return ZVX_ERR_NOT_IMPLEMENTED;
-}
-
 zvx_decoder *zvx_decoder_create(void)
 {
     return (zvx_decoder *)calloc(1, sizeof(zvx_decoder));
@@ -75,4 +152,261 @@ zvx_decoder *zvx_decoder_create(void)
 void zvx_decoder_destroy(zvx_decoder *dec)
 {
     free(dec);
+}
+
+/* --- frame encode / decode --- */
+
+size_t zvx_encode_frame_max_size(const zvx_video_info *video)
+{
+    if (!video_info_valid(video))
+        return 0;
+    return zvx_codec_max_size(video->width, video->height);
+}
+
+int zvx_encode_frame(zvx_encoder *enc, const zvx_frame *frame,
+                     uint8_t *out, size_t out_cap, size_t *out_len)
+{
+    uint8_t *packed;
+    uint32_t w, h, x, y;
+    size_t need, got;
+
+    if (enc == NULL || frame == NULL || out == NULL || out_len == NULL)
+        return ZVX_ERR_BAD_PARAM;
+    /* v0.2: RGB 8-bit only. */
+    if (enc->video.color != ZVX_COLOR_RGB || enc->video.bit_depth != 8)
+        return ZVX_ERR_BAD_PARAM;
+    w = enc->video.width;
+    h = enc->video.height;
+    if (frame->width != w || frame->height != h)
+        return ZVX_ERR_BAD_PARAM;
+    if (frame->planes[0] == NULL || frame->planes[1] == NULL ||
+        frame->planes[2] == NULL)
+        return ZVX_ERR_BAD_PARAM;
+    if (frame->stride[0] < w || frame->stride[1] < w ||
+        frame->stride[2] < w)
+        return ZVX_ERR_BAD_PARAM;
+    need = zvx_codec_max_size(w, h);
+    if (need == 0 || out_cap < need)
+        return ZVX_ERR_BUFFER;
+
+    packed = (uint8_t *)malloc((size_t)w * h * 3);
+    if (packed == NULL)
+        return ZVX_ERR_IO;
+    /* Planar 16-bit containers -> packed RGB24. */
+    for (y = 0; y < h; y++) {
+        for (x = 0; x < w; x++) {
+            size_t dst = ((size_t)y * w + x) * 3;
+            packed[dst + 0] =
+                (uint8_t)(frame->planes[0][(size_t)y * frame->stride[0] + x] & 0xffu);
+            packed[dst + 1] =
+                (uint8_t)(frame->planes[1][(size_t)y * frame->stride[1] + x] & 0xffu);
+            packed[dst + 2] =
+                (uint8_t)(frame->planes[2][(size_t)y * frame->stride[2] + x] & 0xffu);
+        }
+    }
+    got = zvx_codec_encode_tile(packed, w, h, out, out_cap);
+    free(packed);
+    if (got == 0)
+        return ZVX_ERR_BUFFER;
+    *out_len = got;
+    return ZVX_OK;
+}
+
+int zvx_decode_frame(zvx_decoder *dec, const uint8_t *data, size_t len,
+                     zvx_frame *frame)
+{
+    uint8_t *packed;
+    uint32_t w, h, x, y;
+    int rc;
+
+    if (dec == NULL || data == NULL || frame == NULL)
+        return ZVX_ERR_BAD_PARAM;
+    w = frame->width;
+    h = frame->height;
+    if (w == 0 || h == 0 || w > 16384 || h > 16384)
+        return ZVX_ERR_BAD_PARAM;
+    if (frame->planes[0] == NULL || frame->planes[1] == NULL ||
+        frame->planes[2] == NULL)
+        return ZVX_ERR_BAD_PARAM;
+    if (frame->stride[0] < w || frame->stride[1] < w ||
+        frame->stride[2] < w)
+        return ZVX_ERR_BAD_PARAM;
+
+    packed = (uint8_t *)malloc((size_t)w * h * 3);
+    if (packed == NULL)
+        return ZVX_ERR_IO;
+    rc = zvx_codec_decode_tile(data, len, packed, w, h);
+    if (rc != 0) {
+        free(packed);
+        return ZVX_ERR_CORRUPT;
+    }
+    /* Packed RGB24 -> planar 16-bit containers. */
+    for (y = 0; y < h; y++) {
+        for (x = 0; x < w; x++) {
+            size_t src = ((size_t)y * w + x) * 3;
+            frame->planes[0][(size_t)y * frame->stride[0] + x] = packed[src + 0];
+            frame->planes[1][(size_t)y * frame->stride[1] + x] = packed[src + 1];
+            frame->planes[2][(size_t)y * frame->stride[2] + x] = packed[src + 2];
+        }
+    }
+    free(packed);
+    return ZVX_OK;
+}
+
+/* --- container I/O --- */
+
+int zvx_write_header(FILE *f, const zvx_video_info *video,
+                     const zvx_audio_info *audio)
+{
+    uint8_t hdr[ZVX_HEADER_LEN];
+    uint8_t desc[ZVX_VIDEO_DESC_LEN];
+    uint8_t adesc[ZVX_AUDIO_DESC_LEN];
+    int rc;
+
+    if (f == NULL || !video_info_valid(video))
+        return ZVX_ERR_BAD_PARAM;
+    if (audio != NULL &&
+        (audio->sample_rate == 0 || audio->channels == 0 ||
+         (audio->bits_per_sample != 16 && audio->bits_per_sample != 24)))
+        return ZVX_ERR_BAD_PARAM;
+
+    memcpy(hdr, ZVX_MAGIC, ZVX_MAGIC_LEN);
+    hdr[4] = ZVX_CONTAINER_VERSION;
+    hdr[5] = (uint8_t)((audio != NULL ? ZVX_FLAG_HAS_AUDIO : 0) |
+                       (video->has_alpha ? ZVX_FLAG_HAS_ALPHA : 0));
+    write_u16le(hdr + 6, ZVX_HEADER_LEN);
+    rc = write_all(f, hdr, sizeof(hdr));
+    if (rc != ZVX_OK)
+        return rc;
+
+    write_u32le(desc + 0, video->width);
+    write_u32le(desc + 4, video->height);
+    write_u32le(desc + 8, video->fps_num);
+    write_u32le(desc + 12, video->fps_den);
+    desc[16] = (uint8_t)video->color;
+    desc[17] = video->bit_depth;
+    desc[18] = (uint8_t)video->transfer;
+    desc[19] = video->has_alpha ? 1 : 0;
+    write_u32le(desc + 20, 0);
+    rc = write_all(f, desc, sizeof(desc));
+    if (rc != ZVX_OK)
+        return rc;
+
+    if (audio != NULL) {
+        write_u32le(adesc + 0, audio->sample_rate);
+        write_u16le(adesc + 4, audio->channels);
+        adesc[6] = audio->bits_per_sample;
+        adesc[7] = 0;
+        rc = write_all(f, adesc, sizeof(adesc));
+        if (rc != ZVX_OK)
+            return rc;
+    }
+    return ZVX_OK;
+}
+
+int zvx_write_frame_header(FILE *f, uint8_t type, uint32_t frame_no,
+                           uint32_t payload_len)
+{
+    uint8_t hdr[ZVX_FRAME_HEADER_LEN];
+
+    if (f == NULL)
+        return ZVX_ERR_BAD_PARAM;
+    if (type != ZVX_FRAME_VIDEO && type != ZVX_FRAME_AUDIO)
+        return ZVX_ERR_BAD_PARAM;
+    hdr[0] = type;
+    hdr[1] = 0;
+    write_u32le(hdr + 2, frame_no);
+    write_u32le(hdr + 6, payload_len);
+    write_u16le(hdr + 10, 0);
+    return write_all(f, hdr, sizeof(hdr));
+}
+
+int zvx_read_header(FILE *f, zvx_video_info *video,
+                    zvx_audio_info *audio, int *has_audio)
+{
+    uint8_t hdr[ZVX_HEADER_LEN];
+    uint8_t desc[ZVX_VIDEO_DESC_LEN];
+    uint8_t adesc[ZVX_AUDIO_DESC_LEN];
+    int rc;
+
+    if (f == NULL || video == NULL || has_audio == NULL)
+        return ZVX_ERR_BAD_PARAM;
+    rc = read_all(f, hdr, sizeof(hdr));
+    if (rc != ZVX_OK)
+        return rc == ZVX_ERR_EOF ? ZVX_ERR_CORRUPT : rc;
+    if (zvx_check_magic(hdr, ZVX_MAGIC_LEN) != ZVX_OK)
+        return ZVX_ERR_BAD_MAGIC;
+    if (hdr[4] != ZVX_CONTAINER_VERSION)
+        return ZVX_ERR_CORRUPT;
+    if (read_u16le(hdr + 6) != ZVX_HEADER_LEN)
+        return ZVX_ERR_CORRUPT;
+    *has_audio = (hdr[5] & ZVX_FLAG_HAS_AUDIO) != 0;
+
+    rc = read_all(f, desc, sizeof(desc));
+    if (rc != ZVX_OK)
+        return rc == ZVX_ERR_EOF ? ZVX_ERR_CORRUPT : rc;
+    video->width = read_u32le(desc + 0);
+    video->height = read_u32le(desc + 4);
+    video->fps_num = read_u32le(desc + 8);
+    video->fps_den = read_u32le(desc + 12);
+    video->color = (zvx_color_format)desc[16];
+    video->bit_depth = desc[17];
+    video->transfer = (zvx_transfer)desc[18];
+    video->has_alpha = desc[19] ? 1 : 0;
+    if (!video_info_valid(video))
+        return ZVX_ERR_CORRUPT;
+    if (video->color > ZVX_COLOR_YCBCR420 ||
+        video->transfer > ZVX_TRANSFER_HLG)
+        return ZVX_ERR_CORRUPT;
+
+    if (*has_audio) {
+        if (audio == NULL)
+            return ZVX_ERR_BAD_PARAM;
+        rc = read_all(f, adesc, sizeof(adesc));
+        if (rc != ZVX_OK)
+            return rc == ZVX_ERR_EOF ? ZVX_ERR_CORRUPT : rc;
+        audio->sample_rate = read_u32le(adesc + 0);
+        audio->channels = read_u16le(adesc + 4);
+        audio->bits_per_sample = adesc[6];
+        if (audio->sample_rate == 0 || audio->channels == 0 ||
+            (audio->bits_per_sample != 16 &&
+             audio->bits_per_sample != 24))
+            return ZVX_ERR_CORRUPT;
+    }
+    return ZVX_OK;
+}
+
+int zvx_read_frame(FILE *f, uint8_t *type, uint32_t *frame_no,
+                   uint8_t **payload, size_t *payload_len)
+{
+    uint8_t hdr[ZVX_FRAME_HEADER_LEN];
+    uint32_t len;
+    int rc;
+
+    if (f == NULL || type == NULL || frame_no == NULL ||
+        payload == NULL || payload_len == NULL)
+        return ZVX_ERR_BAD_PARAM;
+    rc = read_all(f, hdr, sizeof(hdr));
+    if (rc == ZVX_ERR_EOF)
+        return ZVX_ERR_EOF;
+    if (rc != ZVX_OK)
+        return rc;
+    if (hdr[0] != ZVX_FRAME_VIDEO && hdr[0] != ZVX_FRAME_AUDIO)
+        return ZVX_ERR_CORRUPT;
+    len = read_u32le(hdr + 6);
+    if (len > ZVX_MAX_PAYLOAD)
+        return ZVX_ERR_CORRUPT;
+    *payload = (uint8_t *)malloc(len > 0 ? len : 1);
+    if (*payload == NULL)
+        return ZVX_ERR_IO;
+    rc = read_all(f, *payload, len);
+    if (rc != ZVX_OK) {
+        free(*payload);
+        *payload = NULL;
+        return rc == ZVX_ERR_EOF ? ZVX_ERR_CORRUPT : rc;
+    }
+    *type = hdr[0];
+    *frame_no = read_u32le(hdr + 2);
+    *payload_len = len;
+    return ZVX_OK;
 }

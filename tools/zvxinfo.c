@@ -1,35 +1,111 @@
-/* zvxinfo - print the header of a .zvx file (skeleton v0.1). */
+/* zvxinfo - print the header and frame table of a .zvx file (v0.2). */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "zvx/zvx.h"
 
+static const char *color_name(zvx_color_format c)
+{
+    switch (c) {
+    case ZVX_COLOR_RGB:
+        return "RGB";
+    case ZVX_COLOR_YCBCR444:
+        return "YCbCr 4:4:4";
+    case ZVX_COLOR_YCBCR422:
+        return "YCbCr 4:2:2";
+    case ZVX_COLOR_YCBCR420:
+        return "YCbCr 4:2:0";
+    default:
+        return "unknown";
+    }
+}
+
+static const char *transfer_name(zvx_transfer t)
+{
+    switch (t) {
+    case ZVX_TRANSFER_SDR:
+        return "SDR";
+    case ZVX_TRANSFER_PQ:
+        return "PQ (HDR)";
+    case ZVX_TRANSFER_HLG:
+        return "HLG (HDR)";
+    default:
+        return "unknown";
+    }
+}
+
 int main(int argc, char **argv)
 {
     FILE *f;
-    uint8_t magic[ZVX_MAGIC_LEN];
-    int rc;
+    zvx_video_info vi;
+    zvx_audio_info ai;
+    int has_audio = 0, r;
+    size_t video_frames = 0, audio_frames = 0, video_bytes = 0,
+           audio_bytes = 0;
 
     if (argc < 2 || strcmp(argv[1], "--version") == 0) {
         printf("zvxinfo %s (libzvx %s)\n",
                zvx_version_string(), zvx_version_string());
         return 0;
     }
+    if (strcmp(argv[1], "--help") == 0) {
+        fprintf(stderr, "usage: %s <file.zvx>\n", argv[0]);
+        return 0;
+    }
+
     f = fopen(argv[1], "rb");
     if (f == NULL) {
         fprintf(stderr, "zvxinfo: cannot open %s\n", argv[1]);
         return 1;
     }
-    if (fread(magic, 1, sizeof(magic), f) != sizeof(magic)) {
-        fprintf(stderr, "zvxinfo: %s is too short for a ZVX file\n", argv[1]);
+    r = zvx_read_header(f, &vi, &ai, &has_audio);
+    if (r != ZVX_OK) {
+        fprintf(stderr, "zvxinfo: %s is not a valid ZVX file (%d)\n",
+                argv[1], r);
         fclose(f);
         return 1;
     }
-    fclose(f);
-    rc = zvx_check_magic(magic, sizeof(magic));
-    if (rc == ZVX_OK)
-        printf("%s: ZVX file (magic OK, v0.1 reader: header parsing lands in v0.2)\n", argv[1]);
+
+    printf("file: %s\n", argv[1]);
+    printf("format: ZVX container v%d\n", ZVX_CONTAINER_VERSION);
+    printf("video: %ux%u, %u/%u fps, %s, %u-bit, %s%s\n",
+           vi.width, vi.height, vi.fps_num, vi.fps_den,
+           color_name(vi.color), vi.bit_depth, transfer_name(vi.transfer),
+           vi.has_alpha ? ", alpha" : "");
+    if (has_audio)
+        printf("audio: %u Hz, %u channel(s), %u-bit PCM\n",
+               ai.sample_rate, ai.channels, ai.bits_per_sample);
     else
-        printf("%s: not a ZVX file (bad magic)\n", argv[1]);
-    return rc == ZVX_OK ? 0 : 1;
+        printf("audio: none\n");
+
+    for (;;) {
+        uint8_t type;
+        uint32_t frame_no;
+        uint8_t *payload = NULL;
+        size_t payload_len = 0;
+
+        r = zvx_read_frame(f, &type, &frame_no, &payload, &payload_len);
+        if (r == ZVX_ERR_EOF)
+            break;
+        if (r != ZVX_OK) {
+            fprintf(stderr, "zvxinfo: corrupt frame table (%d)\n", r);
+            free(payload);
+            fclose(f);
+            return 1;
+        }
+        if (type == 'V') {
+            video_frames++;
+            video_bytes += payload_len;
+        } else {
+            audio_frames++;
+            audio_bytes += payload_len;
+        }
+        free(payload);
+    }
+    fclose(f);
+
+    printf("frames: %zu video (%zu bytes coded), %zu audio (%zu bytes)\n",
+           video_frames, video_bytes, audio_frames, audio_bytes);
+    return 0;
 }
