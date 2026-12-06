@@ -40,9 +40,9 @@ int main(int argc, char **argv)
     FILE *f;
     zvx_video_info vi;
     zvx_audio_info ai;
-    int has_audio = 0, r;
+    int has_audio = 0, version = 2, r;
     size_t video_frames = 0, audio_frames = 0, video_bytes = 0,
-           audio_bytes = 0;
+           audio_bytes = 0, keyframes = 0, predicted = 0;
 
     if (argc < 2 || strcmp(argv[1], "--version") == 0) {
         printf("zvxinfo %s (libzvx %s)\n",
@@ -59,7 +59,7 @@ int main(int argc, char **argv)
         fprintf(stderr, "zvxinfo: cannot open %s\n", argv[1]);
         return 1;
     }
-    r = zvx_read_header(f, &vi, &ai, &has_audio);
+    r = zvx_read_header_ex(f, &vi, &ai, &has_audio, &version);
     if (r != ZVX_OK) {
         fprintf(stderr, "zvxinfo: %s is not a valid ZVX file (%d)\n",
                 argv[1], r);
@@ -68,7 +68,7 @@ int main(int argc, char **argv)
     }
 
     printf("file: %s\n", argv[1]);
-    printf("format: ZVX container v%d\n", ZVX_CONTAINER_VERSION);
+    printf("format: ZVX container v%d\n", version);
     printf("video: %ux%u, %u/%u fps, %s, %u-bit, %s%s\n",
            vi.width, vi.height, vi.fps_num, vi.fps_den,
            color_name(vi.color), vi.bit_depth, transfer_name(vi.transfer),
@@ -97,6 +97,13 @@ int main(int argc, char **argv)
         if (type == 'V') {
             video_frames++;
             video_bytes += payload_len;
+            /* v2 payloads carry the frame type in byte 8 (flags
+             * bit 0 = predicted); v1 frames are all keyframes. */
+            if (version >= 2 && payload_len >= 9 &&
+                (payload[8] & 0x01) != 0)
+                predicted++;
+            else
+                keyframes++;
         } else {
             audio_frames++;
             audio_bytes += payload_len;
@@ -105,7 +112,9 @@ int main(int argc, char **argv)
     }
     fclose(f);
 
-    printf("frames: %zu video (%zu bytes coded), %zu audio (%zu bytes)\n",
-           video_frames, video_bytes, audio_frames, audio_bytes);
+    printf("frames: %zu video (%zu keyframes, %zu predicted, "
+           "%zu bytes coded), %zu audio (%zu bytes)\n",
+           video_frames, keyframes, predicted, video_bytes,
+           audio_frames, audio_bytes);
     return 0;
 }

@@ -1,16 +1,18 @@
-/* test_roundtrip.c - bit-exact round-trip tests for the v0.2 codec.
+/* test_roundtrip.c - bit-exact round-trip tests for the v0.3 codec.
  *
  * Encodes synthetic frames with the library, decodes them back and
  * byte-compares against the source. Any single differing pixel is
- * a failure. Also checks error paths and the compression behaviour
- * the codec promises: smooth frames shrink, noisy frames never
- * grow beyond raw + the 9-byte tile header (raw fallback).
+ * a failure. Covers: rANS unit round-trips, intra round-trips,
+ * inter (predicted) sequences, keyframe-only mode, error paths,
+ * and decoding of v0.2 (container v1) payloads.
  */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "zvx/zvx.h"
+#include "rans.h"
+#include "codec.h"
 
 static int failures = 0;
 
@@ -78,6 +80,146 @@ static void fill_noise(uint16_t *r, uint16_t *g, uint16_t *b,
         b[i] = (uint16_t)((s >> 16) & 0xffu);
     }
 }
+
+/* One frame with a moving white square over a gradient. */
+static void fill_moving(uint16_t *r, uint16_t *g, uint16_t *b,
+                        uint32_t w, uint32_t h, int n)
+{
+    uint32_t x, y;
+    int sx = 8 + n * 4;
+    for (y = 0; y < h; y++) {
+        for (x = 0; x < w; x++) {
+            size_t d = (size_t)y * w + x;
+            r[d] = (uint16_t)(x * 255 / (w - 1));
+            g[d] = (uint16_t)(y * 255 / (h - 1));
+            b[d] = 128;
+            if (x >= (uint32_t)sx && x < (uint32_t)sx + 12 &&
+                y >= 10 && y < 22) {
+                r[d] = 255;
+                g[d] = 255;
+                b[d] = 255;
+            }
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* rANS unit tests.                                                   */
+/* ------------------------------------------------------------------ */
+
+static int rans_roundtrip(uint16_t *syms, size_t n, const char *name,
+                          size_t *out_bytes)
+{
+    uint32_t counts[511];
+    uint16_t freq[511], cum[511], slot_table[4096];
+    uint16_t *back;
+    uint8_t *stream;
+    size_t stream_len;
+    int i, rc = 0;
+
+    memset(counts, 0, sizeof(counts));
+    for (i = 0; (size_t)i < n; i++)
+        counts[syms[i]]++;
+    if (zvx_rans_normalize_freq(counts, 511, freq) != 0)
+        return 0;
+    zvx_rans_build_tables(freq, 511, cum, slot_table);
+
+    stream = (uint8_t *)malloc(2 * n + 16);
+    back = (uint16_t *)malloc(n * sizeof(uint16_t));
+    if (stream == NULL || back == NULL) {
+        free(stream);
+        free(back);
+        return 0;
+    }
+    stream_len = zvx_rans_encode(syms, n, freq, cum, stream, 2 * n + 16);
+    if (stream_len == 0)
+        rc = 0;
+    else if (zvx_rans_decode(stream, stream_len, freq, cum, slot_table,
+                             back, n) != 0)
+        rc = 0;
+    else
+        rc = (memcmp(syms, back, n * sizeof(uint16_t)) == 0);
+    if (out_bytes != NULL)
+        *out_bytes = stream_len;
+    free(stream);
+    free(back);
+    (void)name;
+    return rc;
+}
+
+static void test_rans(void)
+{
+    uint16_t *syms;
+    size_t n = 20000, i, bytes = 0;
+    uint32_t s = 987654321u;
+
+    syms = (uint16_t *)malloc(n * sizeof(uint16_t));
+
+    /* Uniform symbols 0..510. */
+    for (i = 0; i < n; i++) {
+        s = s * 1664525u + 1013904223u;
+        syms[i] = (uint16_t)((s >> 16) % 511);
+    }
+    CHECK(rans_roundtrip(syms, n, "uniform", &bytes),
+          "rANS uniform round-trip");
+    CHECK(bytes > 0 && bytes < n * 2, "rANS uniform stream sane");
+
+    /* Skewed: 90% zeros, rest small. */
+    for (i = 0; i < n; i++) {
+        s = s * 1664525u + 1013904223u;
+        if ((s % 10) < 9)
+            syms[i] = 0;
+        else
+            syms[i] = (uint16_t)((s >> 16) % 20);
+    }
+    CHECK(rans_roundtrip(syms, n, "skewed", &bytes),
+          "rANS skewed round-trip");
+    CHECK(bytes > 0 && bytes < n / 2,
+          "rANS skewed stream compresses");
+
+    /* Single repeated symbol: almost nothing but the state. */
+    for (i = 0; i < 5000; i++)
+        syms[i] = 7;
+    CHECK(rans_roundtrip(syms, 5000, "single", &bytes),
+          "rANS single-symbol round-trip");
+    CHECK(bytes > 0 && bytes <= 8,
+          "rANS single-symbol stream is tiny");
+
+    /* Truncation must fail. */
+    {
+        uint32_t counts[511];
+        uint16_t freq[511], cum[511], slot_table[4096];
+        uint16_t *back = (uint16_t *)malloc(n * sizeof(uint16_t));
+        uint8_t *stream = (uint8_t *)malloc(2 * n + 16);
+        size_t stream_len;
+        for (i = 0; i < n; i++) {
+            s = s * 1664525u + 1013904223u;
+            syms[i] = (uint16_t)((s >> 16) % 511);
+        }
+        memset(counts, 0, sizeof(counts));
+        for (i = 0; i < n; i++)
+            counts[syms[i]]++;
+        zvx_rans_normalize_freq(counts, 511, freq);
+        zvx_rans_build_tables(freq, 511, cum, slot_table);
+        stream_len = zvx_rans_encode(syms, n, freq, cum, stream,
+                                     2 * n + 16);
+        CHECK(stream_len > 10 &&
+                  zvx_rans_decode(stream, stream_len - 1, freq, cum,
+                                  slot_table, back, n) != 0,
+              "rANS truncated stream rejected");
+        CHECK(zvx_rans_decode(stream, 3, freq, cum, slot_table, back,
+                              n) != 0,
+              "rANS too-short stream rejected");
+        free(back);
+        free(stream);
+    }
+
+    free(syms);
+}
+
+/* ------------------------------------------------------------------ */
+/* Frame round-trips through the public API.                          */
+/* ------------------------------------------------------------------ */
 
 /* Encode the planes and decode back, comparing every sample.
  * Returns the coded size, or 0 on failure (and counts a CHECK). */
@@ -157,6 +299,266 @@ static size_t roundtrip_once(zvx_encoder *enc, zvx_decoder *dec,
     return out_len;
 }
 
+/* Encode a moving-square sequence: frame 0 keyframe, the rest
+ * predicted. Decodes sequentially and compares every frame. */
+static void test_inter_sequence(void)
+{
+    const uint32_t w = 64, h = 48;
+    const int frames = 8;
+    size_t n = (size_t)w * h, raw = n * 3;
+    uint16_t *r, *g, *b;
+    zvx_video_info vi;
+    zvx_encoder *enc;
+    zvx_decoder *dec;
+    uint8_t *coded;
+    size_t max_coded, key_size = 0, pred_total = 0;
+    int f;
+
+    memset(&vi, 0, sizeof(vi));
+    vi.width = w;
+    vi.height = h;
+    vi.fps_num = 30;
+    vi.fps_den = 1;
+    vi.color = ZVX_COLOR_RGB;
+    vi.bit_depth = 8;
+    vi.transfer = ZVX_TRANSFER_SDR;
+    enc = zvx_encoder_create(&vi, NULL);
+    dec = zvx_decoder_create();
+    if (enc == NULL || dec == NULL) {
+        CHECK(0, "inter sequence setup");
+        return;
+    }
+    r = (uint16_t *)malloc(n * sizeof(uint16_t));
+    g = (uint16_t *)malloc(n * sizeof(uint16_t));
+    b = (uint16_t *)malloc(n * sizeof(uint16_t));
+    max_coded = zvx_encode_frame_max_size(&vi);
+    coded = (uint8_t *)malloc(max_coded);
+    if (r == NULL || g == NULL || b == NULL || coded == NULL) {
+        CHECK(0, "inter sequence setup");
+        free(r);
+        free(g);
+        free(b);
+        free(coded);
+        zvx_encoder_destroy(enc);
+        zvx_decoder_destroy(dec);
+        return;
+    }
+
+    for (f = 0; f < frames; f++) {
+        zvx_frame in, out;
+        uint16_t *dr, *dg, *db;
+        size_t out_len = 0;
+        int rc;
+        char buf[64];
+
+        fill_moving(r, g, b, w, h, f);
+        memset(&in, 0, sizeof(in));
+        in.width = w;
+        in.height = h;
+        in.planes[0] = r;
+        in.planes[1] = g;
+        in.planes[2] = b;
+        in.stride[0] = in.stride[1] = in.stride[2] = w;
+        rc = (f == 0) ? zvx_encode_keyframe(enc, &in, coded, max_coded,
+                                            &out_len)
+                      : zvx_encode_frame(enc, &in, coded, max_coded,
+                                         &out_len);
+        snprintf(buf, sizeof(buf), "inter frame %d encode ok", f);
+        CHECK(rc == ZVX_OK, buf);
+        if (rc != ZVX_OK)
+            break;
+        if (f == 0)
+            key_size = out_len;
+        else
+            pred_total += out_len;
+
+        dr = (uint16_t *)malloc(n * sizeof(uint16_t));
+        dg = (uint16_t *)malloc(n * sizeof(uint16_t));
+        db = (uint16_t *)malloc(n * sizeof(uint16_t));
+        memset(&out, 0, sizeof(out));
+        out.width = w;
+        out.height = h;
+        out.planes[0] = dr;
+        out.planes[1] = dg;
+        out.planes[2] = db;
+        out.stride[0] = out.stride[1] = out.stride[2] = w;
+        rc = zvx_decode_frame(dec, coded, out_len, &out);
+        snprintf(buf, sizeof(buf), "inter frame %d decode ok", f);
+        CHECK(rc == ZVX_OK, buf);
+        if (rc == ZVX_OK) {
+            snprintf(buf, sizeof(buf), "inter frame %d bit-exact", f);
+            CHECK(memcmp(r, dr, n * sizeof(uint16_t)) == 0 &&
+                      memcmp(g, dg, n * sizeof(uint16_t)) == 0 &&
+                      memcmp(b, db, n * sizeof(uint16_t)) == 0,
+                  buf);
+        }
+        free(dr);
+        free(dg);
+        free(db);
+    }
+    CHECK(key_size > 0 && key_size < raw,
+          "inter keyframe compresses below raw");
+    /* On this tiny 64x48 clip the per-tile rANS table dominates,
+     * so predicted frames are only moderately smaller than the
+     * keyframe; the strong inter-wins check is the CLI test. */
+    CHECK(pred_total > 0 &&
+              pred_total < (frames - 1) * key_size,
+          "predicted frames smaller than keyframe on average");
+    (void)raw;
+
+    free(r);
+    free(g);
+    free(b);
+    free(coded);
+    zvx_encoder_destroy(enc);
+    zvx_decoder_destroy(dec);
+}
+
+/* A predicted frame with no reference must be rejected. */
+static void test_predicted_without_ref(void)
+{
+    const uint32_t w = 64, h = 48;
+    size_t n = (size_t)w * h;
+    uint16_t *r, *g, *b;
+    zvx_video_info vi;
+    zvx_encoder *enc;
+    zvx_decoder *dec;
+    uint8_t *coded;
+    size_t max_coded, out_len = 0;
+    zvx_frame in, out;
+    uint16_t *dr, *dg, *db;
+    int rc;
+
+    memset(&vi, 0, sizeof(vi));
+    vi.width = w;
+    vi.height = h;
+    vi.fps_num = 30;
+    vi.fps_den = 1;
+    vi.color = ZVX_COLOR_RGB;
+    vi.bit_depth = 8;
+    vi.transfer = ZVX_TRANSFER_SDR;
+    enc = zvx_encoder_create(&vi, NULL);
+    dec = zvx_decoder_create();
+    r = (uint16_t *)malloc(n * sizeof(uint16_t));
+    g = (uint16_t *)malloc(n * sizeof(uint16_t));
+    b = (uint16_t *)malloc(n * sizeof(uint16_t));
+    max_coded = zvx_encode_frame_max_size(&vi);
+    coded = (uint8_t *)malloc(max_coded);
+    dr = (uint16_t *)malloc(n * sizeof(uint16_t));
+    dg = (uint16_t *)malloc(n * sizeof(uint16_t));
+    db = (uint16_t *)malloc(n * sizeof(uint16_t));
+    if (enc == NULL || dec == NULL || r == NULL || g == NULL ||
+        b == NULL || coded == NULL || dr == NULL || dg == NULL ||
+        db == NULL) {
+        CHECK(0, "predicted-without-ref setup");
+        goto out;
+    }
+
+    fill_moving(r, g, b, w, h, 0);
+    memset(&in, 0, sizeof(in));
+    in.width = w;
+    in.height = h;
+    in.planes[0] = r;
+    in.planes[1] = g;
+    in.planes[2] = b;
+    in.stride[0] = in.stride[1] = in.stride[2] = w;
+    rc = zvx_encode_keyframe(enc, &in, coded, max_coded, &out_len);
+    CHECK(rc == ZVX_OK, "predicted-without-ref keyframe encode");
+    fill_moving(r, g, b, w, h, 1);
+    rc = zvx_encode_frame(enc, &in, coded, max_coded, &out_len);
+    CHECK(rc == ZVX_OK, "predicted-without-ref predicted encode");
+
+    /* Fresh decoder: no reference frame yet. */
+    memset(&out, 0, sizeof(out));
+    out.width = w;
+    out.height = h;
+    out.planes[0] = dr;
+    out.planes[1] = dg;
+    out.planes[2] = db;
+    out.stride[0] = out.stride[1] = out.stride[2] = w;
+    CHECK(zvx_decode_frame(dec, coded, out_len, &out) == ZVX_ERR_CORRUPT,
+          "predicted frame without reference rejected");
+
+out:
+    free(r);
+    free(g);
+    free(b);
+    free(coded);
+    free(dr);
+    free(dg);
+    free(db);
+    zvx_encoder_destroy(enc);
+    zvx_decoder_destroy(dec);
+}
+
+/* A v0.2 (container v1) payload must still decode. */
+static void test_v1_compat(void)
+{
+    const uint32_t w = 64, h = 48;
+    size_t n = (size_t)w * h;
+    uint8_t *packed, *coded;
+    uint16_t *r, *g, *b, *dr, *dg, *db;
+    zvx_decoder *dec;
+    zvx_frame frame;
+    size_t coded_len;
+    uint32_t x, y;
+
+    r = (uint16_t *)malloc(n * sizeof(uint16_t));
+    g = (uint16_t *)malloc(n * sizeof(uint16_t));
+    b = (uint16_t *)malloc(n * sizeof(uint16_t));
+    dr = (uint16_t *)malloc(n * sizeof(uint16_t));
+    dg = (uint16_t *)malloc(n * sizeof(uint16_t));
+    db = (uint16_t *)malloc(n * sizeof(uint16_t));
+    packed = (uint8_t *)malloc(n * 3);
+    coded = (uint8_t *)malloc(n * 3 + 64);
+    dec = zvx_decoder_create();
+    if (r == NULL || g == NULL || b == NULL || dr == NULL ||
+        dg == NULL || db == NULL || packed == NULL || coded == NULL ||
+        dec == NULL) {
+        CHECK(0, "v1 compat setup");
+        goto out;
+    }
+    fill_gradient(r, g, b, w, h);
+    for (y = 0; y < h; y++) {
+        for (x = 0; x < w; x++) {
+            size_t d = (size_t)y * w + x;
+            packed[d * 3 + 0] = (uint8_t)r[d];
+            packed[d * 3 + 1] = (uint8_t)g[d];
+            packed[d * 3 + 2] = (uint8_t)b[d];
+        }
+    }
+    coded_len = zvx_codec_encode_tile(packed, w, h, coded, n * 3 + 64);
+    CHECK(coded_len > 0, "v1 tile encodes");
+    if (coded_len == 0)
+        goto out;
+
+    zvx_decoder_set_container_version(dec, 1);
+    memset(&frame, 0, sizeof(frame));
+    frame.width = w;
+    frame.height = h;
+    frame.planes[0] = dr;
+    frame.planes[1] = dg;
+    frame.planes[2] = db;
+    frame.stride[0] = frame.stride[1] = frame.stride[2] = w;
+    CHECK(zvx_decode_frame(dec, coded, coded_len, &frame) == ZVX_OK,
+          "v1 payload decodes");
+    CHECK(memcmp(r, dr, n * sizeof(uint16_t)) == 0 &&
+              memcmp(g, dg, n * sizeof(uint16_t)) == 0 &&
+              memcmp(b, db, n * sizeof(uint16_t)) == 0,
+          "v1 payload bit-exact");
+
+out:
+    free(r);
+    free(g);
+    free(b);
+    free(dr);
+    free(dg);
+    free(db);
+    free(packed);
+    free(coded);
+    zvx_decoder_destroy(dec);
+}
+
 int main(void)
 {
     const uint8_t good[4] = { 'Z', 'V', 'X', '1' };
@@ -169,13 +571,15 @@ int main(void)
     uint16_t *r, *g, *b;
     size_t coded_flat, coded_grad, coded_noise;
 
-    CHECK(strcmp(zvx_version_string(), "0.2.0") == 0,
-          "version string is 0.2.0");
+    CHECK(strcmp(zvx_version_string(), "0.3.0") == 0,
+          "version string is 0.3.0");
     CHECK(zvx_check_magic(good, 4) == ZVX_OK, "good magic accepted");
     CHECK(zvx_check_magic(bad, 4) == ZVX_ERR_BAD_MAGIC,
           "bad magic rejected");
     CHECK(zvx_check_magic(good, 3) == ZVX_ERR_BAD_PARAM,
           "short input rejected");
+
+    test_rans();
 
     memset(&vi, 0, sizeof(vi));
     vi.width = w;
@@ -215,8 +619,8 @@ int main(void)
 
     fill_noise(r, g, b, w, h);
     coded_noise = roundtrip_once(enc, dec, r, g, b, w, h, "noise 64x48");
-    CHECK(coded_noise > 0 && coded_noise <= raw + 9,
-          "noise frame never exceeds raw + 9 bytes");
+    CHECK(coded_noise > 0 && coded_noise <= raw + 64,
+          "noise frame never exceeds raw + 64 bytes");
 
     /* 1x1 and a larger frame. */
     free(r);
@@ -266,7 +670,7 @@ int main(void)
               "NULL payload rejected");
     }
     {
-        /* YCbCr is not supported by the v0.2 codec. */
+        /* YCbCr is not supported by the v0.3 codec. */
         zvx_video_info viy = vi;
         zvx_encoder *ency;
         viy.color = ZVX_COLOR_YCBCR444;
@@ -285,7 +689,7 @@ int main(void)
             frame.stride[0] = frame.stride[1] = frame.stride[2] = w;
             CHECK(zvx_encode_frame(ency, &frame, coded, sizeof(coded),
                                    &out_len) == ZVX_ERR_BAD_PARAM,
-                  "YCbCr frame rejected by v0.2 codec");
+                  "YCbCr frame rejected by v0.3 codec");
             zvx_encoder_destroy(ency);
         }
     }
@@ -295,6 +699,10 @@ int main(void)
     free(b);
     zvx_encoder_destroy(enc);
     zvx_decoder_destroy(dec);
+
+    test_inter_sequence();
+    test_predicted_without_ref();
+    test_v1_compat();
 
     if (failures == 0) {
         printf("all tests passed\n");

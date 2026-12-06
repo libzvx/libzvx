@@ -36,7 +36,7 @@ int main(int argc, char **argv)
     zvx_audio_info ai;
     zvx_decoder *dec = NULL;
     uint16_t *planes[3] = { NULL, NULL, NULL };
-    int has_audio = 0, r, rc = 1;
+    int has_audio = 0, version = 2, r, rc = 1;
     size_t i, frames = 0, audio_bytes = 0, total_in = 0;
 
     if (argc < 2 || strcmp(argv[1], "--version") == 0) {
@@ -78,13 +78,13 @@ int main(int argc, char **argv)
         fprintf(stderr, "zvxdec: cannot open %s\n", in_path);
         goto done;
     }
-    r = zvx_read_header(in, &vi, &ai, &has_audio);
+    r = zvx_read_header_ex(in, &vi, &ai, &has_audio, &version);
     if (r != ZVX_OK) {
         fprintf(stderr, "zvxdec: bad header in %s (%d)\n", in_path, r);
         goto done;
     }
     if (vi.color != ZVX_COLOR_RGB || vi.bit_depth != 8) {
-        fprintf(stderr, "zvxdec: v0.2 only decodes RGB 8-bit video\n");
+        fprintf(stderr, "zvxdec: v0.3 only decodes RGB 8-bit video\n");
         goto done;
     }
 
@@ -102,6 +102,8 @@ int main(int argc, char **argv)
     }
 
     dec = zvx_decoder_create();
+    if (dec != NULL)
+        zvx_decoder_set_container_version(dec, version);
     planes[0] = (uint16_t *)malloc((size_t)vi.width * vi.height *
                                    sizeof(uint16_t));
     planes[1] = (uint16_t *)malloc((size_t)vi.width * vi.height *

@@ -48,3 +48,36 @@ if [ "$zvx_size" -ge $((raw_size + pcm_size)) ]; then
     exit 1
 fi
 echo "cli roundtrip ok: raw $raw_size + pcm $pcm_size -> zvx $zvx_size"
+
+# Inter prediction: a moving square over a static gradient.
+# With inter, predicted frames must be much smaller than keyframes.
+python3 - "$TMP/move.raw" <<'PYEOF'
+import sys
+w, h, frames = 64, 48, 12
+with open(sys.argv[1], "wb") as f:
+    for n in range(frames):
+        sx = 8 + n * 4
+        for y in range(h):
+            for x in range(w):
+                r = (x * 255) // (w - 1)
+                g = (y * 255) // (h - 1)
+                b = 128
+                if sx <= x < sx + 12 and 10 <= y < 22:
+                    r, g, b = 255, 255, 255
+                f.write(bytes((r, g, b)))
+PYEOF
+"$ZVXENC" -w 64 -h 48 -r 30 -o "$TMP/move.zvx" "$TMP/move.raw"
+"$ZVXENC" -w 64 -h 48 -r 30 --no-inter -o "$TMP/move-intra.zvx" "$TMP/move.raw"
+"$ZVXDEC" -o "$TMP/move-out.raw" "$TMP/move.zvx"
+"$ZVXDEC" -o "$TMP/move-intra-out.raw" "$TMP/move-intra.zvx"
+cmp "$TMP/move.raw" "$TMP/move-out.raw"
+cmp "$TMP/move.raw" "$TMP/move-intra-out.raw"
+inter_size=$(stat -c%s "$TMP/move.zvx")
+intra_size=$(stat -c%s "$TMP/move-intra.zvx")
+if [ "$inter_size" -ge "$intra_size" ]; then
+    echo "FAIL: inter file ($inter_size) not smaller than intra-only ($intra_size)"
+    exit 1
+fi
+"$ZVXINFO" "$TMP/move.zvx" | grep -q "1 keyframes, 11 predicted"
+"$ZVXINFO" "$TMP/move-intra.zvx" | grep -q "12 keyframes, 0 predicted"
+echo "cli inter ok: inter $inter_size bytes vs intra-only $intra_size bytes"

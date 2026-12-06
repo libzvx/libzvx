@@ -1,10 +1,13 @@
-/* zvxenc - encode raw RGB24 video into a .zvx file (v0.2).
+/* zvxenc - encode raw RGB24 video into a .zvx file (v0.3).
  *
  * usage: zvxenc -w <width> -h <height> [-r <fps>] [-a <audio.pcm>
- *               --rate <sample-rate> --channels <n>] -o <out.zvx> <in.raw>
+ *               --rate <sample-rate> --channels <n>]
+ *               [--keyint <n>] [--no-inter] -o <out.zvx> <in.raw>
  *
  * The input is packed RGB24 frames, width*height*3 bytes each.
  * The audio file is raw PCM, stored as one audio frame.
+ * Frames 0, keyint, 2*keyint, ... are keyframes (default keyint 30);
+ * --no-inter encodes every frame as a keyframe.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -18,6 +21,7 @@ static void usage(const char *prog)
         "zvxenc %s - ZVX lossless video encoder\n"
         "usage: %s -w <width> -h <height> [-r <fps>] [-a <audio.pcm>\n"
         "               --rate <sample-rate> --channels <n>]\n"
+        "               [--keyint <n>] [--no-inter]\n"
         "               -o <out.zvx> <in.raw>\n",
         zvx_version_string(), prog);
 }
@@ -57,7 +61,7 @@ static uint8_t *read_whole_file(const char *path, size_t *len_out)
 int main(int argc, char **argv)
 {
     uint32_t width = 0, height = 0, fps = 30;
-    uint32_t rate = 0;
+    uint32_t rate = 0, keyint = 30;
     int channels = 0;
     const char *audio_path = NULL;
     const char *out_path = NULL;
@@ -68,10 +72,11 @@ int main(int argc, char **argv)
     uint8_t *raw = NULL, *coded = NULL, *pcm = NULL;
     size_t raw_len = 0, pcm_len = 0, frame_bytes, max_coded;
     size_t frames, i;
+    size_t total_out = 0;
+    size_t keyframes = 0, predicted = 0, key_bytes = 0, pred_bytes = 0;
     uint16_t *planes[3] = { NULL, NULL, NULL };
     FILE *out = NULL;
     int rc = 1, r;
-    size_t total_out;
 
     if (argc < 2 || strcmp(argv[1], "--version") == 0) {
         printf("zvxenc %s (libzvx %s)\n",
@@ -96,6 +101,10 @@ int main(int argc, char **argv)
             rate = (uint32_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--channels") == 0 && i + 1 < (size_t)argc)
             channels = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--keyint") == 0 && i + 1 < (size_t)argc)
+            keyint = (uint32_t)atoi(argv[++i]);
+        else if (strcmp(argv[i], "--no-inter") == 0)
+            keyint = 1;
         else if (strcmp(argv[i], "-o") == 0 && i + 1 < (size_t)argc)
             out_path = argv[++i];
         else if (argv[i][0] != '-')
@@ -114,6 +123,8 @@ int main(int argc, char **argv)
         fprintf(stderr, "zvxenc: audio needs --rate and --channels\n");
         return 1;
     }
+    if (keyint == 0)
+        keyint = 1;
 
     memset(&vi, 0, sizeof(vi));
     vi.width = width;
@@ -183,42 +194,54 @@ int main(int argc, char **argv)
 
     total_out = 8 + 24 + (audio_path != NULL ? 8 : 0);
     for (i = 0; i < frames; i++) {
-        const uint8_t *src = raw + i * frame_bytes;
-        zvx_frame frame;
-        size_t out_len = 0;
-        uint32_t x, y;
+            const uint8_t *src = raw + i * frame_bytes;
+            zvx_frame frame;
+            size_t out_len = 0;
+            uint32_t x, y;
+            int is_key = (i % keyint == 0);
 
-        /* Packed RGB24 -> planar. */
-        for (y = 0; y < height; y++) {
-            for (x = 0; x < width; x++) {
-                size_t s = ((size_t)y * width + x) * 3;
-                size_t d = (size_t)y * width + x;
-                planes[0][d] = src[s + 0];
-                planes[1][d] = src[s + 1];
-                planes[2][d] = src[s + 2];
+            /* Packed RGB24 -> planar. */
+            for (y = 0; y < height; y++) {
+                for (x = 0; x < width; x++) {
+                    size_t s = ((size_t)y * width + x) * 3;
+                    size_t d = (size_t)y * width + x;
+                    planes[0][d] = src[s + 0];
+                    planes[1][d] = src[s + 1];
+                    planes[2][d] = src[s + 2];
+                }
             }
-        }
-        memset(&frame, 0, sizeof(frame));
-        frame.width = width;
-        frame.height = height;
-        frame.planes[0] = planes[0];
-        frame.planes[1] = planes[1];
-        frame.planes[2] = planes[2];
-        frame.stride[0] = frame.stride[1] = frame.stride[2] = width;
+            memset(&frame, 0, sizeof(frame));
+            frame.width = width;
+            frame.height = height;
+            frame.planes[0] = planes[0];
+            frame.planes[1] = planes[1];
+            frame.planes[2] = planes[2];
+            frame.stride[0] = frame.stride[1] = frame.stride[2] = width;
 
-        r = zvx_encode_frame(enc, &frame, coded, max_coded, &out_len);
-        if (r != ZVX_OK) {
-            fprintf(stderr, "zvxenc: frame %zu failed (%d)\n", i, r);
-            goto done;
-        }
-        r = zvx_write_frame_header(out, 'V', (uint32_t)i,
-                                   (uint32_t)out_len);
-        if (r != ZVX_OK ||
-            fwrite(coded, 1, out_len, out) != out_len) {
-            fprintf(stderr, "zvxenc: cannot write frame %zu\n", i);
-            goto done;
-        }
-        total_out += 12 + out_len;
+            r = is_key
+                    ? zvx_encode_keyframe(enc, &frame, coded, max_coded,
+                                          &out_len)
+                    : zvx_encode_frame(enc, &frame, coded, max_coded,
+                                       &out_len);
+            if (r != ZVX_OK) {
+                fprintf(stderr, "zvxenc: frame %zu failed (%d)\n", i, r);
+                goto done;
+            }
+            r = zvx_write_frame_header(out, 'V', (uint32_t)i,
+                                       (uint32_t)out_len);
+            if (r != ZVX_OK ||
+                fwrite(coded, 1, out_len, out) != out_len) {
+                fprintf(stderr, "zvxenc: cannot write frame %zu\n", i);
+                goto done;
+            }
+            total_out += 12 + out_len;
+            if (is_key) {
+                keyframes++;
+                key_bytes += out_len;
+            } else {
+                predicted++;
+                pred_bytes += out_len;
+            }
     }
 
     if (pcm != NULL) {
@@ -231,11 +254,17 @@ int main(int argc, char **argv)
         total_out += 12 + pcm_len;
     }
 
-    printf("encoded %zu frame(s), %zu bytes in, %zu bytes out (%.1f%%)\n",
-           frames, raw_len + pcm_len, total_out,
+    printf("encoded %zu frame(s) (%zu keyframes, %zu predicted), "
+           "%zu bytes in, %zu bytes out (%.1f%%)\n",
+           frames, keyframes, predicted, raw_len + pcm_len,
+           total_out,
            raw_len + pcm_len > 0
                ? 100.0 * (double)total_out / (double)(raw_len + pcm_len)
                : 0.0);
+    if (predicted > 0)
+        printf("keyframe avg %zu bytes, predicted avg %zu bytes\n",
+               keyframes > 0 ? key_bytes / keyframes : 0,
+               pred_bytes / predicted);
     rc = 0;
 
 done:

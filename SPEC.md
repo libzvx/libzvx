@@ -1,16 +1,16 @@
 # ZVX — Zero-loss Video eXtended
 
-## Specification v0.2 (DRAFT)
+## Specification v0.3 (DRAFT)
 
 - **Format name:** ZVX — *Zero-loss Video eXtended*
 - **File extension:** `.zvx`
 - **MIME type:** `video/x-zvx` (proposed)
 - **Magic bytes:** `ZVX1` (`0x5A 0x56 0x58 0x31`) at offset 0
 - **License:** MIT (proposed, royalty-free, patent-free goal)
-- **Status:** DRAFT — open questions marked with [?]. Container layout
-  and the v0.2 codec below are implemented in libzvx 0.2.0 and frozen
-  for the v0.2 file format; later versions extend, never silently
-  change, them.
+- **Status:** DRAFT — open questions marked with [?]. Container v2
+  and the v0.3 codec below are implemented in libzvx 0.3.0.
+  Container v1 files (written by v0.2) still decode; the v1
+  payload format is documented in the v0.2 spec for reference.
 
 ## 1. Goals
 
@@ -52,7 +52,7 @@ in v0.4; v0.2 files end after the last frame.
 | Field | Size | Value |
 |---|---|---|
 | magic | 4 bytes | `ZVX1` |
-| version | 1 byte | `1` |
+| version | 1 byte | `2` (files written by v0.3; `1` for v0.2 files) |
 | flags | 1 byte | bit 0: has audio, bit 1: has alpha, bit 2: has index |
 | header size | 2 bytes | `8` |
 
@@ -88,14 +88,18 @@ Each frame starts with a 12-byte header:
 | Field | Size |
 |---|---|
 | type | u8 (`V` = 0x56 video, `A` = 0x41 audio) |
-| flags | u8 (0 in v0.2) |
+| flags | u8 (0 in v0.3) |
 | frame_no | u32 (video frames count from 0) |
 | payload_len | u32 |
 | reserved | u16 (0) |
 
-- Video payload: one coded tile (v0.2 has a single tile per frame;
-  multiple tiles land in v0.3). Tile layout is defined in §4.4.
-- Audio payload: raw PCM bytes. In v0.2 the whole audio track is
+- Video payload (v2): `u32 width, u32 height, u8 flags`
+  (bit 0: predicted frame), then motion data for predicted
+  frames (one byte per 16x16 block: 0 intra, 1 inter; inter
+  blocks add two zigzag LEB128 varints, the motion vector in
+  half-pel units), then tiles in raster order, each prefixed
+  with its `u32` length. Tile layout is defined in §4.4.
+- Audio payload: raw PCM bytes. In v0.3 the whole audio track is
   stored as a single audio frame after the video frames.
 
 ### 3.4 Index
@@ -112,33 +116,39 @@ Key/value text (UTF-8): title, creator, creation time, chapters
 
 Pipeline per tile: **predict → residual → entropy-code**.
 
-### 4.1 Prediction (implemented in v0.2)
+### 4.1 Prediction (implemented in v0.3)
 
 - **Intra prediction:** the MED (median edge detector) predictor
   from JPEG-LS, applied per channel. For a pixel with left neighbour
   `a`, top neighbour `b` and top-left neighbour `c`:
   if `c >= max(a, b)` predict `min(a, b)`; if `c <= min(a, b)`
   predict `max(a, b)`; otherwise predict `a + b - c`. Missing
-  neighbours at the frame edges are 0.
-- **Inter prediction (v0.3):** motion-compensated prediction from
-  previous frames (block-based, integer + half-pel motion vectors).
-  A frame may be intra-only (keyframe) or predicted.
+  neighbours at the tile edges are 0 (prediction never crosses a
+  tile boundary).
+- **Inter prediction:** block-based motion compensation, 16x16
+  blocks, integer search range ±32 pixels (diamond search) plus
+  half-pel refinement (bilinear interpolation). A block is coded
+  inter only when its motion-compensated SAD beats the MED SAD
+  for that block; otherwise it stays intra. The first frame and
+  every keyframe (default every 30th frame) are intra-only.
+  Because the codec is lossless, the encoder's reference frame
+  is exactly what the decoder reconstructs — no drift.
 - **Residual:** the difference between the pixel and its prediction.
   For lossless coding there is no transform/quantization step — the
   residual is coded directly (like FFV1 and JPEG-LS).
 
-### 4.2 Entropy coding (implemented in v0.2)
+### 4.2 Entropy coding (implemented in v0.3)
 
-- Residuals are zigzag-mapped to unsigned values and coded with
-  **Golomb-Rice coding**, MSB-first. The encoder tries k = 0..4 and
-  keeps the smallest total; k is stored in the tile header.
+- Residuals are zigzag-mapped to unsigned values 0..510 and coded
+  with **rANS (range Asymmetric Numeral Systems)**, MSB-first
+  byte output, state in [2^23, 2^31), frequencies normalized to
+  sum 4096 (12 bits). Each tile carries its own frequency table
+  (see §4.4), built from that tile's residuals.
 - **Raw fallback:** if the coded form is larger than the raw pixels,
-  the frame is stored raw instead. A frame therefore never grows
+  the tile is stored raw instead. A tile therefore never grows
   beyond raw size + 9 bytes. Pure noise hits this fallback.
-- **rANS (v0.3)** replaces Rice: near-arithmetic-coding compression
-  ratio at near-Huffman speed. This is the main innovation over FFV1
-  (range coding) and HuffYUV (Huffman). A small adaptive context
-  model per residual magnitude class [?].
+- A small adaptive context model per residual magnitude class [?]
+  may replace the single table per tile later.
 
 ### 4.3 Why this should beat FFV1
 
@@ -148,17 +158,26 @@ Pipeline per tile: **predict → residual → entropy-code**.
 - Modern inter prediction (FFV1 is intra-only) cuts size a lot on
   normal video with little camera/subject motion.
 
-### 4.4 Tile payload (implemented in v0.2)
+### 4.4 Tiles and tile payload (implemented in v0.3)
 
+- Tile grid: `ceil(width / 512)` x `ceil(height / 512)`. Tiles are
+  independent: own predictor state and own rANS table, so they can
+  be decoded in parallel. (16x16 blocks never straddle a tile
+  boundary, because 512 is a multiple of 16.)
+- Tile payload:
 ```
-u32 width, u32 height, u8 flags, then pixel data
+u32 tile_w, u32 tile_h, u8 tile_flags, then pixel data
 ```
-
-- flags bit 0: 1 = raw packed RGB24 follows, 0 = Rice-coded data.
-- flags bits 1..3: Rice parameter k (0..4) when coded.
-- Coded data is a bitstream, MSB-first, zero-padded to a byte
-  boundary. v0.2 supports RGB 8-bit only; other colour formats and
-  bit depths are rejected by the encoder until v0.4.
+- tile_flags bit 0: 1 = raw packed RGB24 follows, 0 = rANS-coded.
+- Coded form: `u16 table_count`, then that many
+  `(u16 symbol, u16 freq)` pairs (symbols sorted ascending,
+  frequencies summing to 4096), then the rANS stream: `u32` final
+  state (little-endian) followed by the emitted bytes in reverse
+  emission order. The decoder decodes exactly `tile_w * tile_h * 3`
+  symbols; a stream that does not end at the initial state
+  (2^23) with every byte consumed is corrupt.
+- v0.3 supports RGB 8-bit only; other colour formats and bit
+  depths are rejected by the encoder until v0.4.
 
 ## 5. Audio
 
@@ -188,6 +207,7 @@ u32 width, u32 height, u8 flags, then pixel data
 2. **v0.2** — Prototype: intra-only encoder/decoder, PCM audio,
    round-trip tests passing. Done (libzvx 0.2.0).
 3. **v0.3** — Inter prediction + rANS + tiles (multithreaded decode).
+   Done (libzvx 0.3.0).
 4. **v0.4** — Index/seeking, chapters, HDR + alpha.
 5. **v1.0** — Public release on GitHub, demo clips, README, benchmarks.
 

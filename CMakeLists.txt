@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(libzvx VERSION 0.2.0 LANGUAGES C)
+project(libzvx VERSION 0.3.0 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -14,7 +14,12 @@ add_compile_options(-Wall -Wextra)
 add_library(zvx
   src/zvx.c
   src/codec.c
+  src/codec2.c
+  src/rans.c
 )
+
+find_package(Threads REQUIRED)
+target_link_libraries(zvx PRIVATE Threads::Threads)
 target_include_directories(zvx PUBLIC include)
 
 # CLI tools
@@ -31,6 +36,7 @@ target_link_libraries(zvxinfo PRIVATE zvx)
 enable_testing()
 add_executable(test_roundtrip tests/test_roundtrip.c)
 target_link_libraries(test_roundtrip PRIVATE zvx)
+target_include_directories(test_roundtrip PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 add_test(NAME roundtrip COMMAND test_roundtrip)
 add_test(NAME cli_roundtrip
   COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli_roundtrip.sh
