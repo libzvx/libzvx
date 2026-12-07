@@ -56,12 +56,10 @@ static uint32_t read_u32le(const uint8_t *p)
 /* Number of rANS contexts (activity bands, see gap_ctx). */
 #define ZVX_NCTX 4
 
-/* Forward declarations: defined below (helpers section and motion
- * compensation section); the neighbour helpers need them. */
-static int pixel_at(const uint8_t *rgb, uint32_t w, uint32_t x,
-                    uint32_t y, int ch);
-static int mc_sample(const uint8_t *ref, uint32_t w, uint32_t h,
-                     int x, int y, int mx, int my, int ch);
+/* Forward declaration: defined below in the motion compensation
+ * section; the tile helpers need it for the MC plane. */
+static void mc_pixel(const uint8_t *ref, uint32_t w, uint32_t h,
+                     int x, int y, int mx, int my, int rgb[3]);
 
 /* Gradients of the seven neighbours. nb holds W, N, NW, NE,
  * WW, NN, NNE in that order. */
@@ -102,45 +100,48 @@ static int gap_ctx(int act)
     return 3;
 }
 
+/* Neighbour offsets (W, N, NW, NE, WW, NN, NNE), shared by the
+ * intra neighbour loader and the motion-compensated plane. */
+static const int NB_OFF[7][2] = { { -1, 0 }, { 0, -1 }, { -1, -1 },
+                                  { 1, -1 }, { -2, 0 }, { 0, -2 },
+                                  { 1, -2 } };
+
 /* Gather the seven neighbours of tile pixel (lx, ly) at frame
  * position (x, y) from a frame buffer; missing neighbours are 0.
- * nb holds W, N, NW, NE, WW, NN, NNE in that order. */
-static void intra_neighbors(const uint8_t *rgb, uint32_t w,
-                            uint32_t x, uint32_t y,
-                            uint32_t lx, uint32_t ly,
-                            uint32_t tw, uint32_t th,
-                            int ch, int nb[7])
+ * nb[k][ch] holds neighbour k's RGB triple (W, N, NW, NE, WW, NN,
+ * NNE in that order). Loading triples once per pixel replaces
+ * three per-channel pixel_at calls with the same values. */
+static void intra_neighbors3(const uint8_t *rgb, uint32_t w,
+                             uint32_t x, uint32_t y,
+                             uint32_t lx, uint32_t ly,
+                             uint32_t tw, uint32_t th,
+                             int nb[7][3])
 {
-    (void)th; /* ly < th always inside the tile; only tw gates NE. */
-    nb[0] = (lx > 0) ? pixel_at(rgb, w, x - 1, y, ch) : 0;
-    nb[1] = (ly > 0) ? pixel_at(rgb, w, x, y - 1, ch) : 0;
-    nb[2] = (lx > 0 && ly > 0)
-                ? pixel_at(rgb, w, x - 1, y - 1, ch)
-                : 0;
-    nb[3] = (lx + 1 < tw && ly > 0)
-                ? pixel_at(rgb, w, x + 1, y - 1, ch)
-                : 0;
-    nb[4] = (lx > 1) ? pixel_at(rgb, w, x - 2, y, ch) : 0;
-    nb[5] = (ly > 1) ? pixel_at(rgb, w, x, y - 2, ch) : 0;
-    nb[6] = (lx + 1 < tw && ly > 1)
-                ? pixel_at(rgb, w, x + 1, y - 2, ch)
-                : 0;
-}
+    int k, ch;
 
-/* Gather the seven neighbours of frame pixel (x, y) as
- * motion-compensated samples from ref with the block's MV
- * (mc_sample already clamps at the frame edges). */
-static void inter_neighbors(const uint8_t *ref, uint32_t w, uint32_t h,
-                            int x, int y, int mx, int my, int ch,
-                            int nb[7])
-{
-    nb[0] = mc_sample(ref, w, h, x - 1, y, mx, my, ch);
-    nb[1] = mc_sample(ref, w, h, x, y - 1, mx, my, ch);
-    nb[2] = mc_sample(ref, w, h, x - 1, y - 1, mx, my, ch);
-    nb[3] = mc_sample(ref, w, h, x + 1, y - 1, mx, my, ch);
-    nb[4] = mc_sample(ref, w, h, x - 2, y, mx, my, ch);
-    nb[5] = mc_sample(ref, w, h, x, y - 2, mx, my, ch);
-    nb[6] = mc_sample(ref, w, h, x + 1, y - 2, mx, my, ch);
+    (void)th; /* ly < th always inside the tile; only tw gates NE. */
+    for (k = 0; k < 7; k++) {
+        int nx = (int)x + NB_OFF[k][0], ny = (int)y + NB_OFF[k][1];
+        int ok;
+        switch (k) {
+        case 0: ok = (lx > 0); break;
+        case 1: ok = (ly > 0); break;
+        case 2: ok = (lx > 0 && ly > 0); break;
+        case 3: ok = (lx + 1 < tw && ly > 0); break;
+        case 4: ok = (lx > 1); break;
+        case 5: ok = (ly > 1); break;
+        default: ok = (lx + 1 < tw && ly > 1); break;
+        }
+        if (ok) {
+            const uint8_t *p =
+                rgb + ((size_t)ny * w + (uint32_t)nx) * 3;
+            for (ch = 0; ch < 3; ch++)
+                nb[k][ch] = p[ch];
+        } else {
+            for (ch = 0; ch < 3; ch++)
+                nb[k][ch] = 0;
+        }
+    }
 }
 
 static uint32_t zigzag(int r)
@@ -192,11 +193,7 @@ static int read_uvarint(const uint8_t *data, size_t len, size_t *pos,
     return 0;
 }
 
-static int pixel_at(const uint8_t *rgb, uint32_t w, uint32_t x,
-                    uint32_t y, int ch)
-{
-    return rgb[((size_t)y * w + x) * 3 + (size_t)ch];
-}
+
 
 /* Tile grid helpers. */
 static uint32_t tile_cols(uint32_t w)
@@ -237,10 +234,14 @@ size_t zvx_codec4_max_size(uint32_t w, uint32_t h)
 /* Motion compensation.                                               */
 /* ------------------------------------------------------------------ */
 
-/* Reference sample with edge clamping. */
-static int ref_sample(const uint8_t *ref, uint32_t w, uint32_t h,
-                      int x, int y, int ch)
+/* Reference RGB triple with edge clamping. Loads all three
+ * channels at once: the old per-channel ref_sample recomputed
+ * the same index and bounds checks three times per pixel. */
+static void ref_pixel(const uint8_t *ref, uint32_t w, uint32_t h,
+                      int x, int y, int rgb[3])
 {
+    const uint8_t *p;
+
     if (x < 0)
         x = 0;
     if (x >= (int)w)
@@ -249,89 +250,191 @@ static int ref_sample(const uint8_t *ref, uint32_t w, uint32_t h,
         y = 0;
     if (y >= (int)h)
         y = (int)h - 1;
-    return ref[((size_t)y * w + (uint32_t)x) * 3 + (size_t)ch];
+    p = ref + ((size_t)y * w + (uint32_t)x) * 3;
+    rgb[0] = p[0];
+    rgb[1] = p[1];
+    rgb[2] = p[2];
 }
 
-/* Motion-compensated sample: mx, my are in half-pel units. */
-static int mc_sample(const uint8_t *ref, uint32_t w, uint32_t h,
-                     int x, int y, int mx, int my, int ch)
+/* Motion-compensated RGB triple: mx, my are in half-pel units.
+ * The up-to-four reference triples are loaded once and blended
+ * per channel (the old mc_sample did the same four loads
+ * separately for each channel). Values are identical to the old
+ * per-channel version: same clamping, same rounding. */
+static void mc_pixel(const uint8_t *ref, uint32_t w, uint32_t h,
+                     int x, int y, int mx, int my, int rgb[3])
 {
     int ix = mx >> 1, iy = my >> 1;
     int fx = mx & 1, fy = my & 1;
-    int a = ref_sample(ref, w, h, x + ix, y + iy, ch);
+    int a[3], b[3], c[3], d[3];
+    int ch;
 
-    if (!fx && !fy)
-        return a;
+    ref_pixel(ref, w, h, x + ix, y + iy, a);
+    if (!fx && !fy) {
+        for (ch = 0; ch < 3; ch++)
+            rgb[ch] = a[ch];
+        return;
+    }
     if (fx && !fy) {
-        int b = ref_sample(ref, w, h, x + ix + 1, y + iy, ch);
-        return (a + b + 1) / 2;
+        ref_pixel(ref, w, h, x + ix + 1, y + iy, b);
+        for (ch = 0; ch < 3; ch++)
+            rgb[ch] = (a[ch] + b[ch] + 1) / 2;
+        return;
     }
     if (!fx && fy) {
-        int b = ref_sample(ref, w, h, x + ix, y + iy + 1, ch);
-        return (a + b + 1) / 2;
+        ref_pixel(ref, w, h, x + ix, y + iy + 1, c);
+        for (ch = 0; ch < 3; ch++)
+            rgb[ch] = (a[ch] + c[ch] + 1) / 2;
+        return;
     }
-    {
-        int b = ref_sample(ref, w, h, x + ix + 1, y + iy, ch);
-        int c = ref_sample(ref, w, h, x + ix, y + iy + 1, ch);
-        int d = ref_sample(ref, w, h, x + ix + 1, y + iy + 1, ch);
-        return (a + b + c + d + 2) / 4;
-    }
+    ref_pixel(ref, w, h, x + ix + 1, y + iy, b);
+    ref_pixel(ref, w, h, x + ix, y + iy + 1, c);
+    ref_pixel(ref, w, h, x + ix + 1, y + iy + 1, d);
+    for (ch = 0; ch < 3; ch++)
+        rgb[ch] = (a[ch] + b[ch] + c[ch] + d[ch] + 2) / 4;
 }
 
 /* SAD of one block between the current frame and the reference
- * shifted by integer (dx, dy). Only in-frame pixels count. */
+ * shifted by integer (dx, dy). The reference is clamped at the
+ * frame edges, as before.
+ * limit: stop early and return the partial sum once it exceeds
+ * limit. Callers only ever compare the result against a best
+ * that is <= limit, so a partial sum > limit can never win and
+ * the early return cannot change the outcome; when the sum stays
+ * at or below limit the exact SAD is returned. The abort is
+ * strict (>) on purpose: a partial sum merely equal to limit
+ * proves nothing — the true sum may still exceed it — and the
+ * mode decision puts this result on the right side of a strict
+ * comparison (sad_inter < sad_intra), where returning limit
+ * instead of a larger true sum would flip inter blocks to
+ * intra. (v0.9 bug, caught by the byte-identical check: with >=
+ * and a zero inter SAD every background block went intra.) */
 static uint32_t block_sad(const uint8_t *cur, const uint8_t *ref,
                           uint32_t w, uint32_t h,
-                          uint32_t bx, uint32_t by, int dx, int dy)
+                          uint32_t bx, uint32_t by, int dx, int dy,
+                          uint32_t limit)
 {
     uint32_t x0 = bx * BLOCK_SIZE, y0 = by * BLOCK_SIZE;
     uint32_t x1 = x0 + BLOCK_SIZE < w ? x0 + BLOCK_SIZE : w;
     uint32_t y1 = y0 + BLOCK_SIZE < h ? y0 + BLOCK_SIZE : h;
     uint32_t x, y, sad = 0;
-    int ch;
 
-    for (y = y0; y < y1; y++) {
-        for (x = x0; x < x1; x++) {
-            for (ch = 0; ch < 3; ch++) {
-                int d = pixel_at(cur, w, x, y, ch) -
-                        ref_sample(ref, w, h, (int)x + dx, (int)y + dy,
-                                   ch);
-                sad += (uint32_t)(d < 0 ? -d : d);
+    /* Fast path: the whole reference window is in-frame, so the
+     * per-sample clamps are dead. Both paths load each pixel's
+     * RGB triple once (the old code called ref_sample once per
+     * channel, redoing the index and the four bounds checks). */
+    if ((int)x0 + dx >= 0 && (int)x1 + dx <= (int)w &&
+        (int)y0 + dy >= 0 && (int)y1 + dy <= (int)h) {
+        for (y = y0; y < y1; y++) {
+            const uint8_t *cp = cur + ((size_t)y * w + x0) * 3;
+            const uint8_t *rp =
+                ref + ((size_t)((int)y + dy) * w +
+                       (uint32_t)((int)x0 + dx)) * 3;
+            for (x = x0; x < x1; x++) {
+                sad += (uint32_t)(abs(cp[0] - rp[0]) +
+                                  abs(cp[1] - rp[1]) +
+                                  abs(cp[2] - rp[2]));
+                cp += 3;
+                rp += 3;
+                if (sad > limit)
+                    return sad;
             }
+        }
+        return sad;
+    }
+    for (y = y0; y < y1; y++) {
+        const uint8_t *cp = cur + ((size_t)y * w + x0) * 3;
+        for (x = x0; x < x1; x++) {
+            int t[3];
+            ref_pixel(ref, w, h, (int)x + dx, (int)y + dy, t);
+            sad += (uint32_t)(abs(cp[0] - t[0]) + abs(cp[1] - t[1]) +
+                              abs(cp[2] - t[2]));
+            cp += 3;
+            if (sad > limit)
+                return sad;
         }
     }
     return sad;
 }
 
-/* SAD with a half-pel motion vector (mx, my in half-pel units). */
+/* SAD with a half-pel motion vector (mx, my in half-pel units).
+ * Same early-abort contract as block_sad. */
 static uint32_t block_sad_hp(const uint8_t *cur, const uint8_t *ref,
                              uint32_t w, uint32_t h,
-                             uint32_t bx, uint32_t by, int mx, int my)
+                             uint32_t bx, uint32_t by, int mx, int my,
+                             uint32_t limit)
 {
     uint32_t x0 = bx * BLOCK_SIZE, y0 = by * BLOCK_SIZE;
     uint32_t x1 = x0 + BLOCK_SIZE < w ? x0 + BLOCK_SIZE : w;
     uint32_t y1 = y0 + BLOCK_SIZE < h ? y0 + BLOCK_SIZE : h;
     uint32_t x, y, sad = 0;
-    int ch;
+    int ix = mx >> 1, iy = my >> 1;
+    int fx = mx & 1, fy = my & 1;
 
-    for (y = y0; y < y1; y++) {
-        for (x = x0; x < x1; x++) {
-            for (ch = 0; ch < 3; ch++) {
-                int d = pixel_at(cur, w, x, y, ch) -
-                        mc_sample(ref, w, h, (int)x, (int)y, mx, my, ch);
-                sad += (uint32_t)(d < 0 ? -d : d);
+    /* Fast path: all four half-pel taps are in-frame for the whole
+     * block, so the clamps in mc_pixel are dead. Taps span
+     * x0+ix .. x1+ix and y0+iy .. y1+iy. */
+    if ((int)x0 + ix >= 0 && (int)x1 + ix < (int)w &&
+        (int)y0 + iy >= 0 && (int)y1 + iy < (int)h) {
+        for (y = y0; y < y1; y++) {
+            const uint8_t *cp = cur + ((size_t)y * w + x0) * 3;
+            const uint8_t *r0 =
+                ref + ((size_t)((int)y + iy) * w +
+                       (uint32_t)((int)x0 + ix)) * 3;
+            const uint8_t *r1 = r0 + (size_t)w * 3;
+            for (x = x0; x < x1; x++) {
+                int d0, d1, d2;
+                if (!fx && !fy) {
+                    d0 = cp[0] - r0[0];
+                    d1 = cp[1] - r0[1];
+                    d2 = cp[2] - r0[2];
+                } else if (fx && !fy) {
+                    d0 = cp[0] - (r0[0] + r0[3] + 1) / 2;
+                    d1 = cp[1] - (r0[1] + r0[4] + 1) / 2;
+                    d2 = cp[2] - (r0[2] + r0[5] + 1) / 2;
+                } else if (!fx && fy) {
+                    d0 = cp[0] - (r0[0] + r1[0] + 1) / 2;
+                    d1 = cp[1] - (r0[1] + r1[1] + 1) / 2;
+                    d2 = cp[2] - (r0[2] + r1[2] + 1) / 2;
+                } else {
+                    d0 = cp[0] - (r0[0] + r0[3] + r1[0] + r1[3] + 2) / 4;
+                    d1 = cp[1] - (r0[1] + r0[4] + r1[1] + r1[4] + 2) / 4;
+                    d2 = cp[2] - (r0[2] + r0[5] + r1[2] + r1[5] + 2) / 4;
+                }
+                sad += (uint32_t)(abs(d0) + abs(d1) + abs(d2));
+                cp += 3;
+                r0 += 3;
+                r1 += 3;
+                if (sad > limit)
+                    return sad;
             }
+        }
+        return sad;
+    }
+    for (y = y0; y < y1; y++) {
+        const uint8_t *cp = cur + ((size_t)y * w + x0) * 3;
+        for (x = x0; x < x1; x++) {
+            int t[3];
+            mc_pixel(ref, w, h, (int)x, (int)y, mx, my, t);
+            sad += (uint32_t)(abs(cp[0] - t[0]) + abs(cp[1] - t[1]) +
+                              abs(cp[2] - t[2]));
+            cp += 3;
+            if (sad > limit)
+                return sad;
         }
     }
     return sad;
 }
 
 /* SAD of MED intra prediction for one block, with neighbours
- * limited to the tile (tx0, ty0, tw, th). */
+ * limited to the tile (tx0, ty0, tw, th). Same early-abort
+ * contract as block_sad. Neighbour triples are loaded once per
+ * pixel instead of once per channel. */
 static uint32_t block_sad_intra(const uint8_t *cur, uint32_t w,
                                 uint32_t h, uint32_t bx, uint32_t by,
                                 uint32_t tx0, uint32_t ty0,
-                                uint32_t tw, uint32_t th)
+                                uint32_t tw, uint32_t th,
+                                uint32_t limit)
 {
     uint32_t x0 = bx * BLOCK_SIZE, y0 = by * BLOCK_SIZE;
     uint32_t x1 = x0 + BLOCK_SIZE < w ? x0 + BLOCK_SIZE : w;
@@ -340,31 +443,38 @@ static uint32_t block_sad_intra(const uint8_t *cur, uint32_t w,
     int ch;
 
     for (y = y0; y < y1; y++) {
+        const uint8_t *cp = cur + ((size_t)y * w + x0) * 3;
         for (x = x0; x < x1; x++) {
+            int nb[7][3];
+            intra_neighbors3(cur, w, x, y, x - tx0, y - ty0,
+                             tw, th, nb);
             for (ch = 0; ch < 3; ch++) {
-                int nb[7], pred;
-                intra_neighbors(cur, w, x, y, x - tx0, y - ty0,
-                                tw, th, ch, nb);
-                pred = med_predict(nb[0], nb[1], nb[2]);
-                {
-                    int d = pixel_at(cur, w, x, y, ch) - pred;
-                    sad += (uint32_t)(d < 0 ? -d : d);
-                }
+                int pred = med_predict(nb[0][ch], nb[1][ch],
+                                       nb[2][ch]);
+                sad += (uint32_t)abs(cp[ch] - pred);
             }
+            cp += 3;
+            if (sad > limit)
+                return sad;
         }
     }
     return sad;
 }
 
 /* Diamond-style search for the best integer motion vector of a
- * block, then half-pel refinement. Returns the best SAD. */
+ * block, then half-pel refinement. Returns the best SAD.
+ * Candidates abort early against the running best (see
+ * block_sad): a candidate that cannot beat the best is dropped
+ * as soon as its partial sum exceeds it, which cannot change
+ * which vector wins or the returned minimum. */
 static uint32_t motion_search(const uint8_t *cur, const uint8_t *ref,
                               uint32_t w, uint32_t h,
                               uint32_t bx, uint32_t by,
                               int *out_mx, int *out_my)
 {
     int dx = 0, dy = 0, step = MV_RANGE / 2;
-    uint32_t best = block_sad(cur, ref, w, h, bx, by, 0, 0);
+    uint32_t best = block_sad(cur, ref, w, h, bx, by, 0, 0,
+                              UINT32_MAX);
     static const int nb[8][2] = { { -1, -1 }, { 0, -1 }, { 1, -1 },
                                   { -1, 0 },  { 1, 0 },
                                   { -1, 1 },  { 0, 1 },  { 1, 1 } };
@@ -379,7 +489,7 @@ static uint32_t motion_search(const uint8_t *cur, const uint8_t *ref,
             if (ndx < -MV_RANGE || ndx > MV_RANGE ||
                 ndy < -MV_RANGE || ndy > MV_RANGE)
                 continue;
-            s = block_sad(cur, ref, w, h, bx, by, ndx, ndy);
+            s = block_sad(cur, ref, w, h, bx, by, ndx, ndy, best);
             if (s < best) {
                 best = s;
                 dx = ndx;
@@ -401,7 +511,7 @@ static uint32_t motion_search(const uint8_t *cur, const uint8_t *ref,
         if (mx < -(MV_RANGE * 2 + 1) || mx > MV_RANGE * 2 + 1 ||
             my < -(MV_RANGE * 2 + 1) || my > MV_RANGE * 2 + 1)
             continue;
-        s = block_sad_hp(cur, ref, w, h, bx, by, mx, my);
+        s = block_sad_hp(cur, ref, w, h, bx, by, mx, my, best);
         if (s < best) {
             best = s;
             *out_mx = mx;
@@ -421,7 +531,15 @@ static uint32_t motion_search(const uint8_t *cur, const uint8_t *ref,
  * (all intra). Intra pixels use the MED predictor; the context
  * comes from the activity dh + dv of the seven neighbours
  * (intra) or the motion-compensated neighbours (inter).
- * Neighbours stop at tile edges. */
+ * Neighbours stop at tile edges.
+ *
+ * Speed (v0.9): neighbours are loaded as RGB triples once per
+ * pixel instead of once per channel, and inter pixels read
+ * their neighbours from a per-block motion-compensated plane
+ * (mc[ch][py][px], block-local coords -2..16) built once per
+ * block — the old code spent 8 mc_sample calls per
+ * pixel-channel. All values are identical to the old per-pixel
+ * calls (same mc_pixel, same clamping, same MED/context). */
 static void tile_residuals(const uint8_t *rgb, const uint8_t *ref,
                            const uint8_t *modes, const int16_t *mvs,
                            uint32_t w, uint32_t h,
@@ -434,6 +552,10 @@ static void tile_residuals(const uint8_t *rgb, const uint8_t *ref,
     size_t idx = 0;
     int ch;
 
+    /* Motion-compensated plane for the current inter block. */
+    int mc[3][19][19];
+    uint32_t cbx = 0xffffffffu, cby = 0xffffffffu;
+
     for (ly = 0; ly < th; ly++) {
         for (lx = 0; lx < tw; lx++) {
             uint32_t x = tx0 + lx, y = ty0 + ly;
@@ -441,29 +563,58 @@ static void tile_residuals(const uint8_t *rgb, const uint8_t *ref,
             size_t blk = (size_t)by * bw + bx;
             int inter = (ref != NULL && modes != NULL &&
                          modes[blk] != 0);
-            for (ch = 0; ch < 3; ch++) {
-                int nb[7], act, pred, r;
-                if (inter) {
-                    int mx = mvs[blk * 2], my = mvs[blk * 2 + 1];
-                    int dh, dv;
-                    inter_neighbors(ref, w, h, (int)x, (int)y,
-                                    mx, my, ch, nb);
-                    gap_gradients(nb, &dh, &dv);
-                    act = dh + dv;
-                    pred = mc_sample(ref, w, h, (int)x, (int)y,
-                                     mx, my, ch);
-                } else {
-                    int dh, dv;
-                    intra_neighbors(rgb, w, x, y, lx, ly, tw, th,
-                                    ch, nb);
-                    gap_gradients(nb, &dh, &dv);
-                    act = dh + dv;
-                    pred = med_predict(nb[0], nb[1], nb[2]);
+            const uint8_t *cp = rgb + ((size_t)y * w + x) * 3;
+            if (inter) {
+                int mx = mvs[blk * 2], my = mvs[blk * 2 + 1];
+                int lbx = (int)(x - bx * BLOCK_SIZE);
+                int lby = (int)(y - by * BLOCK_SIZE);
+                int k;
+                if (bx != cbx || by != cby) {
+                    int py, px;
+                    for (py = -2; py <= 16; py++) {
+                        for (px = -2; px <= 16; px++) {
+                            int t[3];
+                            mc_pixel(ref, w, h,
+                                     (int)bx * (int)BLOCK_SIZE + px,
+                                     (int)by * (int)BLOCK_SIZE + py,
+                                     mx, my, t);
+                            for (ch = 0; ch < 3; ch++)
+                                mc[ch][py + 2][px + 2] = t[ch];
+                        }
+                    }
+                    cbx = bx;
+                    cby = by;
                 }
-                r = pixel_at(rgb, w, x, y, ch) - pred;
-                symbols[idx] = zigzag(r);
-                ctxs[idx] = (uint8_t)gap_ctx(act);
-                idx++;
+                for (ch = 0; ch < 3; ch++) {
+                    int nb7[7], dh, dv, act, pred, r;
+                    for (k = 0; k < 7; k++)
+                        nb7[k] = mc[ch][lby + 2 + NB_OFF[k][1]]
+                                       [lbx + 2 + NB_OFF[k][0]];
+                    gap_gradients(nb7, &dh, &dv);
+                    act = dh + dv;
+                    pred = mc[ch][lby + 2][lbx + 2];
+                    r = cp[ch] - pred;
+                    symbols[idx] = zigzag(r);
+                    ctxs[idx] = (uint8_t)gap_ctx(act);
+                    idx++;
+                }
+            } else {
+                int nb[7][3];
+                intra_neighbors3(rgb, w, x, y, lx, ly, tw, th, nb);
+                for (ch = 0; ch < 3; ch++) {
+                    int nb7[7], dh, dv, act, pred, r;
+                    int k;
+                    for (k = 0; k < 7; k++)
+                        nb7[k] = nb[k][ch];
+                    gap_gradients(nb7, &dh, &dv);
+                    act = dh + dv;
+                    pred = med_predict(nb[0][ch], nb[1][ch],
+                                       nb[2][ch]);
+                    r = cp[ch] - pred;
+                    symbols[idx] = zigzag(r);
+                    ctxs[idx] = (uint8_t)gap_ctx(act);
+                    idx++;
+                }
             }
         }
     }
@@ -685,6 +836,10 @@ static void decode_tile_job(tile_job *job)
          * reconstructed (intra) or motion-compensated (inter). */
         {
             uint32_t bw = (job->w + BLOCK_SIZE - 1) / BLOCK_SIZE;
+            /* Motion-compensated plane for the current inter
+             * block (same layout and values as tile_residuals). */
+            int mc[3][19][19];
+            uint32_t cbx = 0xffffffffu, cby = 0xffffffffu;
             for (ly = 0; ly < th; ly++) {
                 for (lx = 0; lx < tw; lx++) {
                     uint32_t x = job->tx0 + lx, y = job->ty0 + ly;
@@ -693,41 +848,86 @@ static void decode_tile_job(tile_job *job)
                     int inter = (job->ref != NULL &&
                                  job->modes != NULL &&
                                  job->modes[blk] != 0);
-                    for (ch = 0; ch < 3; ch++) {
-                        int nb[7], act, pred, px, ctx;
-                        uint32_t sym;
-                        if (inter) {
-                            int mx = job->mvs[blk * 2];
-                            int my = job->mvs[blk * 2 + 1];
-                            int dh, dv;
-                            inter_neighbors(job->ref, job->w, job->h,
-                                            (int)x, (int)y, mx, my,
-                                            ch, nb);
-                            gap_gradients(nb, &dh, &dv);
-                            act = dh + dv;
-                            pred = mc_sample(job->ref, job->w, job->h,
-                                             (int)x, (int)y, mx, my,
-                                             ch);
-                        } else {
-                            int dh, dv;
-                            intra_neighbors(job->rgb, job->w, x, y,
-                                            lx, ly, job->tw, job->th,
-                                            ch, nb);
-                            gap_gradients(nb, &dh, &dv);
-                            act = dh + dv;
-                            pred = med_predict(nb[0], nb[1], nb[2]);
+                    uint8_t *op = job->rgb +
+                                  ((size_t)y * job->w + x) * 3;
+                    int pred3[3], act3[3];
+                    if (inter) {
+                        int mx = job->mvs[blk * 2];
+                        int my = job->mvs[blk * 2 + 1];
+                        int lbx = (int)(x - bx * BLOCK_SIZE);
+                        int lby = (int)(y - by * BLOCK_SIZE);
+                        int k;
+                        if (bx != cbx || by != cby) {
+                            int py, px;
+                            for (py = -2; py <= 16; py++) {
+                                for (px = -2; px <= 16; px++) {
+                                    int t[3];
+                                    mc_pixel(job->ref, job->w, job->h,
+                                             (int)bx * (int)BLOCK_SIZE + px,
+                                             (int)by * (int)BLOCK_SIZE + py,
+                                             mx, my, t);
+                                    for (ch = 0; ch < 3; ch++)
+                                        mc[ch][py + 2][px + 2] = t[ch];
+                                }
+                            }
+                            cbx = bx;
+                            cby = by;
                         }
-                        ctx = gap_ctx(act);
-                        if (zvx_rans_decode_one(&dec, freq[ctx],
-                                                cum[ctx],
-                                                slot_table[ctx],
-                                                &sym) != 0)
+                        for (ch = 0; ch < 3; ch++) {
+                            int nb7[7], dh, dv;
+                            for (k = 0; k < 7; k++)
+                                nb7[k] =
+                                    mc[ch][lby + 2 + NB_OFF[k][1]]
+                                          [lbx + 2 + NB_OFF[k][0]];
+                            gap_gradients(nb7, &dh, &dv);
+                            act3[ch] = dh + dv;
+                            pred3[ch] = mc[ch][lby + 2][lbx + 2];
+                        }
+                    } else {
+                        int nb[7][3];
+                        intra_neighbors3(job->rgb, job->w, x, y,
+                                         lx, ly, job->tw, job->th, nb);
+                        for (ch = 0; ch < 3; ch++) {
+                            int nb7[7], dh, dv;
+                            int k;
+                            for (k = 0; k < 7; k++)
+                                nb7[k] = nb[k][ch];
+                            gap_gradients(nb7, &dh, &dv);
+                            act3[ch] = dh + dv;
+                            pred3[ch] = med_predict(nb[0][ch],
+                                                    nb[1][ch],
+                                                    nb[2][ch]);
+                        }
+                    }
+                    for (ch = 0; ch < 3; ch++) {
+                        int ctx = gap_ctx(act3[ch]);
+                        uint32_t sym, slot, s, f, c;
+                        int px;
+                        /* One rANS step, inlined here (same
+                         * arithmetic and checks as
+                         * zvx_rans_decode_one): the call plus
+                         * its null checks cost a measurable
+                         * share of decode at ~83M symbols. */
+                        slot = dec.x & (ZVX_RANS_PROB_SIZE - 1);
+                        s = slot_table[ctx][slot];
+                        f = freq[ctx][s];
+                        c = cum[ctx][s];
+                        if (f == 0)
                             return;
-                        px = pred + unzigzag(sym);
+                        sym = s;
+                        dec.x = f * (dec.x >> ZVX_RANS_PROB_BITS) +
+                                (slot - c);
+                        while (dec.x < ZVX_RANS_L) {
+                            if (dec.ptr >= dec.end)
+                                return;
+                            dec.x = (dec.x << 8) | *dec.ptr++;
+                        }
+                        if (dec.x >= (1u << 31))
+                            return;
+                        px = pred3[ch] + unzigzag(sym);
                         if (px < 0 || px > 255)
                             return;
-                        job->rgb[((size_t)y * job->w + x) * 3 +
-                                 (size_t)ch] = (uint8_t)px;
+                        op[ch] = (uint8_t)px;
                     }
                 }
             }
@@ -853,7 +1053,11 @@ static long encode_thread_count(void)
 }
 
 /* One block's mode decision: intra vs inter, writing its own
- * modes/mvs entries. Shared by the serial and threaded paths. */
+ * modes/mvs entries. Shared by the serial and threaded paths.
+ * Motion search runs first; the intra SAD then aborts early
+ * once it exceeds the inter SAD, because intra can only win
+ * with a strictly smaller SAD. The outcome (and the MVs) are
+ * identical to computing both SADs fully. */
 static void mode_decide_block(const uint8_t *rgb, const uint8_t *ref,
                               uint8_t *modes, int16_t *mvs,
                               uint32_t w, uint32_t h, uint32_t bw,
@@ -865,11 +1069,12 @@ static void mode_decide_block(const uint8_t *rgb, const uint8_t *ref,
     uint32_t ty0 = (by * BLOCK_SIZE / TILE_SIZE) * TILE_SIZE;
     uint32_t tw = w - tx0 < TILE_SIZE ? w - tx0 : TILE_SIZE;
     uint32_t th = h - ty0 < TILE_SIZE ? h - ty0 : TILE_SIZE;
-    uint32_t sad_intra = block_sad_intra(rgb, w, h, bx, by,
-                                         tx0, ty0, tw, th);
     int mx, my;
     uint32_t sad_inter = motion_search(rgb, ref, w, h, bx, by,
                                        &mx, &my);
+    uint32_t sad_intra = block_sad_intra(rgb, w, h, bx, by,
+                                         tx0, ty0, tw, th,
+                                         sad_inter);
 
     if (sad_inter < sad_intra) {
         modes[blk] = 1;

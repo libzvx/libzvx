@@ -178,6 +178,48 @@ static void test_rans(void)
     size_t n = 20000, i, bytes = 0;
     uint32_t s = 987654321u;
 
+    /* Fast exact division (v0.9): zvx_rans_divmod must match plain
+     * / and % for every f in 1..4096 over edge-case x values
+     * (0, 1, f-1, f, f+1, 2^31-1, 2^31-2, and a pseudo-random
+     * sweep). The encoders rely on it for bit-identical output. */
+    {
+        uint32_t f, ok = 1;
+        static const uint32_t xs[] = { 0, 1, 2, 123456789u,
+                                       2147483647u, 2147483646u,
+                                       1073741824u, 4096u, 4095u };
+        size_t xi;
+        for (f = 1; f <= 4096 && ok; f++) {
+            for (xi = 0; xi < sizeof(xs) / sizeof(xs[0]) && ok; xi++) {
+                uint32_t x = xs[xi], rem = 0, q;
+                uint32_t xr;
+                if (x >= 2147483648u)
+                    continue;
+                q = zvx_rans_divmod(x, f, &rem);
+                if (q != x / f || rem != x % f)
+                    ok = 0;
+                /* x near the f boundary. */
+                xr = (f > 1) ? f - 1 : 0;
+                q = zvx_rans_divmod(xr, f, &rem);
+                if (q != xr / f || rem != xr % f)
+                    ok = 0;
+                xr = f + 1;
+                if (xr < 2147483648u) {
+                    q = zvx_rans_divmod(xr, f, &rem);
+                    if (q != xr / f || rem != xr % f)
+                        ok = 0;
+                }
+            }
+            /* Deterministic pseudo-random x sweep per f. */
+            {
+                uint32_t x = (f * 2654435761u) & 0x7fffffffu;
+                uint32_t rem = 0, q = zvx_rans_divmod(x, f, &rem);
+                if (q != x / f || rem != x % f)
+                    ok = 0;
+            }
+        }
+        CHECK(ok, "rANS divmod matches plain division (f 1..4096)");
+    }
+
     syms = (uint32_t *)malloc(n * sizeof(uint32_t));
 
     /* Uniform symbols 0..510. */

@@ -1,6 +1,6 @@
 # ZVX — Zero-loss Video eXtended
 
-## Specification v0.8 (DRAFT)
+## Specification v0.9 (DRAFT)
 
 - **Format name:** ZVX — *Zero-loss Video eXtended*
 - **File extension:** `.zvx`
@@ -8,7 +8,7 @@
 - **Magic bytes:** `ZVX1` (`0x5A 0x56 0x58 0x31`) at offset 0
 - **License:** MIT (see LICENSE)
 - **Status:** DRAFT — open questions marked with [?]. Container v4
-  and the v0.8 codec below are implemented in libzvx 0.8.0.
+  and the v0.8 codec below are implemented in libzvx 0.9.0.
   Container v1 (v0.2), v2 (v0.3) and v3 (v0.4+) files still
   decode; the v1 payload format is documented in the v0.2 spec
   for reference, the v2 payload in §3.3/§4.4 below. v0.5 adds
@@ -23,7 +23,8 @@
   toward closing that gap: context-adaptive rANS (four
   per-tile frequency tables selected by local activity) with the
   MED predictor kept — see §4.2 and the GAP experiment note in
-  §4.1.
+  §4.1. v0.9 changes no codec: faster encode/decode with a
+  byte-identical bitstream (see README, v0.9 results).
 
 ## 1. Goals
 
@@ -339,10 +340,17 @@ u32 tile_w, u32 tile_h, u8 tile_flags, then pixel data
    MED predictor kept (GAP tried and rejected, §4.1). HDR and
    alpha stay on container v3. Results in BENCHMARKS.md.
    Done (libzvx 0.8.0).
-9. **v0.9** — Next incremental release; scope set by the next cycle
-   run (candidates: richer context model — e.g. more activity
-   bands or directional contexts, now that the 4-context model
-   works; §9 open questions).
+9. **v0.9** — Faster encode/decode, no codec change: exact
+   fast division (precomputed reciprocals) in the rANS
+   encoder, RGB-triple loads + early abort in motion search,
+   per-block motion-compensated plane, inlined rANS decode
+   step. Bitstream byte-identical to v0.8 on every clip.
+   Footage encode 10.02 s -> 7.27 s, decode 3.55 s -> 3.06 s;
+   pan encode 10.05 s -> 3.46 s. Done (libzvx 0.9.0).
+10. **v0.10** — Next incremental release; scope set by the next
+    cycle run (candidates: richer context model — e.g. more
+    activity bands or directional contexts, now that the
+    4-context model works; §9 open questions).
 
 ## 9. Open questions [?]
 

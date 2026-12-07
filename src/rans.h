@@ -68,6 +68,15 @@ typedef struct {
     const uint8_t *end;
 } zvx_rans_decoder;
 
+/* Exact division helper used by the encoders' hot loops (v0.9):
+ * returns x / f and stores x % f in *rem. Only valid for
+ * 1 <= f <= 4096 and x < 2^31 (the rANS state range); anything
+ * else is a caller error. It replaces the per-symbol hardware
+ * division with a multiply by a precomputed reciprocal plus a
+ * one-step correction, and is verified against plain / and %
+ * by the test suite over the full f range. */
+uint32_t zvx_rans_divmod(uint32_t x, uint32_t f, uint32_t *rem);
+
 int zvx_rans_decoder_init(zvx_rans_decoder *d, const uint8_t *data,
                           size_t len);
 int zvx_rans_decode_one(zvx_rans_decoder *d, const uint16_t *freq,

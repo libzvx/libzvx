@@ -9,13 +9,15 @@ encode and decode, and a complete container (video + audio + chapters
 - **Magic bytes:** `ZVX1`
 - **License:** MIT (see [LICENSE](LICENSE))
 - **Language:** C11, no dependencies
-- **Status:** v0.8 — working codec with inter prediction,
+- **Status:** v0.9 — working codec with inter prediction,
   context-adaptive rANS entropy coding, tiled multithreaded
   encode and decode, seek index, chapters, HDR bit depths
   (10/12/16-bit) and alpha, plus measured benchmarks against
   FFV1 and lossless x264rgb on synthetic clips and real camera
   footage, and a demo clip. Encode → decode round-trips are
-  bit-exact, verified by tests. Honest headline: ZVX wins big
+  bit-exact, verified by tests. v0.9 speeds up encode and
+  decode with no bitstream change (see v0.9 results below).
+  Honest headline: ZVX wins big
   on smooth synthetic content and now essentially ties lossless
   x264rgb on real camera footage, but still loses to FFV1
   there — see v0.8 results below.
@@ -151,6 +153,34 @@ Trade-off: the incremental context-adaptive decode is slower
 8.61 s) — speeding that up is v0.9 work. All decodes verified
 bit-exact; v0.2/v0.3/v0.4 files still decode bit-exact.
 
+## v0.9 results
+
+Faster encode and decode, no bitstream change: the v0.9 encoder
+produces byte-identical output to v0.8 on every clip, and all
+container versions (v1–v4) still decode bit-exact. What changed
+is implementation only: exact fast division (precomputed
+reciprocals replace the per-symbol hardware division in the
+rANS encoder), motion search with per-pixel RGB-triple loads
+and early abort against the running best, a per-block
+motion-compensated plane shared by the three channels, and the
+rANS decode step inlined into the tile decode loop. Measured
+the same way as v0.8 (median of 3, full method and numbers in
+[BENCHMARKS.md](BENCHMARKS.md)):
+
+| Clip | Encode v0.8 → v0.9 | Decode v0.8 → v0.9 |
+|------|-------------------|-------------------|
+| ball 320x240x60 | 1.45 s → **0.60 s (2.4x)** | 0.73 s → **0.45 s (1.6x)** |
+| pan 1280x720x30 | 10.05 s → **3.46 s (2.9x)** | 3.20 s → **2.03 s (1.6x)** |
+| footage 1280x720x30 | 10.02 s → **7.27 s (1.4x)** | 3.55 s → **3.06 s (1.2x)** |
+| noise 320x240x30 | 1.02 s → **0.81 s (1.3x)** | 0.06 s → 0.06 s (raw fallback) |
+
+File sizes are unchanged (byte-identical to v0.8: footage still
+57.74% of raw, 1.64x FFV1, 1.02x lossless x264rgb). Encode is
+still slower than FFV1 on real footage (7.27 s vs 2.14 s) and
+decode is now closer (3.06 s vs 2.10 s) — the remaining gap is
+the next work. The demo clip re-encodes byte-identical
+(128,468 bytes). All decodes verified bit-exact.
+
 ## Benchmarks
 
 Measured against FFV1 and lossless x264rgb (via ffmpeg) on
@@ -234,8 +264,10 @@ zvxdec --seek 7 -o frame7.raw clip.zvx
 8. **v0.8** — context-adaptive rANS (four per-tile tables by
    local activity), container v4 for 8-bit RGB; MED kept, GAP
    tried and rejected (done)
-9. **v0.9** — next incremental release (scope set by the next cycle
-   run; candidates in SPEC §9)
+9. **v0.9** — faster encode/decode, bitstream unchanged
+   (byte-identical output to v0.8; see v0.9 results above) (done)
+10. **v0.10** — next incremental release (scope set by the next
+    cycle run; candidates in SPEC §9)
 
 ## Contributing
 

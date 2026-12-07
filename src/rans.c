@@ -11,7 +11,46 @@
  */
 #include "rans.h"
 
+#include <pthread.h>
 #include <stdlib.h>
+
+/* Reciprocals for the exact fast division in rans_divmod:
+ * inv[f] = ceil(2^32 / f) for f in 1..4096, built once.
+ * For x < 2^31, q = (x * inv[f]) >> 32 equals floor(x / f) or
+ * one more: inv[f] overshoots 2^32 / f by less than 1, so
+ * x*inv[f]/2^32 overshoots x/f by less than x/2^32 < 0.5, and
+ * the remainder check below corrects the +1 case exactly.
+ * q*f never overflows: q <= x/f + 1, so q*f <= x + f < 2^32. */
+static uint64_t rans_inv[4097];
+static pthread_once_t rans_inv_once = PTHREAD_ONCE_INIT;
+
+static void rans_inv_init(void)
+{
+    int f;
+
+    for (f = 1; f <= 4096; f++)
+        rans_inv[f] = (0x100000000ULL + (uint64_t)f - 1) / (uint64_t)f;
+}
+
+static uint32_t rans_divmod_fast(uint32_t x, uint32_t f, uint32_t *rem)
+{
+    uint32_t q = (uint32_t)(((uint64_t)x * rans_inv[f]) >> 32);
+    uint32_t r = x - q * f;
+
+    if (r >= f) {
+        /* q was one too big (r wrapped): step back once. */
+        q--;
+        r += f;
+    }
+    *rem = r;
+    return q;
+}
+
+uint32_t zvx_rans_divmod(uint32_t x, uint32_t f, uint32_t *rem)
+{
+    pthread_once(&rans_inv_once, rans_inv_init);
+    return rans_divmod_fast(x, f, rem);
+}
 
 int zvx_rans_normalize_freq(const uint32_t *counts, int nsyms,
                             uint16_t *freq)
@@ -109,6 +148,7 @@ size_t zvx_rans_encode(const uint32_t *syms, size_t n,
         return 0;
     if (n == 0)
         return 0;
+    pthread_once(&rans_inv_once, rans_inv_init);
     tmp = (uint8_t *)malloc(2 * n + 8);
     if (tmp == NULL)
         return 0;
@@ -117,6 +157,7 @@ size_t zvx_rans_encode(const uint32_t *syms, size_t n,
         uint32_t f = freq[syms[i]];
         uint32_t c = cum[syms[i]];
         uint32_t x_max = ((ZVX_RANS_L >> ZVX_RANS_PROB_BITS) << 8) * f;
+        uint32_t rem;
         if (f == 0) {
             free(tmp);
             return 0;
@@ -125,7 +166,8 @@ size_t zvx_rans_encode(const uint32_t *syms, size_t n,
             tmp[tpos++] = (uint8_t)(x & 0xffu);
             x >>= 8;
         }
-        x = ((x / f) << ZVX_RANS_PROB_BITS) + (x % f) + c;
+        x = ((rans_divmod_fast(x, f, &rem)) << ZVX_RANS_PROB_BITS) +
+            rem + c;
     }
 
     if (out_cap < 4 + tpos) {
@@ -195,6 +237,7 @@ size_t zvx_rans_encode_ctx(const uint32_t *syms, const uint8_t *ctxs,
         return 0;
     if (n == 0 || nsyms <= 0 || nctx <= 0)
         return 0;
+    pthread_once(&rans_inv_once, rans_inv_init);
     tmp = (uint8_t *)malloc(2 * n + 8);
     if (tmp == NULL)
         return 0;
@@ -202,7 +245,7 @@ size_t zvx_rans_encode_ctx(const uint32_t *syms, const uint8_t *ctxs,
     for (i = n; i-- > 0;) {
         uint32_t s = syms[i];
         int c = ctxs[i];
-        uint32_t f, cc, x_max;
+        uint32_t f, cc, x_max, rem;
         if (c < 0 || c >= nctx || s >= (uint32_t)nsyms) {
             free(tmp);
             return 0;
@@ -218,7 +261,8 @@ size_t zvx_rans_encode_ctx(const uint32_t *syms, const uint8_t *ctxs,
             tmp[tpos++] = (uint8_t)(x & 0xffu);
             x >>= 8;
         }
-        x = ((x / f) << ZVX_RANS_PROB_BITS) + (x % f) + cc;
+        x = ((rans_divmod_fast(x, f, &rem)) << ZVX_RANS_PROB_BITS) +
+            rem + cc;
     }
 
     if (out_cap < 4 + tpos) {
