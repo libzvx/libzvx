@@ -2,17 +2,18 @@
 
 **ZVX** is a new open-source lossless video format: bit-exact quality,
 better compression than today's lossless formats, fast multithreaded
-decode, and a complete container (video + audio + chapters + metadata).
+encode and decode, and a complete container (video + audio + chapters
++ metadata).
 
 - **Extension:** `.zvx`
 - **Magic bytes:** `ZVX1`
 - **License:** MIT (see [LICENSE](LICENSE))
 - **Language:** C11, no dependencies
-- **Status:** v0.5 — working codec with inter prediction, rANS
-  entropy coding, tiled multithreaded decode, seek index, chapters,
-  HDR bit depths (10/12/16-bit) and alpha, plus measured benchmarks
-  against FFV1 and a demo clip. Encode → decode
-  round-trips are bit-exact, verified by tests.
+- **Status:** v0.6 — working codec with inter prediction, rANS
+  entropy coding, tiled multithreaded encode and decode, seek
+  index, chapters, HDR bit depths (10/12/16-bit) and alpha, plus
+  measured benchmarks against FFV1 and a demo clip. Encode →
+  decode round-trips are bit-exact, verified by tests.
 
 ## What is ZVX?
 
@@ -27,7 +28,8 @@ formats (FFV1, HuffYUV, H.264/AV1 lossless) by combining:
    (near-arithmetic-coding ratio at near-Huffman speed), with a
    per-tile frequency table.
 3. **Tiles** — frames split into independent 512x512 tiles for real
-   multithreaded decode, smooth even at 4K (since v0.3).
+   multithreaded encode and decode, smooth even at 4K (decode
+   since v0.3, encode since v0.6).
 4. **HDR + alpha** — 10/12/16-bit samples and a transparency channel,
    coded with the same lossless pipeline (since v0.4).
 
@@ -70,6 +72,19 @@ data. The trade-off is encode speed: ZVX encodes the 720p clip in
 fix). Decode is comparable (1.21 s vs 0.93 s). These are clean
 synthetic clips; real camera footage will compress worse for every
 codec, so the gap needs re-checking on real footage.
+
+## v0.6 results
+
+Multithreaded encode: motion search and tile coding now run in
+parallel (same `ZVX_THREADS` control as decode, 1..64, default 16).
+The bitstream is unchanged — outputs are byte-identical at any
+thread count, verified by a dedicated `ctest` case
+(`tests/thread_determinism.sh`, 8-bit/10-bit/16-bit + alpha paths).
+On this VM's shared CPUs the 720p pan clip encodes in 7.26 s at
+4 threads vs 8.87 s single-threaded (1.22x, median of 3 runs;
+raw numbers in `bench/encode_speed.json`); a machine with more
+real cores should see more. File sizes are unchanged from v0.5,
+and v0.2/v0.3 files still decode bit-exact.
 
 ## Benchmarks
 
@@ -147,7 +162,8 @@ zvxdec --seek 7 -o frame7.raw clip.zvx
 4. **v0.4** — index/seeking, chapters, HDR + alpha (done)
 5. **v0.5** — benchmarks vs FFV1, demo clips, release polish, MIT
    license file (done)
-6. **v0.6** — next incremental release (scope set by the next cycle
+6. **v0.6** — multithreaded encode (done)
+7. **v0.7** — next incremental release (scope set by the next cycle
    run; candidates in SPEC §9)
 
 ## Contributing

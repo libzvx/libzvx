@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(libzvx VERSION 0.5.0 LANGUAGES C)
+project(libzvx VERSION 0.6.0 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -46,6 +46,9 @@ add_test(NAME index COMMAND test_index)
 add_test(NAME cli_roundtrip
   COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli_roundtrip.sh
           $<TARGET_FILE:zvxenc> $<TARGET_FILE:zvxdec> $<TARGET_FILE:zvxinfo>)
+add_test(NAME threads_determinism
+  COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/thread_determinism.sh
+          $<TARGET_FILE:zvxenc> $<TARGET_FILE:zvxdec>)
 
 # Benchmark smoke test (tiny clip, ZVX vs FFV1, bit-exact check) —
 # only when ffmpeg is available.

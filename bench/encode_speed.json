@@ -1,0 +1,31 @@
+{
+  "clip": "pan 1280x720x30",
+  "raw_bytes": 82944000,
+  "runs": 3,
+  "threads": {
+    "1": {
+      "encode_s": [
+        8.828074630000629,
+        8.879586503997416,
+        8.868258492999303
+      ],
+      "encode_s_median": 8.868258492999303,
+      "size_bytes": 587395,
+      "sha256": "a9c683bb30fc0c85253136bedcb06ce65dfa75789df5504493cdf7a8b545fa48",
+      "identical_to_1_thread": true
+    },
+    "4": {
+      "encode_s": [
+        7.110115068000596,
+        7.258492618999298,
+        7.478593586001807
+      ],
+      "encode_s_median": 7.258492618999298,
+      "size_bytes": 587395,
+      "sha256": "a9c683bb30fc0c85253136bedcb06ce65dfa75789df5504493cdf7a8b545fa48",
+      "identical_to_1_thread": true,
+      "speedup_vs_first": 1.2217768837825087
+    }
+  },
+  "decode_bit_exact": true
+}

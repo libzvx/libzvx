@@ -1,11 +1,8 @@
 # ZVX benchmarks
 
-Lossless compression vs FFV1, measured on this machine. All decodes
-verified bit-exact (sha256 of the decoded raw matches the source).
-x264 lossless (`libx264 -qp 0`, gbrp) was tried too but did not verify
-bit-exact — it converts GBR to YUV444 internally — so it is excluded
-from the tables. (`libx264rgb -qp 0` does verify; a third column with
-it is a possible later addition.)
+Lossless compression vs FFV1 (and lossless x264 where it verifies
+bit-exact), measured on this machine. All decodes verified
+bit-exact (sha256 of the decoded raw matches the source).
 
 ## Method
 
@@ -17,31 +14,48 @@ it is a possible later addition.)
 - Encode and decode times are the median of 3 runs each
   (`time.perf_counter` around the whole process).
 - Machine: this VM (1.5 shared CPUs), ffmpeg 8.1.2.
-  `zvxenc` encodes single-threaded; FFV1 uses `-level 3
-  -slices 4` with pixel format `gbrp` (planar RGB, the fair
-  lossless path from rgb24).
+  `zvxenc` encodes multithreaded (ZVX_THREADS, default 16;
+  outputs are byte-identical at any thread count — see
+  `bench/encode_speed.py`); FFV1 uses `-level 3
+  -slices 4`; x264 lossless uses `-qp 0 -preset medium` with
+  pixel format `gbrp` (planar RGB, the fair lossless path from
+  rgb24 for both ffmpeg codecs).
 - Raw numbers for every run are in `bench/results.json`.
 
 ## ball — 320x240x60 (raw 13.18 MiB)
 
 | Codec | File size | % of raw | vs FFV1 | Encode | Decode |
 |-------|----------:|---------:|--------:|-------:|-------:|
-| ZVX | 298.9 KiB | 2.21% | 0.15x | 1.24 s | 0.30 s |
-| FFV1 | 1.99 MiB | 15.13% | — | 0.32 s | 0.31 s |
+| ZVX | 298.9 KiB | 2.21% | 0.15x | 1.12 s | 0.28 s |
+| FFV1 | 1.99 MiB | 15.13% | — | 0.30 s | 0.32 s |
 
 ## pan — 1280x720x30 (raw 79.10 MiB)
 
 | Codec | File size | % of raw | vs FFV1 | Encode | Decode |
 |-------|----------:|---------:|--------:|-------:|-------:|
-| ZVX | 573.6 KiB | 0.71% | 0.09x | 8.60 s | 1.21 s |
-| FFV1 | 6.01 MiB | 7.60% | — | 1.03 s | 0.93 s |
+| ZVX | 573.6 KiB | 0.71% | 0.09x | 7.11 s | 1.24 s |
+| FFV1 | 6.01 MiB | 7.60% | — | 1.18 s | 0.86 s |
 
 ## noise — 320x240x30 (raw 6.59 MiB)
 
 | Codec | File size | % of raw | vs FFV1 | Encode | Decode |
 |-------|----------:|---------:|--------:|-------:|-------:|
-| ZVX | 6.62 MiB | 100.42% | 0.91x | 0.85 s | 0.06 s |
+| ZVX | 6.62 MiB | 100.42% | 0.91x | 0.72 s | 0.07 s |
 | FFV1 | 7.31 MiB | 110.96% | — | 0.31 s | 0.30 s |
+
+## Encode speed (multithreaded, v0.6)
+
+ZVX encode of the pan 1280x720x30 clip (median of 3 runs; outputs byte-identical at every thread count, decode verified bit-exact):
+
+| Threads | Encode (median) | Speedup |
+|--------:|----------------:|--------:|
+| 1 | 8.87 s | — |
+| 4 | 7.26 s | 1.22x |
+
+Thread count is `ZVX_THREADS` (1..64, default 16). On this
+shared-CPU VM the gain is modest; a machine with more real
+cores should see more. Raw numbers:
+`bench/encode_speed.json`.
 
 ## Reading
 

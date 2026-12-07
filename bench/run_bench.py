@@ -181,7 +181,9 @@ def write_benchmarks_md(results, path):
         "- Encode and decode times are the median of 3 runs each",
         "  (`time.perf_counter` around the whole process).",
         "- Machine: this VM (1.5 shared CPUs), ffmpeg 8.1.2.",
-        "  `zvxenc` encodes single-threaded; FFV1 uses `-level 3",
+        "  `zvxenc` encodes multithreaded (ZVX_THREADS, default 16;",
+        "  outputs are byte-identical at any thread count — see",
+        "  `bench/encode_speed.py`); FFV1 uses `-level 3",
         "  -slices 4`; x264 lossless uses `-qp 0 -preset medium` with",
         "  pixel format `gbrp` (planar RGB, the fair lossless path from",
         "  rgb24 for both ffmpeg codecs).",
@@ -211,6 +213,35 @@ def write_benchmarks_md(results, path):
                 f"{c['pct_of_raw']:.2f}% | {vs} | "
                 f"{c['encode_s_median']:.2f} s | {c['decode_s_median']:.2f} s |")
         lines.append("")
+    speed_path = HERE / "encode_speed.json"
+    if speed_path.exists():
+        speed = json.loads(speed_path.read_text())
+        th = speed["threads"]
+        keys = sorted(th, key=lambda k: int(k))
+        lines += [
+            "## Encode speed (multithreaded, v0.6)",
+            "",
+            f"ZVX encode of the {speed['clip']} clip (median of "
+            f"{speed['runs']} runs; outputs byte-identical at every "
+            "thread count, decode verified bit-exact):",
+            "",
+            "| Threads | Encode (median) | Speedup |",
+            "|--------:|----------------:|--------:|",
+        ]
+        for k in keys:
+            t = th[k]
+            sp = t.get("speedup_vs_first")
+            lines.append(
+                f"| {k} | {t['encode_s_median']:.2f} s | "
+                f"{f'{sp:.2f}x' if sp else '—'} |")
+        lines += [
+            "",
+            "Thread count is `ZVX_THREADS` (1..64, default 16). On this",
+            "shared-CPU VM the gain is modest; a machine with more real",
+            "cores should see more. Raw numbers:",
+            "`bench/encode_speed.json`.",
+            "",
+        ]
     lines += ["## Reading", "", results["reading"], ""]
     path.write_text("\n".join(lines))
     print(f"wrote {path}")

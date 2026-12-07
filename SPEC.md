@@ -1,6 +1,6 @@
 # ZVX — Zero-loss Video eXtended
 
-## Specification v0.5 (DRAFT)
+## Specification v0.6 (DRAFT)
 
 - **Format name:** ZVX — *Zero-loss Video eXtended*
 - **File extension:** `.zvx`
@@ -8,12 +8,13 @@
 - **Magic bytes:** `ZVX1` (`0x5A 0x56 0x58 0x31`) at offset 0
 - **License:** MIT (see LICENSE)
 - **Status:** DRAFT — open questions marked with [?]. Container v3
-  and the v0.5 codec below are implemented in libzvx 0.5.0.
+  and the v0.6 codec below are implemented in libzvx 0.6.0.
   Container v1 (v0.2) and v2 (v0.3) files still decode; the v1
   payload format is documented in the v0.2 spec for reference,
-  the v2 payload in §3.3/§4.4 below. v0.5 adds no container
-  changes: benchmarks vs FFV1, a demo clip, release polish and
-  the MIT license file (see BENCHMARKS.md).
+  the v2 payload in §3.3/§4.4 below. v0.5 adds benchmarks vs FFV1,
+  a demo clip, release polish and the MIT license file (see
+  BENCHMARKS.md). v0.6 adds multithreaded encode with an unchanged
+  bitstream: outputs are byte-identical at any thread count.
 
 ## 1. Goals
 
@@ -21,8 +22,10 @@
    source frames pixel-for-pixel. No quality loss, ever.
 2. **Better compression than current lossless formats** (FFV1, HuffYUV,
    Ut Video, H.264/AV1 lossless modes) on real-world video.
-3. **Fast decode.** Multithreaded, tile-based decode; smooth 4K playback on
-   ordinary hardware.
+3. **Fast encode and decode.** Multithreaded, tile-based encode and
+   decode; smooth 4K playback on ordinary hardware. Threaded encode
+   (v0.6) must produce output byte-identical to single-threaded
+   encode — the bitstream never depends on the thread count.
 4. **Complete container.** Video + audio + metadata + chapters in one file.
 5. **Modern features.** HDR (PQ/HLG), alpha channel (transparency),
    8/10/12/16-bit depth, high frame rates.
@@ -219,8 +222,8 @@ Pipeline per tile: **predict → residual → entropy-code**.
 
 - Tile grid: `ceil(width / 512)` x `ceil(height / 512)`. Tiles are
   independent: own predictor state and own rANS table, so they can
-  be decoded in parallel. (16x16 blocks never straddle a tile
-  boundary, because 512 is a multiple of 16.)
+  be encoded and decoded in parallel. (16x16 blocks never straddle
+  a tile boundary, because 512 is a multiple of 16.)
 - Tile payload (v3):
 ```
 u32 tile_w, u32 tile_h, u8 tile_flags, then pixel data
@@ -281,7 +284,10 @@ u32 tile_w, u32 tile_h, u8 tile_flags, then pixel data
    Done (libzvx 0.4.0).
 5. **v0.5** — Benchmarks vs FFV1, demo clip, release polish, MIT
    license file. Done (libzvx 0.5.0).
-6. **v0.6** — Next incremental release; scope set by the next cycle
+6. **v0.6** — Multithreaded encode (motion search + tile coding in
+   parallel, `ZVX_THREADS` 1..64, default 16; bitstream unchanged,
+   byte-identical output at any thread count). Done (libzvx 0.6.0).
+7. **v0.7** — Next incremental release; scope set by the next cycle
    run (candidates: §9 open questions).
 
 ## 9. Open questions [?]

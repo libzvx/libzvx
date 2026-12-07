@@ -691,6 +691,242 @@ static int decode_tiles(tile_job *jobs, size_t ntiles)
 }
 
 /* ------------------------------------------------------------------ */
+/* Threaded frame encoding.                                           */
+/*                                                                    */
+/* Two parts of the encoder run in parallel: the per-block mode       */
+/* decision and the per-tile encode. Both are embarrassingly          */
+/* parallel (a block reads cur/ref only and writes its own modes/    */
+/* mvs entries; a tile writes its own scratch buffer), and the        */
+/* serial assembly keeps the output byte-identical to the serial     */
+/* encoder for any thread count.                                      */
+/* ------------------------------------------------------------------ */
+
+/* ZVX_THREADS parsing, same rules as decode_tiles: 1..64, default
+ * 16; an out-of-range or unparsable value is ignored. */
+static long encode_thread_count(void)
+{
+    long max_threads = 16;
+    const char *env = getenv("ZVX_THREADS");
+
+    if (env != NULL) {
+        char *end = NULL;
+        long v = strtol(env, &end, 10);
+        if (end != env && v >= 1 && v <= 64)
+            max_threads = v;
+    }
+    return max_threads;
+}
+
+/* One block's mode decision: intra vs inter, writing its own
+ * modes/mvs entries. Shared by the serial and threaded paths. */
+static void mode_decide_block(const uint8_t *rgb, const uint8_t *ref,
+                              uint8_t *modes, int16_t *mvs,
+                              uint32_t w, uint32_t h, uint32_t bw,
+                              size_t blk)
+{
+    uint32_t bx = (uint32_t)(blk % bw);
+    uint32_t by = (uint32_t)(blk / bw);
+    uint32_t tx0 = (bx * BLOCK_SIZE / TILE_SIZE) * TILE_SIZE;
+    uint32_t ty0 = (by * BLOCK_SIZE / TILE_SIZE) * TILE_SIZE;
+    uint32_t sad_intra = block_sad_intra(rgb, w, h, bx, by,
+                                         tx0, ty0, 0, 0);
+    int mx, my;
+    uint32_t sad_inter = motion_search(rgb, ref, w, h, bx, by,
+                                       &mx, &my);
+
+    if (sad_inter < sad_intra) {
+        modes[blk] = 1;
+        mvs[blk * 2] = (int16_t)mx;
+        mvs[blk * 2 + 1] = (int16_t)my;
+    } else {
+        modes[blk] = 0;
+        mvs[blk * 2] = 0;
+        mvs[blk * 2 + 1] = 0;
+    }
+}
+
+typedef struct {
+    const uint8_t *rgb;
+    const uint8_t *ref;
+    uint8_t *modes;
+    int16_t *mvs;
+    uint32_t w, h, bw;
+    size_t start, stride, count;
+} mode_thread_arg;
+
+static void *mode_thread(void *arg)
+{
+    mode_thread_arg *a = (mode_thread_arg *)arg;
+    size_t i;
+
+    for (i = a->start; i < a->count; i += a->stride)
+        mode_decide_block(a->rgb, a->ref, a->modes, a->mvs,
+                          a->w, a->h, a->bw, i);
+    return NULL;
+}
+
+/* Run the mode decision over all blocks, threaded when useful. */
+static void mode_decision(const uint8_t *rgb, const uint8_t *ref,
+                          uint8_t *modes, int16_t *mvs,
+                          uint32_t w, uint32_t h, uint32_t bw,
+                          size_t nblocks)
+{
+    long max_threads = encode_thread_count();
+    size_t t, i;
+
+    if (nblocks <= 1 || max_threads <= 1) {
+        for (i = 0; i < nblocks; i++)
+            mode_decide_block(rgb, ref, modes, mvs, w, h, bw, i);
+        return;
+    }
+
+    t = nblocks < (size_t)max_threads ? nblocks : (size_t)max_threads;
+    {
+        pthread_t *threads = (pthread_t *)malloc(t * sizeof(pthread_t));
+        mode_thread_arg *args =
+            (mode_thread_arg *)malloc(t * sizeof(mode_thread_arg));
+        int *alive = (int *)calloc(t, sizeof(int));
+        if (threads == NULL || args == NULL || alive == NULL) {
+            free(threads);
+            free(args);
+            free(alive);
+            for (i = 0; i < nblocks; i++)
+                mode_decide_block(rgb, ref, modes, mvs, w, h, bw, i);
+            return;
+        }
+        for (i = 0; i < t; i++) {
+            args[i].rgb = rgb;
+            args[i].ref = ref;
+            args[i].modes = modes;
+            args[i].mvs = mvs;
+            args[i].w = w;
+            args[i].h = h;
+            args[i].bw = bw;
+            args[i].start = i;
+            args[i].stride = t;
+            args[i].count = nblocks;
+            if (pthread_create(&threads[i], NULL, mode_thread,
+                               &args[i]) == 0)
+                alive[i] = 1;
+        }
+        for (i = 0; i < t; i++) {
+            if (alive[i])
+                pthread_join(threads[i], NULL);
+            else {
+                size_t j;
+                for (j = i; j < nblocks; j += t)
+                    mode_decide_block(rgb, ref, modes, mvs, w, h, bw,
+                                      j);
+            }
+        }
+        free(threads);
+        free(args);
+        free(alive);
+    }
+}
+
+/* One tile encode job: the tile is coded into its own scratch
+ * buffer (raw tile size: 9 + tw*th*3 bytes, the largest a tile
+ * can ever be), then assembled serially in tile order. */
+typedef struct {
+    const uint8_t *rgb;
+    const uint8_t *ref;
+    const uint8_t *modes;
+    const int16_t *mvs;
+    uint32_t w, h;
+    uint32_t tx0, ty0, tw, th;
+    uint8_t *scratch;
+    size_t len; /* 0 on failure */
+} tile_enc_job;
+
+static void encode_tile_job(tile_enc_job *job)
+{
+    size_t raw_len = 9 + (size_t)job->tw * job->th * 3;
+
+    job->len = tile_encode(job->rgb, job->ref, job->modes, job->mvs,
+                           job->w, job->h, job->tx0, job->ty0,
+                           job->tw, job->th, job->scratch, raw_len);
+}
+
+typedef struct {
+    tile_enc_job *jobs;
+    size_t start, stride, count;
+} tile_enc_thread_arg;
+
+static void *tile_enc_thread(void *arg)
+{
+    tile_enc_thread_arg *a = (tile_enc_thread_arg *)arg;
+    size_t i;
+
+    for (i = a->start; i < a->count; i += a->stride)
+        encode_tile_job(&a->jobs[i]);
+    return NULL;
+}
+
+/* Encode all tiles into their scratch buffers, threaded when
+ * useful. Returns 0 on success, -1 if any tile failed. */
+static int encode_tiles_threaded(tile_enc_job *jobs, size_t ntiles)
+{
+    long max_threads = encode_thread_count();
+    size_t t, i;
+    int rc = 0;
+
+    if (ntiles <= 1 || max_threads <= 1) {
+        for (i = 0; i < ntiles; i++) {
+            encode_tile_job(&jobs[i]);
+            if (jobs[i].len == 0)
+                rc = -1;
+        }
+        return rc;
+    }
+
+    t = ntiles < (size_t)max_threads ? ntiles : (size_t)max_threads;
+    {
+        pthread_t *threads = (pthread_t *)malloc(t * sizeof(pthread_t));
+        tile_enc_thread_arg *args = (tile_enc_thread_arg *)malloc(
+            t * sizeof(tile_enc_thread_arg));
+        int *alive = (int *)calloc(t, sizeof(int));
+        if (threads == NULL || args == NULL || alive == NULL) {
+            free(threads);
+            free(args);
+            free(alive);
+            for (i = 0; i < ntiles; i++) {
+                encode_tile_job(&jobs[i]);
+                if (jobs[i].len == 0)
+                    rc = -1;
+            }
+            return rc;
+        }
+        for (i = 0; i < t; i++) {
+            args[i].jobs = jobs;
+            args[i].start = i;
+            args[i].stride = t;
+            args[i].count = ntiles;
+            if (pthread_create(&threads[i], NULL, tile_enc_thread,
+                               &args[i]) == 0)
+                alive[i] = 1;
+        }
+        for (i = 0; i < t; i++) {
+            if (alive[i])
+                pthread_join(threads[i], NULL);
+            else {
+                size_t j;
+                for (j = i; j < ntiles; j += t)
+                    encode_tile_job(&jobs[j]);
+            }
+        }
+        free(threads);
+        free(args);
+        free(alive);
+    }
+    for (i = 0; i < ntiles; i++) {
+        if (jobs[i].len == 0)
+            rc = -1;
+    }
+    return rc;
+}
+
+/* ------------------------------------------------------------------ */
 /* Frame encode / decode.                                             */
 /* ------------------------------------------------------------------ */
 
@@ -717,7 +953,6 @@ size_t zvx_codec2_encode_frame(const uint8_t *rgb, const uint8_t *ref,
     nblocks = bw * bh;
 
     if (predicted) {
-        uint32_t by, bx;
         modes = (uint8_t *)malloc(nblocks);
         mvs = (int16_t *)malloc(nblocks * 2 * sizeof(int16_t));
         if (modes == NULL || mvs == NULL) {
@@ -725,27 +960,7 @@ size_t zvx_codec2_encode_frame(const uint8_t *rgb, const uint8_t *ref,
             free(mvs);
             return 0;
         }
-        for (by = 0; by < bh; by++) {
-            for (bx = 0; bx < bw; bx++) {
-                size_t blk = (size_t)by * bw + bx;
-                uint32_t tx0 = (bx * BLOCK_SIZE / TILE_SIZE) * TILE_SIZE;
-                uint32_t ty0 = (by * BLOCK_SIZE / TILE_SIZE) * TILE_SIZE;
-                uint32_t sad_intra = block_sad_intra(rgb, w, h, bx, by,
-                                                     tx0, ty0, 0, 0);
-                int mx, my;
-                uint32_t sad_inter = motion_search(rgb, ref, w, h,
-                                                   bx, by, &mx, &my);
-                if (sad_inter < sad_intra) {
-                    modes[blk] = 1;
-                    mvs[blk * 2] = (int16_t)mx;
-                    mvs[blk * 2 + 1] = (int16_t)my;
-                } else {
-                    modes[blk] = 0;
-                    mvs[blk * 2] = 0;
-                    mvs[blk * 2 + 1] = 0;
-                }
-            }
-        }
+        mode_decision(rgb, ref, modes, mvs, w, h, bw, nblocks);
     }
 
     write_u32le(out, w);
@@ -769,21 +984,81 @@ size_t zvx_codec2_encode_frame(const uint8_t *rgb, const uint8_t *ref,
         }
     }
 
-    for (ty = 0; ty < tile_rows(h); ty++) {
-        for (tx = 0; tx < tile_cols(w); tx++) {
-            uint32_t tx0 = tx * TILE_SIZE, ty0 = ty * TILE_SIZE;
-            uint32_t tw = w - tx0 < TILE_SIZE ? w - tx0 : TILE_SIZE;
-            uint32_t th = h - ty0 < TILE_SIZE ? h - ty0 : TILE_SIZE;
-            size_t tlen;
-            if (pos + 4 > out_cap)
+    {
+        size_t ntiles = (size_t)tile_cols(w) * tile_rows(h);
+        size_t scratch_total = ntiles * 9 + (size_t)w * h * 3;
+        tile_enc_job *jobs =
+            (tile_enc_job *)malloc(ntiles * sizeof(tile_enc_job));
+        uint8_t *scratch = (uint8_t *)malloc(scratch_total);
+        if (jobs == NULL || scratch == NULL) {
+            /* Allocation failure: fall back to the serial loop,
+             * encoding straight into `out` as before. */
+            free(jobs);
+            free(scratch);
+            for (ty = 0; ty < tile_rows(h); ty++) {
+                for (tx = 0; tx < tile_cols(w); tx++) {
+                    uint32_t tx0 = tx * TILE_SIZE, ty0 = ty * TILE_SIZE;
+                    uint32_t tw = w - tx0 < TILE_SIZE ? w - tx0
+                                                      : TILE_SIZE;
+                    uint32_t th = h - ty0 < TILE_SIZE ? h - ty0
+                                                      : TILE_SIZE;
+                    size_t tlen;
+                    if (pos + 4 > out_cap)
+                        goto fail;
+                    tlen = tile_encode(rgb, ref, modes, mvs, w, h,
+                                       tx0, ty0, tw, th,
+                                       out + pos + 4,
+                                       out_cap - (pos + 4));
+                    if (tlen == 0)
+                        goto fail;
+                    write_u32le(out + pos, (uint32_t)tlen);
+                    pos += 4 + tlen;
+                }
+            }
+        } else {
+            size_t t = 0, off = 0;
+            for (ty = 0; ty < tile_rows(h); ty++) {
+                for (tx = 0; tx < tile_cols(w); tx++) {
+                    uint32_t tx0 = tx * TILE_SIZE, ty0 = ty * TILE_SIZE;
+                    uint32_t tw = w - tx0 < TILE_SIZE ? w - tx0
+                                                      : TILE_SIZE;
+                    uint32_t th = h - ty0 < TILE_SIZE ? h - ty0
+                                                      : TILE_SIZE;
+                    jobs[t].rgb = rgb;
+                    jobs[t].ref = ref;
+                    jobs[t].modes = modes;
+                    jobs[t].mvs = mvs;
+                    jobs[t].w = w;
+                    jobs[t].h = h;
+                    jobs[t].tx0 = tx0;
+                    jobs[t].ty0 = ty0;
+                    jobs[t].tw = tw;
+                    jobs[t].th = th;
+                    jobs[t].scratch = scratch + off;
+                    jobs[t].len = 0;
+                    off += 9 + (size_t)tw * th * 3;
+                    t++;
+                }
+            }
+            if (encode_tiles_threaded(jobs, ntiles) != 0) {
+                free(jobs);
+                free(scratch);
                 goto fail;
-            tlen = tile_encode(rgb, ref, modes, mvs, w, h,
-                               tx0, ty0, tw, th,
-                               out + pos + 4, out_cap - (pos + 4));
-            if (tlen == 0)
-                goto fail;
-            write_u32le(out + pos, (uint32_t)tlen);
-            pos += 4 + tlen;
+            }
+            /* Assemble serially in tile order: length prefix plus
+             * the tile bytes, exactly as the serial loop did. */
+            for (t = 0; t < ntiles; t++) {
+                if (pos + 4 + jobs[t].len > out_cap) {
+                    free(jobs);
+                    free(scratch);
+                    goto fail;
+                }
+                write_u32le(out + pos, (uint32_t)jobs[t].len);
+                memcpy(out + pos + 4, jobs[t].scratch, jobs[t].len);
+                pos += 4 + jobs[t].len;
+            }
+            free(jobs);
+            free(scratch);
         }
     }
 

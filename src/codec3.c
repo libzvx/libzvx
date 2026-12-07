@@ -840,6 +840,153 @@ static int decode_tiles(tile_job *jobs, size_t ntiles)
 }
 
 /* ------------------------------------------------------------------ */
+/* Threaded encode helpers.                                           */
+/*                                                                    */
+/* Both encode stages are embarrassingly parallel and deterministic:  */
+/* every block/tile reads the (read-only) planes and reference and    */
+/* writes only its own output, so running them on several threads    */
+/* yields byte-identical output for any thread count. The pattern    */
+/* mirrors decode_tiles above: stride distribution, serial fallback  */
+/* when threads == 1, a single item, allocation failure, or a failed  */
+/* pthread_create (that worker's items then run serially).            */
+/* ------------------------------------------------------------------ */
+
+static long env_thread_count(void)
+{
+    long max_threads = 16;
+    const char *env = getenv("ZVX_THREADS");
+
+    if (env != NULL) {
+        char *end = NULL;
+        long v = strtol(env, &end, 10);
+        if (end != env && v >= 1 && v <= 64)
+            max_threads = v;
+    }
+    return max_threads;
+}
+
+typedef void (*work_fn)(void *ctx, size_t idx);
+
+typedef struct {
+    void *ctx;
+    work_fn fn;
+    size_t start, stride, count;
+} stride_arg;
+
+static void *stride_thread(void *arg)
+{
+    stride_arg *a = (stride_arg *)arg;
+    size_t i;
+    for (i = a->start; i < a->count; i += a->stride)
+        a->fn(a->ctx, i);
+    return NULL;
+}
+
+/* Run fn(ctx, i) for i in [0, count) across worker threads. */
+static void run_parallel(void *ctx, work_fn fn, size_t count)
+{
+    long max_threads = env_thread_count();
+    size_t t, i;
+
+    if (count <= 1 || max_threads <= 1) {
+        for (i = 0; i < count; i++)
+            fn(ctx, i);
+        return;
+    }
+
+    t = count < (size_t)max_threads ? count : (size_t)max_threads;
+    {
+        pthread_t *threads = (pthread_t *)malloc(t * sizeof(pthread_t));
+        stride_arg *args = (stride_arg *)malloc(t * sizeof(stride_arg));
+        int *alive = (int *)calloc(t, sizeof(int));
+        if (threads == NULL || args == NULL || alive == NULL) {
+            free(threads);
+            free(args);
+            free(alive);
+            for (i = 0; i < count; i++)
+                fn(ctx, i);
+            return;
+        }
+        for (i = 0; i < t; i++) {
+            args[i].ctx = ctx;
+            args[i].fn = fn;
+            args[i].start = i;
+            args[i].stride = t;
+            args[i].count = count;
+            if (pthread_create(&threads[i], NULL, stride_thread,
+                               &args[i]) == 0)
+                alive[i] = 1;
+        }
+        for (i = 0; i < t; i++) {
+            if (alive[i])
+                pthread_join(threads[i], NULL);
+            else {
+                size_t j;
+                for (j = i; j < count; j += t)
+                    fn(ctx, j);
+            }
+        }
+        free(threads);
+        free(args);
+        free(alive);
+    }
+}
+
+/* Mode-decision job: one 16x16 block. */
+typedef struct {
+    const uint16_t *planes[4];
+    uint32_t strides[4];
+    const uint16_t *ref[4];
+    uint32_t ref_strides[4];
+    uint8_t *modes;
+    int16_t *mvs;
+    uint32_t w, h;
+    int nch;
+    uint32_t bw, bh;
+} mode_ctx;
+
+static void mode_decision_fn(void *vctx, size_t blk)
+{
+    mode_ctx *a = (mode_ctx *)vctx;
+    uint32_t bx = (uint32_t)(blk % a->bw);
+    uint32_t by = (uint32_t)(blk / a->bw);
+    uint32_t tx0 = (bx * BLOCK_SIZE / TILE_SIZE) * TILE_SIZE;
+    uint32_t ty0 = (by * BLOCK_SIZE / TILE_SIZE) * TILE_SIZE;
+    uint32_t sad_intra = block_sad_intra(a->planes, a->strides, a->w,
+                                         a->h, a->nch, bx, by, tx0, ty0);
+    int mx, my;
+    uint32_t sad_inter = motion_search(a->planes, a->strides, a->ref,
+                                       a->ref_strides, a->w, a->h, a->nch,
+                                       bx, by, &mx, &my);
+    if (sad_inter < sad_intra) {
+        a->modes[blk] = 1;
+        a->mvs[blk * 2] = (int16_t)mx;
+        a->mvs[blk * 2 + 1] = (int16_t)my;
+    } else {
+        a->modes[blk] = 0;
+        a->mvs[blk * 2] = 0;
+        a->mvs[blk * 2 + 1] = 0;
+    }
+}
+
+/* Tile-encode job: one tile, coded into its own scratch buffer. */
+typedef struct {
+    frame_ctx ctx;
+    uint32_t tx0, ty0, tw, th;
+    uint8_t *scratch;
+    size_t scratch_cap;
+    size_t result;
+} tile_enc_job;
+
+static void tile_encode_fn(void *vctx, size_t idx)
+{
+    tile_enc_job *jobs = (tile_enc_job *)vctx;
+    tile_enc_job *job = &jobs[idx];
+    job->result = tile_encode(&job->ctx, job->tx0, job->ty0, job->tw,
+                              job->th, job->scratch, job->scratch_cap);
+}
+
+/* ------------------------------------------------------------------ */
 /* Frame encode / decode.                                             */
 /* ------------------------------------------------------------------ */
 
@@ -855,7 +1002,6 @@ size_t zvx_codec3_encode_frame(const uint16_t *planes[4],
     uint8_t *modes = NULL;
     int16_t *mvs = NULL;
     size_t pos = 0, need;
-    uint32_t ty, tx;
     frame_ctx ctx;
     int nch;
 
@@ -894,7 +1040,6 @@ size_t zvx_codec3_encode_frame(const uint16_t *planes[4],
     ctx.bit_depth = bit_depth;
 
     if (predicted) {
-        uint32_t by, bx;
         modes = (uint8_t *)malloc(nblocks);
         mvs = (int16_t *)malloc(nblocks * 2 * sizeof(int16_t));
         if (modes == NULL || mvs == NULL) {
@@ -912,27 +1057,32 @@ size_t zvx_codec3_encode_frame(const uint16_t *planes[4],
         ctx.ref_strides[3] = strides[3];
         ctx.modes = modes;
         ctx.mvs = mvs;
-        for (by = 0; by < bh; by++) {
-            for (bx = 0; bx < bw; bx++) {
-                size_t blk = (size_t)by * bw + bx;
-                uint32_t tx0 = (bx * BLOCK_SIZE / TILE_SIZE) * TILE_SIZE;
-                uint32_t ty0 = (by * BLOCK_SIZE / TILE_SIZE) * TILE_SIZE;
-                uint32_t sad_intra = block_sad_intra(
-                    planes, strides, w, h, nch, bx, by, tx0, ty0);
-                int mx, my;
-                uint32_t sad_inter = motion_search(
-                    planes, strides, ref_planes, strides, w, h, nch,
-                    bx, by, &mx, &my);
-                if (sad_inter < sad_intra) {
-                    modes[blk] = 1;
-                    mvs[blk * 2] = (int16_t)mx;
-                    mvs[blk * 2 + 1] = (int16_t)my;
-                } else {
-                    modes[blk] = 0;
-                    mvs[blk * 2] = 0;
-                    mvs[blk * 2 + 1] = 0;
-                }
-            }
+        {
+            mode_ctx mc;
+            mc.planes[0] = planes[0];
+            mc.planes[1] = planes[1];
+            mc.planes[2] = planes[2];
+            mc.planes[3] = planes[3];
+            mc.strides[0] = strides[0];
+            mc.strides[1] = strides[1];
+            mc.strides[2] = strides[2];
+            mc.strides[3] = strides[3];
+            mc.ref[0] = ref_planes[0];
+            mc.ref[1] = ref_planes[1];
+            mc.ref[2] = ref_planes[2];
+            mc.ref[3] = ref_planes[3];
+            mc.ref_strides[0] = strides[0];
+            mc.ref_strides[1] = strides[1];
+            mc.ref_strides[2] = strides[2];
+            mc.ref_strides[3] = strides[3];
+            mc.modes = modes;
+            mc.mvs = mvs;
+            mc.w = w;
+            mc.h = h;
+            mc.nch = nch;
+            mc.bw = bw;
+            mc.bh = bh;
+            run_parallel(&mc, mode_decision_fn, nblocks);
         }
     }
 
@@ -960,21 +1110,58 @@ size_t zvx_codec3_encode_frame(const uint16_t *planes[4],
         }
     }
 
-    for (ty = 0; ty < tile_rows(h); ty++) {
-        for (tx = 0; tx < tile_cols(w); tx++) {
+    {
+        size_t ntiles = (size_t)tile_cols(w) * tile_rows(h);
+        size_t t;
+        tile_enc_job *jobs =
+            (tile_enc_job *)malloc(ntiles * sizeof(tile_enc_job));
+        if (jobs == NULL)
+            goto fail;
+        for (t = 0; t < ntiles; t++) {
+            uint32_t tx = (uint32_t)(t % tile_cols(w));
+            uint32_t ty = (uint32_t)(t / tile_cols(w));
             uint32_t tx0 = tx * TILE_SIZE, ty0 = ty * TILE_SIZE;
             uint32_t tw = w - tx0 < TILE_SIZE ? w - tx0 : TILE_SIZE;
             uint32_t th = h - ty0 < TILE_SIZE ? h - ty0 : TILE_SIZE;
-            size_t tlen;
-            if (pos + 4 > out_cap)
+            size_t raw_len = 9 + (size_t)tw * th * (size_t)nch *
+                             (size_t)sample_bytes_of(bit_depth);
+            jobs[t].ctx = ctx;
+            jobs[t].tx0 = tx0;
+            jobs[t].ty0 = ty0;
+            jobs[t].tw = tw;
+            jobs[t].th = th;
+            jobs[t].scratch = (uint8_t *)malloc(raw_len);
+            jobs[t].scratch_cap = raw_len;
+            jobs[t].result = 0;
+            if (jobs[t].scratch == NULL) {
+                size_t u;
+                for (u = 0; u < t; u++)
+                    free(jobs[u].scratch);
+                free(jobs);
                 goto fail;
-            tlen = tile_encode(&ctx, tx0, ty0, tw, th,
-                               out + pos + 4, out_cap - (pos + 4));
-            if (tlen == 0)
+            }
+        }
+        /* Tiles code in parallel into their scratch buffers; the
+         * length-prefixed assembly below stays serial and in tile
+         * order, so the frame bytes are identical to the serial
+         * encoder. */
+        run_parallel(jobs, tile_encode_fn, ntiles);
+        for (t = 0; t < ntiles; t++) {
+            size_t tlen = jobs[t].result;
+            if (tlen == 0 || pos + 4 + tlen > out_cap) {
+                size_t u;
+                for (u = 0; u < ntiles; u++)
+                    free(jobs[u].scratch);
+                free(jobs);
                 goto fail;
+            }
             write_u32le(out + pos, (uint32_t)tlen);
+            memcpy(out + pos + 4, jobs[t].scratch, tlen);
             pos += 4 + tlen;
         }
+        for (t = 0; t < ntiles; t++)
+            free(jobs[t].scratch);
+        free(jobs);
     }
 
     free(modes);
