@@ -9,11 +9,15 @@ encode and decode, and a complete container (video + audio + chapters
 - **Magic bytes:** `ZVX1`
 - **License:** MIT (see [LICENSE](LICENSE))
 - **Language:** C11, no dependencies
-- **Status:** v0.6 — working codec with inter prediction, rANS
+- **Status:** v0.7 — working codec with inter prediction, rANS
   entropy coding, tiled multithreaded encode and decode, seek
   index, chapters, HDR bit depths (10/12/16-bit) and alpha, plus
-  measured benchmarks against FFV1 and a demo clip. Encode →
-  decode round-trips are bit-exact, verified by tests.
+  measured benchmarks against FFV1 and lossless x264rgb on
+  synthetic clips and real camera footage, and a demo clip.
+  Encode → decode round-trips are bit-exact, verified by tests.
+  Honest headline: ZVX still wins big on smooth synthetic
+  content, but on real camera footage it currently loses to
+  FFV1 — see v0.7 results below.
 
 ## What is ZVX?
 
@@ -86,10 +90,38 @@ raw numbers in `bench/encode_speed.json`); a machine with more
 real cores should see more. File sizes are unchanged from v0.5,
 and v0.2/v0.3 files still decode bit-exact.
 
+## v0.7 results
+
+Honest benchmarks: the suite now includes real camera footage
+and a lossless x264rgb column (`bench/fetch_footage.py` +
+`bench/run_bench.py`; full method and numbers in
+[BENCHMARKS.md](BENCHMARKS.md)). Footage is the first 30 frames
+of ParkJoy (SVT Multi Format Test Set, 1280x720p50, shot on 65mm
+film) — and on it ZVX **loses**:
+
+| Clip | ZVX | FFV1 | x264rgb lossless | ZVX vs FFV1 |
+|------|-----|------|------------------|-------------|
+| footage 1280x720x30 (79.10 MiB raw) | 48.60 MiB (61.44%) | 27.86 MiB (35.23%) | 44.76 MiB (56.59%) | **1.74x** |
+| ball 320x240x60 | 298.9 KiB (2.21%) | 1.99 MiB (15.13%) | 140.4 KiB (1.04%) | 0.15x |
+| pan 1280x720x30 | 573.6 KiB (0.71%) | 6.01 MiB (7.60%) | 3.62 MiB (4.57%) | 0.09x |
+| noise 320x240x30 | 6.62 MiB (100.42%) | 7.31 MiB (110.96%) | 6.61 MiB (100.29%) | 0.91x |
+
+The synthetic-clip wins do not survive sensor noise and fine
+texture: on real footage ZVX is 1.74x the size of FFV1 and 1.09x
+the size of lossless x264rgb. On the small `ball` clip x264rgb
+also beats ZVX (1.04% vs 2.21% of raw); ZVX only beats x264rgb
+on `pan`. The predictor/entropy stage is the weak spot on real
+content — that is the next thing to fix. ZVX encode is still
+slow (footage: 8.61 s vs FFV1's 2.43 s); decode is competitive
+(2.09 s vs 2.16 s). All decodes verified bit-exact. No codec
+change in v0.7, so the bitstream is unchanged and v0.2/v0.3
+files still decode bit-exact.
+
 ## Benchmarks
 
-Measured against FFV1 (via ffmpeg) on deterministic synthetic clips;
-full method and numbers in [BENCHMARKS.md](BENCHMARKS.md). Reproduce
+Measured against FFV1 and lossless x264rgb (via ffmpeg) on
+deterministic synthetic clips plus real camera footage; full
+method and numbers in [BENCHMARKS.md](BENCHMARKS.md). Reproduce
 them with:
 
 ```sh
@@ -163,7 +195,9 @@ zvxdec --seek 7 -o frame7.raw clip.zvx
 5. **v0.5** — benchmarks vs FFV1, demo clips, release polish, MIT
    license file (done)
 6. **v0.6** — multithreaded encode (done)
-7. **v0.7** — next incremental release (scope set by the next cycle
+7. **v0.7** — honest benchmarks: real camera footage (ParkJoy)
+   + lossless x264rgb column (done)
+8. **v0.8** — next incremental release (scope set by the next cycle
    run; candidates in SPEC §9)
 
 ## Contributing

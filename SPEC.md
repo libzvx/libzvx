@@ -1,6 +1,6 @@
 # ZVX — Zero-loss Video eXtended
 
-## Specification v0.6 (DRAFT)
+## Specification v0.7 (DRAFT)
 
 - **Format name:** ZVX — *Zero-loss Video eXtended*
 - **File extension:** `.zvx`
@@ -8,13 +8,18 @@
 - **Magic bytes:** `ZVX1` (`0x5A 0x56 0x58 0x31`) at offset 0
 - **License:** MIT (see LICENSE)
 - **Status:** DRAFT — open questions marked with [?]. Container v3
-  and the v0.6 codec below are implemented in libzvx 0.6.0.
+  and the v0.6 codec below are implemented in libzvx 0.7.0.
   Container v1 (v0.2) and v2 (v0.3) files still decode; the v1
   payload format is documented in the v0.2 spec for reference,
   the v2 payload in §3.3/§4.4 below. v0.5 adds benchmarks vs FFV1,
   a demo clip, release polish and the MIT license file (see
   BENCHMARKS.md). v0.6 adds multithreaded encode with an unchanged
   bitstream: outputs are byte-identical at any thread count.
+  v0.7 adds no codec change: honest benchmarks on real camera
+  footage (ParkJoy) plus a lossless x264rgb column — on real
+  footage ZVX is currently 1.74x the size of FFV1, so §2 goal 2
+  (beat current lossless formats on real-world video) is not yet
+  met; the predictor/entropy stage is the next work.
 
 ## 1. Goals
 
@@ -287,8 +292,14 @@ u32 tile_w, u32 tile_h, u8 tile_flags, then pixel data
 6. **v0.6** — Multithreaded encode (motion search + tile coding in
    parallel, `ZVX_THREADS` 1..64, default 16; bitstream unchanged,
    byte-identical output at any thread count). Done (libzvx 0.6.0).
-7. **v0.7** — Next incremental release; scope set by the next cycle
-   run (candidates: §9 open questions).
+7. **v0.7** — Honest benchmarks: real camera footage (ParkJoy,
+   first 30 frames 1280x720) + lossless x264rgb column in
+   BENCHMARKS.md. No codec change. Result: on real footage ZVX
+   is 1.74x FFV1 (61.4% vs 35.2% of raw) — predictor/entropy
+   stage is the next work. Done (libzvx 0.7.0).
+8. **v0.8** — Next incremental release; scope set by the next cycle
+   run (candidates: §9 open questions — stronger predictor /
+   context model for real footage first).
 
 ## 9. Open questions [?]
 

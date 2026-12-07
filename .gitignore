@@ -2,3 +2,6 @@ build/
 *.o
 *.a
 *.so
+bench/footage/
+bench/scratch-*
+bench/zvx-bench-*
