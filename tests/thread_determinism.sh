@@ -25,7 +25,7 @@ check() {
     echo "threads deterministic ok: $name ($(stat -c%s "$TMP/$name-t1.zvx") bytes)"
 }
 
-# 8-bit RGB (v2 codec): ball + 720p pan, inter and keyframe-only.
+# 8-bit RGB (v4 codec): ball + 720p pan, inter and keyframe-only.
 python3 "$REPO/bench/gen_clip.py" ball "$TMP/ball8.raw" --frames 12
 check ball8 "$TMP/ball8.raw" -w 320 -h 240 -r 30
 check ball8-intra "$TMP/ball8.raw" -w 320 -h 240 -r 30 --no-inter

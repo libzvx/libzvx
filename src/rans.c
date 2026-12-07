@@ -180,3 +180,101 @@ int zvx_rans_decode(const uint8_t *data, size_t len,
         return -1;
     return 0;
 }
+
+size_t zvx_rans_encode_ctx(const uint32_t *syms, const uint8_t *ctxs,
+                           size_t n, const uint16_t *freqs,
+                           const uint16_t *cums, int nsyms, int nctx,
+                           uint8_t *out, size_t out_cap)
+{
+    uint8_t *tmp;
+    size_t tpos = 0, i;
+    uint32_t x = ZVX_RANS_L;
+
+    if (syms == NULL || ctxs == NULL || freqs == NULL || cums == NULL ||
+        out == NULL)
+        return 0;
+    if (n == 0 || nsyms <= 0 || nctx <= 0)
+        return 0;
+    tmp = (uint8_t *)malloc(2 * n + 8);
+    if (tmp == NULL)
+        return 0;
+
+    for (i = n; i-- > 0;) {
+        uint32_t s = syms[i];
+        int c = ctxs[i];
+        uint32_t f, cc, x_max;
+        if (c < 0 || c >= nctx || s >= (uint32_t)nsyms) {
+            free(tmp);
+            return 0;
+        }
+        f = freqs[(size_t)c * (size_t)nsyms + s];
+        cc = cums[(size_t)c * (size_t)nsyms + s];
+        x_max = ((ZVX_RANS_L >> ZVX_RANS_PROB_BITS) << 8) * f;
+        if (f == 0) {
+            free(tmp);
+            return 0;
+        }
+        while (x >= x_max) {
+            tmp[tpos++] = (uint8_t)(x & 0xffu);
+            x >>= 8;
+        }
+        x = ((x / f) << ZVX_RANS_PROB_BITS) + (x % f) + cc;
+    }
+
+    if (out_cap < 4 + tpos) {
+        free(tmp);
+        return 0;
+    }
+    write_u32le(out, x);
+    for (i = 0; i < tpos; i++)
+        out[4 + i] = tmp[tpos - 1 - i];
+    free(tmp);
+    return 4 + tpos;
+}
+
+int zvx_rans_decoder_init(zvx_rans_decoder *d, const uint8_t *data,
+                          size_t len)
+{
+    if (d == NULL || data == NULL || len < 4)
+        return -1;
+    d->x = read_u32le(data);
+    if (d->x < ZVX_RANS_L || d->x >= (1u << 31))
+        return -1;
+    d->ptr = data + 4;
+    d->end = data + len;
+    return 0;
+}
+
+int zvx_rans_decode_one(zvx_rans_decoder *d, const uint16_t *freq,
+                        const uint16_t *cum,
+                        const uint32_t *slot_table, uint32_t *sym)
+{
+    uint32_t slot, s, f, c;
+
+    if (d == NULL || freq == NULL || cum == NULL ||
+        slot_table == NULL || sym == NULL)
+        return -1;
+    slot = d->x & (ZVX_RANS_PROB_SIZE - 1);
+    s = slot_table[slot];
+    f = freq[s];
+    c = cum[s];
+    if (f == 0)
+        return -1;
+    *sym = s;
+    d->x = f * (d->x >> ZVX_RANS_PROB_BITS) + (slot - c);
+    while (d->x < ZVX_RANS_L) {
+        if (d->ptr >= d->end)
+            return -1;
+        d->x = (d->x << 8) | *d->ptr++;
+    }
+    if (d->x >= (1u << 31))
+        return -1;
+    return 0;
+}
+
+int zvx_rans_decoder_finish(const zvx_rans_decoder *d)
+{
+    if (d == NULL)
+        return -1;
+    return (d->x == ZVX_RANS_L && d->ptr == d->end) ? 0 : -1;
+}

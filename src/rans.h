@@ -42,4 +42,37 @@ int zvx_rans_decode(const uint8_t *data, size_t len,
                     const uint32_t *slot_table, uint32_t *syms,
                     size_t n);
 
+/* Context-adaptive encode: each symbol carries a context in
+ * [0, nctx); context c uses freqs[c*nsyms + s] and cums[c*nsyms + s].
+ * Same state bounds, stream layout (4-byte LE final state + emitted
+ * bytes reversed) and out_cap bound (2*n + 16) as zvx_rans_encode.
+ * Returns bytes written (including the 4-byte state), 0 on failure
+ * (bad parameters, a zero frequency for an emitted symbol, or
+ * out_cap too small). */
+size_t zvx_rans_encode_ctx(const uint32_t *syms, const uint8_t *ctxs,
+                           size_t n, const uint16_t *freqs,
+                           const uint16_t *cums, int nsyms, int nctx,
+                           uint8_t *out, size_t out_cap);
+
+/* Streaming decoder: one rANS step at a time, so the caller can pick
+ * a different frequency table per symbol (context-adaptive decode).
+ * init reads the 4-byte LE state; the state must be in
+ * [2^23, 2^31), else -1. decode_one performs one step of the
+ * zvx_rans_decode loop with the given context's tables and returns
+ * -1 on a zero frequency, truncated input, or a state leaving
+ * [2^23, 2^31). finish returns 0 iff the state is back at 2^23
+ * and every byte was consumed, else -1. */
+typedef struct {
+    uint32_t x;
+    const uint8_t *ptr;
+    const uint8_t *end;
+} zvx_rans_decoder;
+
+int zvx_rans_decoder_init(zvx_rans_decoder *d, const uint8_t *data,
+                          size_t len);
+int zvx_rans_decode_one(zvx_rans_decoder *d, const uint16_t *freq,
+                        const uint16_t *cum,
+                        const uint32_t *slot_table, uint32_t *sym);
+int zvx_rans_decoder_finish(const zvx_rans_decoder *d);
+
 #endif /* ZVX_RANS_H */

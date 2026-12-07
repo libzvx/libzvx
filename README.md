@@ -9,15 +9,16 @@ encode and decode, and a complete container (video + audio + chapters
 - **Magic bytes:** `ZVX1`
 - **License:** MIT (see [LICENSE](LICENSE))
 - **Language:** C11, no dependencies
-- **Status:** v0.7 — working codec with inter prediction, rANS
-  entropy coding, tiled multithreaded encode and decode, seek
-  index, chapters, HDR bit depths (10/12/16-bit) and alpha, plus
-  measured benchmarks against FFV1 and lossless x264rgb on
-  synthetic clips and real camera footage, and a demo clip.
-  Encode → decode round-trips are bit-exact, verified by tests.
-  Honest headline: ZVX still wins big on smooth synthetic
-  content, but on real camera footage it currently loses to
-  FFV1 — see v0.7 results below.
+- **Status:** v0.8 — working codec with inter prediction,
+  context-adaptive rANS entropy coding, tiled multithreaded
+  encode and decode, seek index, chapters, HDR bit depths
+  (10/12/16-bit) and alpha, plus measured benchmarks against
+  FFV1 and lossless x264rgb on synthetic clips and real camera
+  footage, and a demo clip. Encode → decode round-trips are
+  bit-exact, verified by tests. Honest headline: ZVX wins big
+  on smooth synthetic content and now essentially ties lossless
+  x264rgb on real camera footage, but still loses to FFV1
+  there — see v0.8 results below.
 
 ## What is ZVX?
 
@@ -30,7 +31,9 @@ formats (FFV1, HuffYUV, H.264/AV1 lossless) by combining:
    search, half-pel refinement) since v0.3 (FFV1 is intra-only).
 2. **Efficient entropy coding** — rANS since v0.3
    (near-arithmetic-coding ratio at near-Huffman speed), with a
-   per-tile frequency table.
+   per-tile frequency table; since v0.8 the rANS coding is
+   context-adaptive: four per-tile tables selected by the local
+   gradient activity of each symbol.
 3. **Tiles** — frames split into independent 512x512 tiles for real
    multithreaded encode and decode, smooth even at 4K (decode
    since v0.3, encode since v0.6).
@@ -117,6 +120,37 @@ slow (footage: 8.61 s vs FFV1's 2.43 s); decode is competitive
 change in v0.7, so the bitstream is unchanged and v0.2/v0.3
 files still decode bit-exact.
 
+## v0.8 results
+
+Context-adaptive rANS: each tile now codes its residuals with
+four frequency tables instead of one, selected by the local
+gradient activity of each symbol (smooth areas and textured
+areas get separate models); container v4 for 8-bit RGB, HDR and
+alpha stay on v3. The MED predictor is kept — the GAP predictor
+was tried and rejected: its truncating blend is biased on
+smooth linear gradients, where MED is exact (see SPEC §4.1).
+Measured the same way as v0.7 (full method and numbers in
+[BENCHMARKS.md](BENCHMARKS.md)):
+
+| Clip | ZVX | FFV1 | x264rgb lossless | ZVX vs FFV1 |
+|------|-----|------|------------------|-------------|
+| footage 1280x720x30 (79.10 MiB raw) | 45.68 MiB (57.74%) | 27.86 MiB (35.23%) | 44.76 MiB (56.59%) | **1.64x** |
+| ball 320x240x60 | 252.1 KiB (1.87%) | 1.99 MiB (15.13%) | 140.4 KiB (1.04%) | 0.12x |
+| pan 1280x720x30 | 518.0 KiB (0.64%) | 6.01 MiB (7.60%) | 3.62 MiB (4.57%) | 0.08x |
+| noise 320x240x30 | 6.62 MiB (100.42%) | 7.31 MiB (110.96%) | 6.61 MiB (100.29%) | 0.91x |
+
+vs v0.7, ZVX files got smaller everywhere it matters: ball
+-15.7%, pan -9.7%, footage -6.0% (61.44% → 57.74% of raw);
+noise is unchanged (raw fallback). On real footage ZVX is now
+essentially tied with lossless x264rgb (1.02x) instead of 1.09x,
+and the gap to FFV1 narrowed from 1.74x to 1.64x — still a
+loss, and still the honest number to quote. The demo clip
+re-encoded with v0.8 is 128,468 bytes (1.9% of raw, was 2.2%).
+Trade-off: the incremental context-adaptive decode is slower
+(footage decode 4.03 s vs 2.09 s in v0.7; encode 10.43 s vs
+8.61 s) — speeding that up is v0.9 work. All decodes verified
+bit-exact; v0.2/v0.3/v0.4 files still decode bit-exact.
+
 ## Benchmarks
 
 Measured against FFV1 and lossless x264rgb (via ffmpeg) on
@@ -197,7 +231,10 @@ zvxdec --seek 7 -o frame7.raw clip.zvx
 6. **v0.6** — multithreaded encode (done)
 7. **v0.7** — honest benchmarks: real camera footage (ParkJoy)
    + lossless x264rgb column (done)
-8. **v0.8** — next incremental release (scope set by the next cycle
+8. **v0.8** — context-adaptive rANS (four per-tile tables by
+   local activity), container v4 for 8-bit RGB; MED kept, GAP
+   tried and rejected (done)
+9. **v0.9** — next incremental release (scope set by the next cycle
    run; candidates in SPEC §9)
 
 ## Contributing

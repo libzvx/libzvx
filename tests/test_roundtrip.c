@@ -1,11 +1,12 @@
-/* test_roundtrip.c - bit-exact round-trip tests for the v0.4 codec.
+/* test_roundtrip.c - bit-exact round-trip tests for the v0.8 codec.
  *
  * Encodes synthetic frames with the library, decodes them back and
  * byte-compares against the source. Any single differing pixel is
- * a failure. Covers: rANS unit round-trips, intra round-trips,
- * inter (predicted) sequences, keyframe-only mode, error paths,
- * decoding of v0.2 (container v1) and v0.3 (container v2) payloads,
- * HDR bit depths (10/12/16-bit), alpha, and container v2/v3 I/O.
+ * a failure. Covers: rANS unit round-trips (plain and
+ * context-adaptive), intra round-trips, inter (predicted)
+ * sequences, keyframe-only mode, error paths, decoding of v0.2
+ * (container v1) and v0.3 (container v2) payloads, HDR bit depths
+ * (10/12/16-bit), alpha, and container v2/v3/v4 I/O.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -79,6 +80,28 @@ static void fill_noise(uint16_t *r, uint16_t *g, uint16_t *b,
         g[i] = (uint16_t)((s >> 16) & 0xffu);
         s = s * 1664525u + 1013904223u;
         b[i] = (uint16_t)((s >> 16) & 0xffu);
+    }
+}
+
+/* GAP-clamping edge case (v0.8): row 0 is white except a black
+ * pixel at x=0, row 1 is all white, plus a black pixel at (5,2).
+ * Sharp edges exercise the high-activity context bands. */
+static void fill_sharp_edge(uint16_t *r, uint16_t *g, uint16_t *b,
+                            uint32_t w, uint32_t h)
+{
+    uint32_t x, y;
+    for (y = 0; y < h; y++) {
+        for (x = 0; x < w; x++) {
+            size_t d = (size_t)y * w + x;
+            uint16_t v = 255;
+            if (y == 0 && x == 0)
+                v = 0;
+            if (y == 2 && x == 5)
+                v = 0;
+            r[d] = v;
+            g[d] = v;
+            b[d] = v;
+        }
     }
 }
 
@@ -217,6 +240,107 @@ static void test_rans(void)
         free(stream);
     }
 
+    /* Context-adaptive rANS (v0.8): 4 contexts, one empty. Symbols
+     * are skewed per context (ctx 0 mostly 0, ctx 1 mostly small,
+     * ctx 2 uniform); ctx 3 never appears. */
+    {
+        uint32_t counts[4][511];
+        uint16_t freqs[4 * 511], cums[4 * 511];
+        uint32_t slots[4 * 4096];
+        uint8_t *ctxs = (uint8_t *)malloc(n);
+        uint32_t *back = (uint32_t *)malloc(n * sizeof(uint32_t));
+        uint8_t *stream = (uint8_t *)malloc(2 * n + 16);
+        size_t stream_len, i;
+        int c, ok = 1;
+        zvx_rans_decoder dec;
+
+        memset(counts, 0, sizeof(counts));
+        memset(freqs, 0, sizeof(freqs));
+        memset(cums, 0, sizeof(cums));
+        memset(slots, 0, sizeof(slots));
+        for (i = 0; i < n; i++) {
+            s = s * 1664525u + 1013904223u;
+            ctxs[i] = (uint8_t)(i % 3);
+            if (ctxs[i] == 0)
+                syms[i] = ((s % 10) < 9) ? 0 : (uint32_t)((s >> 16) % 20);
+            else if (ctxs[i] == 1)
+                syms[i] = (uint32_t)((s >> 16) % 40);
+            else
+                syms[i] = (uint32_t)((s >> 16) % 511);
+            counts[ctxs[i]][syms[i]]++;
+        }
+        for (c = 0; c < 4; c++) {
+            if (c == 3)
+                continue; /* empty context: no table */
+            if (zvx_rans_normalize_freq(counts[c], 511,
+                                        freqs + (size_t)c * 511) != 0)
+                ok = 0;
+            zvx_rans_build_tables(freqs + (size_t)c * 511, 511,
+                                  cums + (size_t)c * 511,
+                                  slots + (size_t)c * 4096);
+        }
+        CHECK(ok, "rANS ctx tables build");
+        stream_len = zvx_rans_encode_ctx(syms, ctxs, n, freqs, cums,
+                                         511, 4, stream, 2 * n + 16);
+        CHECK(stream_len > 0, "rANS ctx encode ok");
+        if (stream_len > 0) {
+            CHECK(zvx_rans_decoder_init(&dec, stream, stream_len) == 0,
+                  "rANS ctx decoder init");
+            for (i = 0; i < n; i++) {
+                uint32_t sym;
+                c = ctxs[i];
+                if (zvx_rans_decode_one(
+                        &dec, freqs + (size_t)c * 511,
+                        cums + (size_t)c * 511,
+                        slots + (size_t)c * 4096, &sym) != 0) {
+                    ok = 0;
+                    break;
+                }
+                back[i] = sym;
+            }
+            CHECK(ok, "rANS ctx incremental decode ok");
+            CHECK(ok && memcmp(syms, back, n * sizeof(uint32_t)) == 0,
+                  "rANS ctx round-trip bit-exact");
+            CHECK(zvx_rans_decoder_finish(&dec) == 0,
+                  "rANS ctx stream ends cleanly");
+            /* Decoding any symbol in the empty context must fail. */
+            CHECK(zvx_rans_decoder_init(&dec, stream, stream_len) == 0,
+                  "rANS ctx decoder re-init");
+            {
+                uint32_t sym;
+                CHECK(zvx_rans_decode_one(
+                          &dec, freqs + (size_t)3 * 511,
+                          cums + (size_t)3 * 511,
+                          slots + (size_t)3 * 4096, &sym) != 0,
+                      "rANS ctx empty context rejected");
+            }
+            /* Truncated stream must fail (during decode or at
+             * the finish check). */
+            {
+                int rc = zvx_rans_decoder_init(&dec, stream,
+                                               stream_len - 1);
+                int bad = (rc != 0);
+                if (rc == 0) {
+                    for (i = 0; i < n && !bad; i++) {
+                        uint32_t sym;
+                        c = ctxs[i];
+                        if (zvx_rans_decode_one(
+                                &dec, freqs + (size_t)c * 511,
+                                cums + (size_t)c * 511,
+                                slots + (size_t)c * 4096, &sym) != 0)
+                            bad = 1;
+                    }
+                    if (!bad && zvx_rans_decoder_finish(&dec) != 0)
+                        bad = 1;
+                }
+                CHECK(bad, "rANS ctx truncated stream rejected");
+            }
+        }
+        free(ctxs);
+        free(back);
+        free(stream);
+    }
+
     free(syms);
 }
 
@@ -331,9 +455,9 @@ static void test_inter_sequence(void)
         CHECK(0, "inter sequence setup");
         return;
     }
-    /* The 8-bit frames below are v2 payloads; the decoder must be
+    /* The 8-bit frames below are v4 payloads; the decoder must be
      * told (in real use the version comes from the file header). */
-    zvx_decoder_set_container_version(dec, 2);
+    zvx_decoder_set_container_version(dec, 4);
     r = (uint16_t *)malloc(n * sizeof(uint16_t));
     g = (uint16_t *)malloc(n * sizeof(uint16_t));
     b = (uint16_t *)malloc(n * sizeof(uint16_t));
@@ -445,7 +569,7 @@ static void test_predicted_without_ref(void)
     vi.transfer = ZVX_TRANSFER_SDR;
     enc = zvx_encoder_create(&vi, NULL);
     dec = zvx_decoder_create();
-    zvx_decoder_set_container_version(dec, 2);
+    zvx_decoder_set_container_version(dec, 4);
     r = (uint16_t *)malloc(n * sizeof(uint16_t));
     g = (uint16_t *)malloc(n * sizeof(uint16_t));
     b = (uint16_t *)malloc(n * sizeof(uint16_t));
@@ -657,6 +781,8 @@ static void test_hdr_sequence(int bit_depth, int has_alpha)
     vi.has_alpha = (uint8_t)has_alpha;
     enc = zvx_encoder_create(&vi, NULL);
     dec = zvx_decoder_create();
+    /* HDR/alpha payloads are container v3, not the v4 default. */
+    zvx_decoder_set_container_version(dec, 3);
     r = (uint16_t *)malloc(n * sizeof(uint16_t));
     g = (uint16_t *)malloc(n * sizeof(uint16_t));
     b = (uint16_t *)malloc(n * sizeof(uint16_t));
@@ -768,6 +894,7 @@ static void test_hdr_sequence(int bit_depth, int has_alpha)
         int rc;
         zvx_encoder *enc2 = zvx_encoder_create(&vi, NULL);
         zvx_decoder *dec2 = zvx_decoder_create();
+        zvx_decoder_set_container_version(dec2, 3);
         fill_noise_depth(r, g, b, w, h, 16);
         memset(&in, 0, sizeof(in));
         in.width = w;
@@ -971,6 +1098,7 @@ static void test_container_io(void)
               payload_len == out_len,
           "container io: v3 frame read back");
     dec = zvx_decoder_create();
+    zvx_decoder_set_container_version(dec, 3);
     memset(&frame, 0, sizeof(frame));
     frame.width = w;
     frame.height = h;
@@ -991,7 +1119,7 @@ static void test_container_io(void)
     free(coded);
     zvx_encoder_destroy(enc);
 
-    /* 8-bit -> container v2. */
+    /* 8-bit -> container v4. */
     vi.bit_depth = 8;
     enc = zvx_encoder_create(&vi, NULL);
     max_coded = zvx_encode_frame_max_size(&vi);
@@ -1014,21 +1142,21 @@ static void test_container_io(void)
         goto out;
     }
     CHECK(zvx_write_header(f, &vi, NULL) == ZVX_OK,
-          "container io: v2 header written");
+          "container io: v4 header written");
     CHECK(zvx_write_frame_header(f, 'V', 0, (uint32_t)out_len) ==
               ZVX_OK,
-          "container io: v2 frame header written");
+          "container io: v4 frame header written");
     CHECK(fwrite(coded, 1, out_len, f) == out_len,
-          "container io: v2 payload written");
+          "container io: v4 payload written");
     rewind(f);
     rc = zvx_read_header_ex(f, &vi2, NULL, &has_audio, &version);
-    CHECK(rc == ZVX_OK && version == 2,
-          "container io: 8-bit file reads back as version 2");
+    CHECK(rc == ZVX_OK && version == 4,
+          "container io: 8-bit file reads back as version 4");
     rc = zvx_read_frame(f, &type, &frame_no, &payload, &payload_len);
     CHECK(rc == ZVX_OK && type == 'V',
-          "container io: v2 frame read back");
+          "container io: v4 frame read back");
     dec = zvx_decoder_create();
-    zvx_decoder_set_container_version(dec, 2);
+    zvx_decoder_set_container_version(dec, 4);
     memset(&frame, 0, sizeof(frame));
     frame.width = w;
     frame.height = h;
@@ -1041,7 +1169,7 @@ static void test_container_io(void)
               memcmp(r, dr, n * sizeof(uint16_t)) == 0 &&
               memcmp(g, dg, n * sizeof(uint16_t)) == 0 &&
               memcmp(b, db, n * sizeof(uint16_t)) == 0,
-          "container io: v2 frame bit-exact");
+          "container io: v4 frame bit-exact");
     zvx_decoder_destroy(dec);
     free(payload);
     fclose(f);
@@ -1096,9 +1224,9 @@ int main(void)
     vi.transfer = ZVX_TRANSFER_SDR;
     enc = zvx_encoder_create(&vi, NULL);
     dec = zvx_decoder_create();
-    /* The 8-bit frames below are v2 payloads; the decoder must be
+    /* The 8-bit frames below are v4 payloads; the decoder must be
      * told (in real use the version comes from the file header). */
-    zvx_decoder_set_container_version(dec, 2);
+    zvx_decoder_set_container_version(dec, 4);
     CHECK(enc != NULL, "encoder context created");
     CHECK(dec != NULL, "decoder context created");
     if (enc == NULL || dec == NULL)
@@ -1129,6 +1257,11 @@ int main(void)
     coded_noise = roundtrip_once(enc, dec, r, g, b, w, h, "noise 64x48");
     CHECK(coded_noise > 0 && coded_noise <= raw + 64,
           "noise frame never exceeds raw + 64 bytes");
+
+    /* Sharp-edge frame (v0.8): white with black pixels at
+     * (0,0) and (5,2); exercises the high-activity contexts. */
+    fill_sharp_edge(r, g, b, w, h);
+    roundtrip_once(enc, dec, r, g, b, w, h, "sharp edge 64x48");
 
     /* 1x1 and a larger frame. */
     free(r);
@@ -1197,7 +1330,7 @@ int main(void)
             frame.stride[0] = frame.stride[1] = frame.stride[2] = w;
             CHECK(zvx_encode_frame(ency, &frame, coded, sizeof(coded),
                                    &out_len) == ZVX_ERR_BAD_PARAM,
-                  "YCbCr frame rejected by v0.3 codec");
+                  "YCbCr frame rejected by v0.8 codec");
             zvx_encoder_destroy(ency);
         }
     }

@@ -1,25 +1,29 @@
 # ZVX — Zero-loss Video eXtended
 
-## Specification v0.7 (DRAFT)
+## Specification v0.8 (DRAFT)
 
 - **Format name:** ZVX — *Zero-loss Video eXtended*
 - **File extension:** `.zvx`
 - **MIME type:** `video/x-zvx` (proposed)
 - **Magic bytes:** `ZVX1` (`0x5A 0x56 0x58 0x31`) at offset 0
 - **License:** MIT (see LICENSE)
-- **Status:** DRAFT — open questions marked with [?]. Container v3
-  and the v0.6 codec below are implemented in libzvx 0.7.0.
-  Container v1 (v0.2) and v2 (v0.3) files still decode; the v1
-  payload format is documented in the v0.2 spec for reference,
-  the v2 payload in §3.3/§4.4 below. v0.5 adds benchmarks vs FFV1,
-  a demo clip, release polish and the MIT license file (see
-  BENCHMARKS.md). v0.6 adds multithreaded encode with an unchanged
-  bitstream: outputs are byte-identical at any thread count.
-  v0.7 adds no codec change: honest benchmarks on real camera
-  footage (ParkJoy) plus a lossless x264rgb column — on real
-  footage ZVX is currently 1.74x the size of FFV1, so §2 goal 2
-  (beat current lossless formats on real-world video) is not yet
-  met; the predictor/entropy stage is the next work.
+- **Status:** DRAFT — open questions marked with [?]. Container v4
+  and the v0.8 codec below are implemented in libzvx 0.8.0.
+  Container v1 (v0.2), v2 (v0.3) and v3 (v0.4+) files still
+  decode; the v1 payload format is documented in the v0.2 spec
+  for reference, the v2 payload in §3.3/§4.4 below. v0.5 adds
+  benchmarks vs FFV1, a demo clip, release polish and the MIT
+  license file (see BENCHMARKS.md). v0.6 adds multithreaded
+  encode with an unchanged bitstream: outputs are byte-identical
+  at any thread count. v0.7 adds no codec change: honest
+  benchmarks on real camera footage (ParkJoy) plus a lossless
+  x264rgb column — on real footage ZVX is currently 1.74x the
+  size of FFV1, so §2 goal 2 (beat current lossless formats on
+  real-world video) is not yet met. v0.8 takes the first step
+  toward closing that gap: context-adaptive rANS (four
+  per-tile frequency tables selected by local activity) with the
+  MED predictor kept — see §4.2 and the GAP experiment note in
+  §4.1.
 
 ## 1. Goals
 
@@ -63,7 +67,7 @@ and v0.3 files end after the last frame (no trailer).
 | Field | Size | Value |
 |---|---|---|
 | magic | 4 bytes | `ZVX1` |
-| version | 1 byte | `3` (files written by v0.4 when the stream needs HDR or alpha; `2` for 8-bit RGB files, `1` for v0.2 files) |
+| version | 1 byte | `4` (8-bit RGB files written by v0.8; `3` for HDR or alpha, `2` for v0.3 files, `1` for v0.2 files) |
 | flags | 1 byte | bit 0: has audio, bit 1: has alpha, bit 2: has index |
 | header size | 2 bytes | `8` |
 
@@ -104,6 +108,11 @@ Each frame starts with a 12-byte header:
 | payload_len | u32 |
 | reserved | u16 (0) |
 
+- Video payload (v4, container version 4): the same 9-byte
+  payload header as v2 (u32 width, u32 height, u8 flags), then
+  motion data and tiles as in v2; each coded tile carries four
+  per-context frequency tables instead of one (§4.4). Always
+  8-bit RGB; HDR and alpha still use v3.
 - Video payload (v3, container version 3): `u32 width, u32 height,
   u8 flags` (bit 0: predicted frame), `u8 bit_depth, u8 has_alpha,
   u8 reserved`, then motion data for predicted frames (one byte
@@ -184,7 +193,14 @@ Pipeline per tile: **predict → residual → entropy-code**.
   neighbours at the tile edges are 0 (prediction never crosses a
   tile boundary). In v0.4 the same predictor runs on planar
   uint16 samples at 8/10/12/16 bits, with an optional 4th (alpha)
-  channel predicted like the others.
+  channel predicted like the others. In v0.8 the predictor stays
+  MED for 8-bit RGB too: the GAP (gradient-adjusted) predictor
+  was tried and rejected in v0.8 — its truncating blend has a
+  systematic +/-1 bias on smooth linear gradients, where MED is
+  exact (on the synthetic ball clip GAP cost +42% entropy vs
+  MED, while on real footage it was only ~1.4% better). A
+  per-pixel MED/GAP selection by local activity was also tried
+  and did not beat plain MED on synthetic clips.
 - **Inter prediction:** block-based motion compensation, 16x16
   blocks, integer search range ±32 pixels (diamond search) plus
   half-pel refinement (bilinear interpolation). A block is coded
@@ -197,7 +213,7 @@ Pipeline per tile: **predict → residual → entropy-code**.
   For lossless coding there is no transform/quantization step — the
   residual is coded directly (like FFV1 and JPEG-LS).
 
-### 4.2 Entropy coding (implemented in v0.3, extended in v0.4)
+### 4.2 Entropy coding (implemented in v0.3, extended in v0.4, v0.8)
 
 - Residuals are zigzag-mapped to unsigned values 0..2*(2^bit_depth
   - 1) (0..510 at 8-bit, 0..131070 at 16-bit) and coded with
@@ -205,15 +221,29 @@ Pipeline per tile: **predict → residual → entropy-code**.
   output, state in [2^23, 2^31), frequencies normalized to
   sum 4096 (12 bits). Each tile carries its own frequency table
   (see §4.4), built from that tile's residuals.
+- **Context-adaptive rANS (v0.8, 8-bit RGB only):** each residual
+  symbol is coded with one of four per-tile frequency tables,
+  selected by the local activity `act = dh + dv` of the
+  symbol's seven neighbours (W, N, NW, NE, WW, NN, NNE),
+  where `dh = |W-WW| + |N-NW| + |N-NE|` and
+  `dv = |W-NW| + |N-NN| + |NE-NNE|`: `act <= 8` -> table 0,
+  `<= 32` -> 1, `<= 128` -> 2, else 3. For inter pixels the
+  neighbours are motion-compensated samples from the reference
+  frame; for intra pixels they are the already-coded neighbours
+  in the current tile. All four tables are stored in the tile
+  (empty tables as a zero count); the single rANS stream codes
+  every symbol with its own table, decoded incrementally so the
+  decoder always knows each symbol's context from already
+  decoded pixels. Smooth areas (small residuals) and textured
+  areas (large residuals) get separate models, which is where
+  most of the v0.8 gain comes from on real footage.
 - **Raw fallback:** if the coded form is larger than the raw pixels,
   the tile is stored raw instead. A tile therefore never grows
   beyond raw size + 9 bytes. Pure noise hits this fallback. A tile
   with more than 4096 distinct residual symbols cannot be rANS-coded
   at all (each present symbol needs a frequency slot, and the
   total is 4096), so it is stored raw too — 16-bit noise hits
-  this path.
-- A small adaptive context model per residual magnitude class [?]
-  may replace the single table per tile later.
+  this path. (In v0.8 the 4096 budget applies per context.)
 
 ### 4.3 Why this should beat FFV1
 
@@ -245,6 +275,13 @@ u32 tile_w, u32 tile_h, u8 tile_flags, then pixel data
   `tile_w * tile_h * channels` symbols (channels = 3, or 4 with
   alpha); a stream that does not end at the initial state
   (2^23) with every byte consumed is corrupt.
+- Tile payload (v4, 8-bit RGB only): the coded form carries
+  FOUR tables instead of one — for ctx 0..3, `u16 table_count`
+  then that many `(u16 symbol, u16 freq)` pairs (an empty
+  context has count 0 and no entries) — followed by ONE
+  context-adaptive rANS stream holding all `tw*th*3` symbols
+  in raster order (R, G, B per pixel). The frame header and
+  motion data are the same as v2.
 - Tile payload (v2): the same, except the table entries are
   `(u16 symbol, u16 freq)` and raw samples are packed RGB24 bytes.
 - v0.4 supports RGB 8/10/12/16-bit, with or without alpha; YCbCr
@@ -297,14 +334,24 @@ u32 tile_w, u32 tile_h, u8 tile_flags, then pixel data
    BENCHMARKS.md. No codec change. Result: on real footage ZVX
    is 1.74x FFV1 (61.4% vs 35.2% of raw) — predictor/entropy
    stage is the next work. Done (libzvx 0.7.0).
-8. **v0.8** — Next incremental release; scope set by the next cycle
-   run (candidates: §9 open questions — stronger predictor /
-   context model for real footage first).
+8. **v0.8** — Context-adaptive rANS (four per-tile frequency
+   tables by local activity, §4.2) for 8-bit RGB, container v4;
+   MED predictor kept (GAP tried and rejected, §4.1). HDR and
+   alpha stay on container v3. Results in BENCHMARKS.md.
+   Done (libzvx 0.8.0).
+9. **v0.9** — Next incremental release; scope set by the next cycle
+   run (candidates: richer context model — e.g. more activity
+   bands or directional contexts, now that the 4-context model
+   works; §9 open questions).
 
 ## 9. Open questions [?]
 
-- Exact rANS parameters and context model (to be settled by experiment).
 - Tile size default and maximum.
 - Audio: PCM-only in v1, or FLAC from the start?
 - Keyframe interval default.
 - FourCC/magic registration and MIME registration process.
+- (Settled in v0.8 by experiment: rANS context model for 8-bit
+  is 4 activity tables, thresholds 8/32/128, 12-bit rANS;
+  a 12-context activity x direction model was tested and did
+  NOT beat it — an early prototype number for it was a bug
+  that dropped the two highest-activity contexts.)

@@ -1,0 +1,1316 @@
+/* codec4.c - v4 frame codec: tiles, inter prediction, MED,
+ * context-adaptive rANS.
+ *
+ * A frame is split into independent 512x512 tiles. Each tile codes
+ * its residuals (MED intra prediction, or motion-compensated
+ * prediction for inter blocks) with context-adaptive rANS over the
+ * 511 zigzag residuals, using four per-tile frequency tables
+ * selected by the local activity dh + dv of each symbol's seven
+ * neighbours. A tile whose coded form is not smaller than raw is
+ * stored raw instead.
+ */
+#include "codec4.h"
+#include "rans.h"
+
+#include <pthread.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define TILE_SIZE 512u
+#define BLOCK_SIZE 16u
+#define MV_RANGE 32
+
+/* Same sanity limits as the v1 codec. */
+#define ZVX_MAX_DIM 16384u
+#define ZVX_MAX_PIXELS 268435456u
+
+/* ------------------------------------------------------------------ */
+/* Small helpers.                                                     */
+/* ------------------------------------------------------------------ */
+
+static void write_u16le(uint8_t *p, uint16_t v)
+{
+    p[0] = (uint8_t)(v & 0xffu);
+    p[1] = (uint8_t)((v >> 8) & 0xffu);
+}
+
+static void write_u32le(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v & 0xffu);
+    p[1] = (uint8_t)((v >> 8) & 0xffu);
+    p[2] = (uint8_t)((v >> 16) & 0xffu);
+    p[3] = (uint8_t)((v >> 24) & 0xffu);
+}
+
+static uint16_t read_u16le(const uint8_t *p)
+{
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+static uint32_t read_u32le(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+/* Number of rANS contexts (activity bands, see gap_ctx). */
+#define ZVX_NCTX 4
+
+/* Forward declarations: defined below (helpers section and motion
+ * compensation section); the neighbour helpers need them. */
+static int pixel_at(const uint8_t *rgb, uint32_t w, uint32_t x,
+                    uint32_t y, int ch);
+static int mc_sample(const uint8_t *ref, uint32_t w, uint32_t h,
+                     int x, int y, int mx, int my, int ch);
+
+/* Gradients of the seven neighbours. nb holds W, N, NW, NE,
+ * WW, NN, NNE in that order. */
+static void gap_gradients(const int nb[7], int *dh, int *dv)
+{
+    *dh = abs(nb[0] - nb[4]) + abs(nb[1] - nb[2]) + abs(nb[1] - nb[3]);
+    *dv = abs(nb[0] - nb[2]) + abs(nb[1] - nb[5]) + abs(nb[3] - nb[6]);
+}
+
+/* MED (median edge detector) predictor from JPEG-LS, on the
+ * first three neighbours (W, N, NW). Always in [0, 255] when the
+ * neighbours are, so no clamping is needed. (v0.8 experiment:
+ * the GAP predictor was tried first and REJECTED — its
+ * truncating blend has a systematic +/-1 bias on smooth linear
+ * gradients, where MED is exact: on the ball clip GAP cost
+ * +42% entropy vs MED. GAP is only ~1.4% better on real
+ * footage, so MED stays. See CYCLE.md.) */
+static int med_predict(int a, int b, int c)
+{
+    int mn = a < b ? a : b;
+    int mx = a > b ? a : b;
+    if (c >= mx)
+        return mn;
+    if (c <= mn)
+        return mx;
+    return a + b - c;
+}
+
+/* Activity band -> context. */
+static int gap_ctx(int act)
+{
+    if (act <= 8)
+        return 0;
+    if (act <= 32)
+        return 1;
+    if (act <= 128)
+        return 2;
+    return 3;
+}
+
+/* Gather the seven neighbours of tile pixel (lx, ly) at frame
+ * position (x, y) from a frame buffer; missing neighbours are 0.
+ * nb holds W, N, NW, NE, WW, NN, NNE in that order. */
+static void intra_neighbors(const uint8_t *rgb, uint32_t w,
+                            uint32_t x, uint32_t y,
+                            uint32_t lx, uint32_t ly,
+                            uint32_t tw, uint32_t th,
+                            int ch, int nb[7])
+{
+    (void)th; /* ly < th always inside the tile; only tw gates NE. */
+    nb[0] = (lx > 0) ? pixel_at(rgb, w, x - 1, y, ch) : 0;
+    nb[1] = (ly > 0) ? pixel_at(rgb, w, x, y - 1, ch) : 0;
+    nb[2] = (lx > 0 && ly > 0)
+                ? pixel_at(rgb, w, x - 1, y - 1, ch)
+                : 0;
+    nb[3] = (lx + 1 < tw && ly > 0)
+                ? pixel_at(rgb, w, x + 1, y - 1, ch)
+                : 0;
+    nb[4] = (lx > 1) ? pixel_at(rgb, w, x - 2, y, ch) : 0;
+    nb[5] = (ly > 1) ? pixel_at(rgb, w, x, y - 2, ch) : 0;
+    nb[6] = (lx + 1 < tw && ly > 1)
+                ? pixel_at(rgb, w, x + 1, y - 2, ch)
+                : 0;
+}
+
+/* Gather the seven neighbours of frame pixel (x, y) as
+ * motion-compensated samples from ref with the block's MV
+ * (mc_sample already clamps at the frame edges). */
+static void inter_neighbors(const uint8_t *ref, uint32_t w, uint32_t h,
+                            int x, int y, int mx, int my, int ch,
+                            int nb[7])
+{
+    nb[0] = mc_sample(ref, w, h, x - 1, y, mx, my, ch);
+    nb[1] = mc_sample(ref, w, h, x, y - 1, mx, my, ch);
+    nb[2] = mc_sample(ref, w, h, x - 1, y - 1, mx, my, ch);
+    nb[3] = mc_sample(ref, w, h, x + 1, y - 1, mx, my, ch);
+    nb[4] = mc_sample(ref, w, h, x - 2, y, mx, my, ch);
+    nb[5] = mc_sample(ref, w, h, x, y - 2, mx, my, ch);
+    nb[6] = mc_sample(ref, w, h, x + 1, y - 2, mx, my, ch);
+}
+
+static uint32_t zigzag(int r)
+{
+    return (uint32_t)((r << 1) ^ (r >> 31));
+}
+
+static int unzigzag(uint32_t z)
+{
+    return (int)((z >> 1) ^ (uint32_t)(-(int)(z & 1u)));
+}
+
+/* Unsigned LEB128. Returns 0 on success, -1 when out of space. */
+static int write_uvarint(uint8_t *out, size_t cap, size_t *pos,
+                         uint32_t v)
+{
+    do {
+        uint8_t b;
+        if (*pos >= cap)
+            return -1;
+        b = (uint8_t)(v & 0x7fu);
+        v >>= 7;
+        if (v != 0)
+            b |= 0x80u;
+        out[(*pos)++] = b;
+    } while (v != 0);
+    return 0;
+}
+
+static int read_uvarint(const uint8_t *data, size_t len, size_t *pos,
+                        uint32_t *v)
+{
+    uint32_t r = 0;
+    int shift = 0;
+
+    for (;;) {
+        uint8_t b;
+        if (*pos >= len)
+            return -1;
+        b = data[(*pos)++];
+        r |= (uint32_t)(b & 0x7fu) << shift;
+        if ((b & 0x80u) == 0)
+            break;
+        shift += 7;
+        if (shift > 28)
+            return -1;
+    }
+    *v = r;
+    return 0;
+}
+
+static int pixel_at(const uint8_t *rgb, uint32_t w, uint32_t x,
+                    uint32_t y, int ch)
+{
+    return rgb[((size_t)y * w + x) * 3 + (size_t)ch];
+}
+
+/* Tile grid helpers. */
+static uint32_t tile_cols(uint32_t w)
+{
+    return (w + TILE_SIZE - 1) / TILE_SIZE;
+}
+
+static uint32_t tile_rows(uint32_t h)
+{
+    return (h + TILE_SIZE - 1) / TILE_SIZE;
+}
+
+static int dims_valid(uint32_t w, uint32_t h)
+{
+    if (w == 0 || h == 0 || w > ZVX_MAX_DIM || h > ZVX_MAX_DIM)
+        return 0;
+    if ((uint64_t)w * h > ZVX_MAX_PIXELS)
+        return 0;
+    return 1;
+}
+
+size_t zvx_codec4_max_size(uint32_t w, uint32_t h)
+{
+    uint64_t blocks, tiles, total;
+
+    if (!dims_valid(w, h))
+        return 0;
+    blocks = (uint64_t)((w + BLOCK_SIZE - 1) / BLOCK_SIZE) *
+             ((h + BLOCK_SIZE - 1) / BLOCK_SIZE);
+    tiles = (uint64_t)tile_cols(w) * tile_rows(h);
+    total = 9 + blocks * 5 + tiles * (4 + 9) + (uint64_t)w * h * 3;
+    if (total > (uint64_t)SIZE_MAX)
+        return 0;
+    return (size_t)total;
+}
+
+/* ------------------------------------------------------------------ */
+/* Motion compensation.                                               */
+/* ------------------------------------------------------------------ */
+
+/* Reference sample with edge clamping. */
+static int ref_sample(const uint8_t *ref, uint32_t w, uint32_t h,
+                      int x, int y, int ch)
+{
+    if (x < 0)
+        x = 0;
+    if (x >= (int)w)
+        x = (int)w - 1;
+    if (y < 0)
+        y = 0;
+    if (y >= (int)h)
+        y = (int)h - 1;
+    return ref[((size_t)y * w + (uint32_t)x) * 3 + (size_t)ch];
+}
+
+/* Motion-compensated sample: mx, my are in half-pel units. */
+static int mc_sample(const uint8_t *ref, uint32_t w, uint32_t h,
+                     int x, int y, int mx, int my, int ch)
+{
+    int ix = mx >> 1, iy = my >> 1;
+    int fx = mx & 1, fy = my & 1;
+    int a = ref_sample(ref, w, h, x + ix, y + iy, ch);
+
+    if (!fx && !fy)
+        return a;
+    if (fx && !fy) {
+        int b = ref_sample(ref, w, h, x + ix + 1, y + iy, ch);
+        return (a + b + 1) / 2;
+    }
+    if (!fx && fy) {
+        int b = ref_sample(ref, w, h, x + ix, y + iy + 1, ch);
+        return (a + b + 1) / 2;
+    }
+    {
+        int b = ref_sample(ref, w, h, x + ix + 1, y + iy, ch);
+        int c = ref_sample(ref, w, h, x + ix, y + iy + 1, ch);
+        int d = ref_sample(ref, w, h, x + ix + 1, y + iy + 1, ch);
+        return (a + b + c + d + 2) / 4;
+    }
+}
+
+/* SAD of one block between the current frame and the reference
+ * shifted by integer (dx, dy). Only in-frame pixels count. */
+static uint32_t block_sad(const uint8_t *cur, const uint8_t *ref,
+                          uint32_t w, uint32_t h,
+                          uint32_t bx, uint32_t by, int dx, int dy)
+{
+    uint32_t x0 = bx * BLOCK_SIZE, y0 = by * BLOCK_SIZE;
+    uint32_t x1 = x0 + BLOCK_SIZE < w ? x0 + BLOCK_SIZE : w;
+    uint32_t y1 = y0 + BLOCK_SIZE < h ? y0 + BLOCK_SIZE : h;
+    uint32_t x, y, sad = 0;
+    int ch;
+
+    for (y = y0; y < y1; y++) {
+        for (x = x0; x < x1; x++) {
+            for (ch = 0; ch < 3; ch++) {
+                int d = pixel_at(cur, w, x, y, ch) -
+                        ref_sample(ref, w, h, (int)x + dx, (int)y + dy,
+                                   ch);
+                sad += (uint32_t)(d < 0 ? -d : d);
+            }
+        }
+    }
+    return sad;
+}
+
+/* SAD with a half-pel motion vector (mx, my in half-pel units). */
+static uint32_t block_sad_hp(const uint8_t *cur, const uint8_t *ref,
+                             uint32_t w, uint32_t h,
+                             uint32_t bx, uint32_t by, int mx, int my)
+{
+    uint32_t x0 = bx * BLOCK_SIZE, y0 = by * BLOCK_SIZE;
+    uint32_t x1 = x0 + BLOCK_SIZE < w ? x0 + BLOCK_SIZE : w;
+    uint32_t y1 = y0 + BLOCK_SIZE < h ? y0 + BLOCK_SIZE : h;
+    uint32_t x, y, sad = 0;
+    int ch;
+
+    for (y = y0; y < y1; y++) {
+        for (x = x0; x < x1; x++) {
+            for (ch = 0; ch < 3; ch++) {
+                int d = pixel_at(cur, w, x, y, ch) -
+                        mc_sample(ref, w, h, (int)x, (int)y, mx, my, ch);
+                sad += (uint32_t)(d < 0 ? -d : d);
+            }
+        }
+    }
+    return sad;
+}
+
+/* SAD of MED intra prediction for one block, with neighbours
+ * limited to the tile (tx0, ty0, tw, th). */
+static uint32_t block_sad_intra(const uint8_t *cur, uint32_t w,
+                                uint32_t h, uint32_t bx, uint32_t by,
+                                uint32_t tx0, uint32_t ty0,
+                                uint32_t tw, uint32_t th)
+{
+    uint32_t x0 = bx * BLOCK_SIZE, y0 = by * BLOCK_SIZE;
+    uint32_t x1 = x0 + BLOCK_SIZE < w ? x0 + BLOCK_SIZE : w;
+    uint32_t y1 = y0 + BLOCK_SIZE < h ? y0 + BLOCK_SIZE : h;
+    uint32_t x, y, sad = 0;
+    int ch;
+
+    for (y = y0; y < y1; y++) {
+        for (x = x0; x < x1; x++) {
+            for (ch = 0; ch < 3; ch++) {
+                int nb[7], pred;
+                intra_neighbors(cur, w, x, y, x - tx0, y - ty0,
+                                tw, th, ch, nb);
+                pred = med_predict(nb[0], nb[1], nb[2]);
+                {
+                    int d = pixel_at(cur, w, x, y, ch) - pred;
+                    sad += (uint32_t)(d < 0 ? -d : d);
+                }
+            }
+        }
+    }
+    return sad;
+}
+
+/* Diamond-style search for the best integer motion vector of a
+ * block, then half-pel refinement. Returns the best SAD. */
+static uint32_t motion_search(const uint8_t *cur, const uint8_t *ref,
+                              uint32_t w, uint32_t h,
+                              uint32_t bx, uint32_t by,
+                              int *out_mx, int *out_my)
+{
+    int dx = 0, dy = 0, step = MV_RANGE / 2;
+    uint32_t best = block_sad(cur, ref, w, h, bx, by, 0, 0);
+    static const int nb[8][2] = { { -1, -1 }, { 0, -1 }, { 1, -1 },
+                                  { -1, 0 },  { 1, 0 },
+                                  { -1, 1 },  { 0, 1 },  { 1, 1 } };
+    int i;
+
+    while (step >= 1) {
+        int improved = 0;
+        for (i = 0; i < 8; i++) {
+            int ndx = dx + nb[i][0] * step;
+            int ndy = dy + nb[i][1] * step;
+            uint32_t s;
+            if (ndx < -MV_RANGE || ndx > MV_RANGE ||
+                ndy < -MV_RANGE || ndy > MV_RANGE)
+                continue;
+            s = block_sad(cur, ref, w, h, bx, by, ndx, ndy);
+            if (s < best) {
+                best = s;
+                dx = ndx;
+                dy = ndy;
+                improved = 1;
+            }
+        }
+        if (!improved)
+            step /= 2;
+    }
+
+    /* Half-pel refinement around the integer best. */
+    *out_mx = dx * 2;
+    *out_my = dy * 2;
+    for (i = 0; i < 8; i++) {
+        int mx = dx * 2 + nb[i][0];
+        int my = dy * 2 + nb[i][1];
+        uint32_t s;
+        if (mx < -(MV_RANGE * 2 + 1) || mx > MV_RANGE * 2 + 1 ||
+            my < -(MV_RANGE * 2 + 1) || my > MV_RANGE * 2 + 1)
+            continue;
+        s = block_sad_hp(cur, ref, w, h, bx, by, mx, my);
+        if (s < best) {
+            best = s;
+            *out_mx = mx;
+            *out_my = my;
+        }
+    }
+    return best;
+}
+
+/* ------------------------------------------------------------------ */
+/* Tile encode / decode.                                              */
+/* ------------------------------------------------------------------ */
+
+/* Compute the residual symbols of one tile, plus each symbol's
+ * context. symbols and ctxs must hold tw*th*3 entries each.
+ * modes/mvs cover the whole frame; ref is NULL for keyframes
+ * (all intra). Intra pixels use the MED predictor; the context
+ * comes from the activity dh + dv of the seven neighbours
+ * (intra) or the motion-compensated neighbours (inter).
+ * Neighbours stop at tile edges. */
+static void tile_residuals(const uint8_t *rgb, const uint8_t *ref,
+                           const uint8_t *modes, const int16_t *mvs,
+                           uint32_t w, uint32_t h,
+                           uint32_t tx0, uint32_t ty0,
+                           uint32_t tw, uint32_t th, uint32_t *symbols,
+                           uint8_t *ctxs)
+{
+    uint32_t bw = (w + BLOCK_SIZE - 1) / BLOCK_SIZE;
+    uint32_t lx, ly;
+    size_t idx = 0;
+    int ch;
+
+    for (ly = 0; ly < th; ly++) {
+        for (lx = 0; lx < tw; lx++) {
+            uint32_t x = tx0 + lx, y = ty0 + ly;
+            uint32_t bx = x / BLOCK_SIZE, by = y / BLOCK_SIZE;
+            size_t blk = (size_t)by * bw + bx;
+            int inter = (ref != NULL && modes != NULL &&
+                         modes[blk] != 0);
+            for (ch = 0; ch < 3; ch++) {
+                int nb[7], act, pred, r;
+                if (inter) {
+                    int mx = mvs[blk * 2], my = mvs[blk * 2 + 1];
+                    int dh, dv;
+                    inter_neighbors(ref, w, h, (int)x, (int)y,
+                                    mx, my, ch, nb);
+                    gap_gradients(nb, &dh, &dv);
+                    act = dh + dv;
+                    pred = mc_sample(ref, w, h, (int)x, (int)y,
+                                     mx, my, ch);
+                } else {
+                    int dh, dv;
+                    intra_neighbors(rgb, w, x, y, lx, ly, tw, th,
+                                    ch, nb);
+                    gap_gradients(nb, &dh, &dv);
+                    act = dh + dv;
+                    pred = med_predict(nb[0], nb[1], nb[2]);
+                }
+                r = pixel_at(rgb, w, x, y, ch) - pred;
+                symbols[idx] = zigzag(r);
+                ctxs[idx] = (uint8_t)gap_ctx(act);
+                idx++;
+            }
+        }
+    }
+}
+
+/* Encode one tile. out must hold 9 + tw*th*3 bytes (the raw size).
+ * Returns the tile length, or 0 on failure. Coded layout: u32 tw,
+ * u32 th, u8 flags (0x00), then per context 0..3 a u16 table count
+ * plus count x (u16 symbol, u16 freq), then the single
+ * context-adaptive rANS stream. */
+static size_t tile_encode(const uint8_t *rgb, const uint8_t *ref,
+                          const uint8_t *modes, const int16_t *mvs,
+                          uint32_t w, uint32_t h,
+                          uint32_t tx0, uint32_t ty0,
+                          uint32_t tw, uint32_t th,
+                          uint8_t *out, size_t out_cap)
+{
+    size_t n = (size_t)tw * th * 3;
+    size_t raw_len = 9 + n;
+    uint32_t *symbols;
+    uint8_t *ctxs;
+    uint32_t counts[ZVX_NCTX][511];
+    uint16_t freq[ZVX_NCTX][511], cum[ZVX_NCTX][511];
+    uint8_t *rans_out;
+    size_t rans_len, coded_len, i;
+    int table_count[ZVX_NCTX] = { 0, 0, 0, 0 };
+    int c, s;
+    uint32_t ly;
+
+    if (out_cap < raw_len)
+        return 0;
+    symbols = (uint32_t *)malloc(n * sizeof(uint32_t));
+    ctxs = (uint8_t *)malloc(n);
+    if (symbols == NULL || ctxs == NULL) {
+        free(symbols);
+        free(ctxs);
+        return 0;
+    }
+    tile_residuals(rgb, ref, modes, mvs, w, h, tx0, ty0, tw, th,
+                   symbols, ctxs);
+
+    memset(counts, 0, sizeof(counts));
+    for (i = 0; i < n; i++)
+        counts[ctxs[i]][symbols[i]]++;
+    for (c = 0; c < ZVX_NCTX; c++) {
+        uint32_t total = 0;
+        for (s = 0; s < 511; s++)
+            total += counts[c][s];
+        if (total == 0) {
+            /* Empty context: no table, never encoded from. */
+            memset(freq[c], 0, sizeof(freq[c]));
+            memset(cum[c], 0, sizeof(cum[c]));
+            continue;
+        }
+        if (zvx_rans_normalize_freq(counts[c], 511, freq[c]) != 0) {
+            free(symbols);
+            free(ctxs);
+            return 0;
+        }
+        zvx_rans_build_tables(freq[c], 511, cum[c], NULL);
+    }
+
+    rans_out = (uint8_t *)malloc(2 * n + 16);
+    if (rans_out == NULL) {
+        free(symbols);
+        free(ctxs);
+        return 0;
+    }
+    rans_len = zvx_rans_encode_ctx(symbols, ctxs, n, &freq[0][0],
+                                   &cum[0][0], 511, ZVX_NCTX,
+                                   rans_out, 2 * n + 16);
+    free(symbols);
+    free(ctxs);
+    if (rans_len == 0) {
+        free(rans_out);
+        return 0;
+    }
+    for (c = 0; c < ZVX_NCTX; c++) {
+        for (s = 0; s < 511; s++) {
+            if (freq[c][s] != 0)
+                table_count[c]++;
+        }
+    }
+    coded_len = 9 + rans_len;
+    for (c = 0; c < ZVX_NCTX; c++)
+        coded_len += 2 + (size_t)table_count[c] * 4;
+
+    write_u32le(out, tw);
+    write_u32le(out + 4, th);
+    if (coded_len >= raw_len) {
+        /* Raw fallback: never store a tile larger than raw. */
+        out[8] = 0x01;
+        for (ly = 0; ly < th; ly++) {
+            memcpy(out + 9 + (size_t)ly * tw * 3,
+                   rgb + ((size_t)(ty0 + ly) * w + tx0) * 3,
+                   (size_t)tw * 3);
+        }
+        free(rans_out);
+        return raw_len;
+    }
+
+    out[8] = 0x00;
+    {
+        size_t pos = 9;
+        for (c = 0; c < ZVX_NCTX; c++) {
+            write_u16le(out + pos, (uint16_t)table_count[c]);
+            pos += 2;
+            for (s = 0; s < 511; s++) {
+                if (freq[c][s] == 0)
+                    continue;
+                write_u16le(out + pos, (uint16_t)s);
+                write_u16le(out + pos + 2, freq[c][s]);
+                pos += 4;
+            }
+        }
+        memcpy(out + pos, rans_out, rans_len);
+    }
+    free(rans_out);
+    return coded_len;
+}
+
+/* One tile decode job (shared by the serial and threaded paths). */
+typedef struct {
+    const uint8_t *data;
+    size_t len;
+    const uint8_t *ref;
+    const uint8_t *modes;
+    const int16_t *mvs;
+    uint8_t *rgb;
+    uint32_t w, h;
+    uint32_t tx0, ty0, tw, th;
+    int result;
+} tile_job;
+
+static void decode_tile_job(tile_job *job)
+{
+    const uint8_t *data = job->data;
+    size_t len = job->len;
+    uint32_t tw, th, n, lx, ly;
+    uint8_t flags;
+    int ch;
+
+    job->result = -1;
+    if (len < 9)
+        return;
+    tw = read_u32le(data);
+    th = read_u32le(data + 4);
+    if (tw != job->tw || th != job->th)
+        return;
+    flags = data[8];
+    n = tw * th * 3;
+
+    if (flags & 0x01) {
+        /* Raw pixels. */
+        if (len != 9 + n)
+            return;
+        for (ly = 0; ly < th; ly++) {
+            memcpy(job->rgb +
+                       ((size_t)(job->ty0 + ly) * job->w + job->tx0) * 3,
+                   data + 9 + (size_t)ly * tw * 3, (size_t)tw * 3);
+        }
+        job->result = 0;
+        return;
+    }
+    if (flags != 0x00)
+        return;
+
+    /* Coded: four per-context frequency tables + one
+     * context-adaptive rANS stream. */
+    {
+        uint16_t freq[ZVX_NCTX][511], cum[ZVX_NCTX][511];
+        uint32_t slot_table[ZVX_NCTX][ZVX_RANS_PROB_SIZE];
+        zvx_rans_decoder dec;
+        const uint8_t *rans_data;
+        size_t rans_len, pos = 9;
+        int c, e;
+
+        for (c = 0; c < ZVX_NCTX; c++) {
+            int count;
+            uint32_t sum = 0;
+            if (len < pos + 2)
+                return;
+            count = read_u16le(data + pos);
+            pos += 2;
+            if (count > 511)
+                return;
+            if (len < pos + (size_t)count * 4)
+                return;
+            memset(freq[c], 0, sizeof(freq[c]));
+            for (e = 0; e < count; e++) {
+                int sym = read_u16le(data + pos + (size_t)e * 4);
+                uint16_t f = read_u16le(data + pos + (size_t)e * 4 + 2);
+                if (sym >= 511 || f == 0 || freq[c][sym] != 0)
+                    return;
+                freq[c][sym] = f;
+                sum += f;
+            }
+            pos += (size_t)count * 4;
+            if (count > 0) {
+                if (sum != ZVX_RANS_PROB_SIZE)
+                    return;
+                zvx_rans_build_tables(freq[c], 511, cum[c],
+                                      slot_table[c]);
+            } else {
+                /* Empty context: slot table of zeros, so any
+                 * decode from it fails on the zero frequency. */
+                memset(cum[c], 0, sizeof(cum[c]));
+                memset(slot_table[c], 0, sizeof(slot_table[c]));
+            }
+        }
+
+        rans_data = data + pos;
+        rans_len = len - pos;
+        if (zvx_rans_decoder_init(&dec, rans_data, rans_len) != 0)
+            return;
+
+        /* Decode and reconstruct in one raster-order loop: the
+         * context of each symbol comes from neighbours already
+         * reconstructed (intra) or motion-compensated (inter). */
+        {
+            uint32_t bw = (job->w + BLOCK_SIZE - 1) / BLOCK_SIZE;
+            for (ly = 0; ly < th; ly++) {
+                for (lx = 0; lx < tw; lx++) {
+                    uint32_t x = job->tx0 + lx, y = job->ty0 + ly;
+                    uint32_t bx = x / BLOCK_SIZE, by = y / BLOCK_SIZE;
+                    size_t blk = (size_t)by * bw + bx;
+                    int inter = (job->ref != NULL &&
+                                 job->modes != NULL &&
+                                 job->modes[blk] != 0);
+                    for (ch = 0; ch < 3; ch++) {
+                        int nb[7], act, pred, px, ctx;
+                        uint32_t sym;
+                        if (inter) {
+                            int mx = job->mvs[blk * 2];
+                            int my = job->mvs[blk * 2 + 1];
+                            int dh, dv;
+                            inter_neighbors(job->ref, job->w, job->h,
+                                            (int)x, (int)y, mx, my,
+                                            ch, nb);
+                            gap_gradients(nb, &dh, &dv);
+                            act = dh + dv;
+                            pred = mc_sample(job->ref, job->w, job->h,
+                                             (int)x, (int)y, mx, my,
+                                             ch);
+                        } else {
+                            int dh, dv;
+                            intra_neighbors(job->rgb, job->w, x, y,
+                                            lx, ly, job->tw, job->th,
+                                            ch, nb);
+                            gap_gradients(nb, &dh, &dv);
+                            act = dh + dv;
+                            pred = med_predict(nb[0], nb[1], nb[2]);
+                        }
+                        ctx = gap_ctx(act);
+                        if (zvx_rans_decode_one(&dec, freq[ctx],
+                                                cum[ctx],
+                                                slot_table[ctx],
+                                                &sym) != 0)
+                            return;
+                        px = pred + unzigzag(sym);
+                        if (px < 0 || px > 255)
+                            return;
+                        job->rgb[((size_t)y * job->w + x) * 3 +
+                                 (size_t)ch] = (uint8_t)px;
+                    }
+                }
+            }
+        }
+        if (zvx_rans_decoder_finish(&dec) != 0)
+            return;
+    }
+    job->result = 0;
+}
+
+/* Threaded tile decoding. */
+
+typedef struct {
+    tile_job *jobs;
+    size_t start, stride, count;
+} thread_arg;
+
+static void *decode_thread(void *arg)
+{
+    thread_arg *a = (thread_arg *)arg;
+    size_t i;
+    for (i = a->start; i < a->count; i += a->stride)
+        decode_tile_job(&a->jobs[i]);
+    return NULL;
+}
+
+static int decode_tiles(tile_job *jobs, size_t ntiles)
+{
+    long max_threads = 16;
+    const char *env = getenv("ZVX_THREADS");
+    size_t t, i, started = 0;
+    int rc = 0;
+
+    if (env != NULL) {
+        char *end = NULL;
+        long v = strtol(env, &end, 10);
+        if (end != env && v >= 1 && v <= 64)
+            max_threads = v;
+    }
+    if (ntiles <= 1 || max_threads <= 1) {
+        for (i = 0; i < ntiles; i++) {
+            decode_tile_job(&jobs[i]);
+            if (jobs[i].result != 0)
+                rc = -1;
+        }
+        return rc;
+    }
+
+    t = ntiles < (size_t)max_threads ? ntiles : (size_t)max_threads;
+    {
+        pthread_t *threads = (pthread_t *)malloc(t * sizeof(pthread_t));
+        thread_arg *args = (thread_arg *)malloc(t * sizeof(thread_arg));
+        int *alive = (int *)calloc(t, sizeof(int));
+        if (threads == NULL || args == NULL || alive == NULL) {
+            free(threads);
+            free(args);
+            free(alive);
+            for (i = 0; i < ntiles; i++) {
+                decode_tile_job(&jobs[i]);
+                if (jobs[i].result != 0)
+                    rc = -1;
+            }
+            return rc;
+        }
+        for (i = 0; i < t; i++) {
+            args[i].jobs = jobs;
+            args[i].start = i;
+            args[i].stride = t;
+            args[i].count = ntiles;
+            if (pthread_create(&threads[i], NULL, decode_thread,
+                               &args[i]) == 0) {
+                alive[i] = 1;
+                started++;
+            }
+        }
+        for (i = 0; i < t; i++) {
+            if (alive[i])
+                pthread_join(threads[i], NULL);
+            else {
+                /* Thread failed to start: run its tiles serially. */
+                size_t j;
+                for (j = i; j < ntiles; j += t)
+                    decode_tile_job(&jobs[j]);
+            }
+        }
+        free(threads);
+        free(args);
+        free(alive);
+        (void)started;
+    }
+    for (i = 0; i < ntiles; i++) {
+        if (jobs[i].result != 0)
+            rc = -1;
+    }
+    return rc;
+}
+
+/* ------------------------------------------------------------------ */
+/* Threaded frame encoding.                                           */
+/*                                                                    */
+/* Two parts of the encoder run in parallel: the per-block mode       */
+/* decision and the per-tile encode. Both are embarrassingly          */
+/* parallel (a block reads cur/ref only and writes its own modes/    */
+/* mvs entries; a tile writes its own scratch buffer), and the        */
+/* serial assembly keeps the output byte-identical to the serial     */
+/* encoder for any thread count.                                      */
+/* ------------------------------------------------------------------ */
+
+/* ZVX_THREADS parsing, same rules as decode_tiles: 1..64, default
+ * 16; an out-of-range or unparsable value is ignored. */
+static long encode_thread_count(void)
+{
+    long max_threads = 16;
+    const char *env = getenv("ZVX_THREADS");
+
+    if (env != NULL) {
+        char *end = NULL;
+        long v = strtol(env, &end, 10);
+        if (end != env && v >= 1 && v <= 64)
+            max_threads = v;
+    }
+    return max_threads;
+}
+
+/* One block's mode decision: intra vs inter, writing its own
+ * modes/mvs entries. Shared by the serial and threaded paths. */
+static void mode_decide_block(const uint8_t *rgb, const uint8_t *ref,
+                              uint8_t *modes, int16_t *mvs,
+                              uint32_t w, uint32_t h, uint32_t bw,
+                              size_t blk)
+{
+    uint32_t bx = (uint32_t)(blk % bw);
+    uint32_t by = (uint32_t)(blk / bw);
+    uint32_t tx0 = (bx * BLOCK_SIZE / TILE_SIZE) * TILE_SIZE;
+    uint32_t ty0 = (by * BLOCK_SIZE / TILE_SIZE) * TILE_SIZE;
+    uint32_t tw = w - tx0 < TILE_SIZE ? w - tx0 : TILE_SIZE;
+    uint32_t th = h - ty0 < TILE_SIZE ? h - ty0 : TILE_SIZE;
+    uint32_t sad_intra = block_sad_intra(rgb, w, h, bx, by,
+                                         tx0, ty0, tw, th);
+    int mx, my;
+    uint32_t sad_inter = motion_search(rgb, ref, w, h, bx, by,
+                                       &mx, &my);
+
+    if (sad_inter < sad_intra) {
+        modes[blk] = 1;
+        mvs[blk * 2] = (int16_t)mx;
+        mvs[blk * 2 + 1] = (int16_t)my;
+    } else {
+        modes[blk] = 0;
+        mvs[blk * 2] = 0;
+        mvs[blk * 2 + 1] = 0;
+    }
+}
+
+typedef struct {
+    const uint8_t *rgb;
+    const uint8_t *ref;
+    uint8_t *modes;
+    int16_t *mvs;
+    uint32_t w, h, bw;
+    size_t start, stride, count;
+} mode_thread_arg;
+
+static void *mode_thread(void *arg)
+{
+    mode_thread_arg *a = (mode_thread_arg *)arg;
+    size_t i;
+
+    for (i = a->start; i < a->count; i += a->stride)
+        mode_decide_block(a->rgb, a->ref, a->modes, a->mvs,
+                          a->w, a->h, a->bw, i);
+    return NULL;
+}
+
+/* Run the mode decision over all blocks, threaded when useful. */
+static void mode_decision(const uint8_t *rgb, const uint8_t *ref,
+                          uint8_t *modes, int16_t *mvs,
+                          uint32_t w, uint32_t h, uint32_t bw,
+                          size_t nblocks)
+{
+    long max_threads = encode_thread_count();
+    size_t t, i;
+
+    if (nblocks <= 1 || max_threads <= 1) {
+        for (i = 0; i < nblocks; i++)
+            mode_decide_block(rgb, ref, modes, mvs, w, h, bw, i);
+        return;
+    }
+
+    t = nblocks < (size_t)max_threads ? nblocks : (size_t)max_threads;
+    {
+        pthread_t *threads = (pthread_t *)malloc(t * sizeof(pthread_t));
+        mode_thread_arg *args =
+            (mode_thread_arg *)malloc(t * sizeof(mode_thread_arg));
+        int *alive = (int *)calloc(t, sizeof(int));
+        if (threads == NULL || args == NULL || alive == NULL) {
+            free(threads);
+            free(args);
+            free(alive);
+            for (i = 0; i < nblocks; i++)
+                mode_decide_block(rgb, ref, modes, mvs, w, h, bw, i);
+            return;
+        }
+        for (i = 0; i < t; i++) {
+            args[i].rgb = rgb;
+            args[i].ref = ref;
+            args[i].modes = modes;
+            args[i].mvs = mvs;
+            args[i].w = w;
+            args[i].h = h;
+            args[i].bw = bw;
+            args[i].start = i;
+            args[i].stride = t;
+            args[i].count = nblocks;
+            if (pthread_create(&threads[i], NULL, mode_thread,
+                               &args[i]) == 0)
+                alive[i] = 1;
+        }
+        for (i = 0; i < t; i++) {
+            if (alive[i])
+                pthread_join(threads[i], NULL);
+            else {
+                size_t j;
+                for (j = i; j < nblocks; j += t)
+                    mode_decide_block(rgb, ref, modes, mvs, w, h, bw,
+                                      j);
+            }
+        }
+        free(threads);
+        free(args);
+        free(alive);
+    }
+}
+
+/* One tile encode job: the tile is coded into its own scratch
+ * buffer (raw tile size: 9 + tw*th*3 bytes, the largest a tile
+ * can ever be), then assembled serially in tile order. */
+typedef struct {
+    const uint8_t *rgb;
+    const uint8_t *ref;
+    const uint8_t *modes;
+    const int16_t *mvs;
+    uint32_t w, h;
+    uint32_t tx0, ty0, tw, th;
+    uint8_t *scratch;
+    size_t len; /* 0 on failure */
+} tile_enc_job;
+
+static void encode_tile_job(tile_enc_job *job)
+{
+    size_t raw_len = 9 + (size_t)job->tw * job->th * 3;
+
+    job->len = tile_encode(job->rgb, job->ref, job->modes, job->mvs,
+                           job->w, job->h, job->tx0, job->ty0,
+                           job->tw, job->th, job->scratch, raw_len);
+}
+
+typedef struct {
+    tile_enc_job *jobs;
+    size_t start, stride, count;
+} tile_enc_thread_arg;
+
+static void *tile_enc_thread(void *arg)
+{
+    tile_enc_thread_arg *a = (tile_enc_thread_arg *)arg;
+    size_t i;
+
+    for (i = a->start; i < a->count; i += a->stride)
+        encode_tile_job(&a->jobs[i]);
+    return NULL;
+}
+
+/* Encode all tiles into their scratch buffers, threaded when
+ * useful. Returns 0 on success, -1 if any tile failed. */
+static int encode_tiles_threaded(tile_enc_job *jobs, size_t ntiles)
+{
+    long max_threads = encode_thread_count();
+    size_t t, i;
+    int rc = 0;
+
+    if (ntiles <= 1 || max_threads <= 1) {
+        for (i = 0; i < ntiles; i++) {
+            encode_tile_job(&jobs[i]);
+            if (jobs[i].len == 0)
+                rc = -1;
+        }
+        return rc;
+    }
+
+    t = ntiles < (size_t)max_threads ? ntiles : (size_t)max_threads;
+    {
+        pthread_t *threads = (pthread_t *)malloc(t * sizeof(pthread_t));
+        tile_enc_thread_arg *args = (tile_enc_thread_arg *)malloc(
+            t * sizeof(tile_enc_thread_arg));
+        int *alive = (int *)calloc(t, sizeof(int));
+        if (threads == NULL || args == NULL || alive == NULL) {
+            free(threads);
+            free(args);
+            free(alive);
+            for (i = 0; i < ntiles; i++) {
+                encode_tile_job(&jobs[i]);
+                if (jobs[i].len == 0)
+                    rc = -1;
+            }
+            return rc;
+        }
+        for (i = 0; i < t; i++) {
+            args[i].jobs = jobs;
+            args[i].start = i;
+            args[i].stride = t;
+            args[i].count = ntiles;
+            if (pthread_create(&threads[i], NULL, tile_enc_thread,
+                               &args[i]) == 0)
+                alive[i] = 1;
+        }
+        for (i = 0; i < t; i++) {
+            if (alive[i])
+                pthread_join(threads[i], NULL);
+            else {
+                size_t j;
+                for (j = i; j < ntiles; j += t)
+                    encode_tile_job(&jobs[j]);
+            }
+        }
+        free(threads);
+        free(args);
+        free(alive);
+    }
+    for (i = 0; i < ntiles; i++) {
+        if (jobs[i].len == 0)
+            rc = -1;
+    }
+    return rc;
+}
+
+/* ------------------------------------------------------------------ */
+/* Frame encode / decode.                                             */
+/* ------------------------------------------------------------------ */
+
+size_t zvx_codec4_encode_frame(const uint8_t *rgb, const uint8_t *ref,
+                               int keyframe, uint32_t w, uint32_t h,
+                               uint8_t *out, size_t out_cap)
+{
+    int predicted;
+    uint32_t bw, bh, nblocks;
+    uint8_t *modes = NULL;
+    int16_t *mvs = NULL;
+    size_t pos = 0, need;
+    uint32_t ty, tx;
+
+    if (rgb == NULL || out == NULL || !dims_valid(w, h))
+        return 0;
+    need = zvx_codec4_max_size(w, h);
+    if (need == 0 || out_cap < need)
+        return 0;
+
+    predicted = (!keyframe && ref != NULL);
+    bw = (w + BLOCK_SIZE - 1) / BLOCK_SIZE;
+    bh = (h + BLOCK_SIZE - 1) / BLOCK_SIZE;
+    nblocks = bw * bh;
+
+    if (predicted) {
+        modes = (uint8_t *)malloc(nblocks);
+        mvs = (int16_t *)malloc(nblocks * 2 * sizeof(int16_t));
+        if (modes == NULL || mvs == NULL) {
+            free(modes);
+            free(mvs);
+            return 0;
+        }
+        mode_decision(rgb, ref, modes, mvs, w, h, bw, nblocks);
+    }
+
+    write_u32le(out, w);
+    write_u32le(out + 4, h);
+    out[8] = predicted ? 0x01 : 0x00;
+    pos = 9;
+
+    if (predicted) {
+        size_t blk;
+        for (blk = 0; blk < nblocks; blk++) {
+            if (pos >= out_cap)
+                goto fail;
+            out[pos++] = modes[blk];
+            if (modes[blk] != 0) {
+                if (write_uvarint(out, out_cap, &pos,
+                                  zigzag(mvs[blk * 2])) != 0 ||
+                    write_uvarint(out, out_cap, &pos,
+                                  zigzag(mvs[blk * 2 + 1])) != 0)
+                    goto fail;
+            }
+        }
+    }
+
+    {
+        size_t ntiles = (size_t)tile_cols(w) * tile_rows(h);
+        size_t scratch_total = ntiles * 9 + (size_t)w * h * 3;
+        tile_enc_job *jobs =
+            (tile_enc_job *)malloc(ntiles * sizeof(tile_enc_job));
+        uint8_t *scratch = (uint8_t *)malloc(scratch_total);
+        if (jobs == NULL || scratch == NULL) {
+            /* Allocation failure: fall back to the serial loop,
+             * encoding straight into `out` as before. */
+            free(jobs);
+            free(scratch);
+            for (ty = 0; ty < tile_rows(h); ty++) {
+                for (tx = 0; tx < tile_cols(w); tx++) {
+                    uint32_t tx0 = tx * TILE_SIZE, ty0 = ty * TILE_SIZE;
+                    uint32_t tw = w - tx0 < TILE_SIZE ? w - tx0
+                                                      : TILE_SIZE;
+                    uint32_t th = h - ty0 < TILE_SIZE ? h - ty0
+                                                      : TILE_SIZE;
+                    size_t tlen;
+                    if (pos + 4 > out_cap)
+                        goto fail;
+                    tlen = tile_encode(rgb, ref, modes, mvs, w, h,
+                                       tx0, ty0, tw, th,
+                                       out + pos + 4,
+                                       out_cap - (pos + 4));
+                    if (tlen == 0)
+                        goto fail;
+                    write_u32le(out + pos, (uint32_t)tlen);
+                    pos += 4 + tlen;
+                }
+            }
+        } else {
+            size_t t = 0, off = 0;
+            for (ty = 0; ty < tile_rows(h); ty++) {
+                for (tx = 0; tx < tile_cols(w); tx++) {
+                    uint32_t tx0 = tx * TILE_SIZE, ty0 = ty * TILE_SIZE;
+                    uint32_t tw = w - tx0 < TILE_SIZE ? w - tx0
+                                                      : TILE_SIZE;
+                    uint32_t th = h - ty0 < TILE_SIZE ? h - ty0
+                                                      : TILE_SIZE;
+                    jobs[t].rgb = rgb;
+                    jobs[t].ref = ref;
+                    jobs[t].modes = modes;
+                    jobs[t].mvs = mvs;
+                    jobs[t].w = w;
+                    jobs[t].h = h;
+                    jobs[t].tx0 = tx0;
+                    jobs[t].ty0 = ty0;
+                    jobs[t].tw = tw;
+                    jobs[t].th = th;
+                    jobs[t].scratch = scratch + off;
+                    jobs[t].len = 0;
+                    off += 9 + (size_t)tw * th * 3;
+                    t++;
+                }
+            }
+            if (encode_tiles_threaded(jobs, ntiles) != 0) {
+                free(jobs);
+                free(scratch);
+                goto fail;
+            }
+            /* Assemble serially in tile order: length prefix plus
+             * the tile bytes, exactly as the serial loop did. */
+            for (t = 0; t < ntiles; t++) {
+                if (pos + 4 + jobs[t].len > out_cap) {
+                    free(jobs);
+                    free(scratch);
+                    goto fail;
+                }
+                write_u32le(out + pos, (uint32_t)jobs[t].len);
+                memcpy(out + pos + 4, jobs[t].scratch, jobs[t].len);
+                pos += 4 + jobs[t].len;
+            }
+            free(jobs);
+            free(scratch);
+        }
+    }
+
+    free(modes);
+    free(mvs);
+    return pos;
+
+fail:
+    free(modes);
+    free(mvs);
+    return 0;
+}
+
+int zvx_codec4_decode_frame(const uint8_t *data, size_t len,
+                            const uint8_t *ref, uint8_t *rgb,
+                            uint32_t w, uint32_t h)
+{
+    uint32_t pw, ph;
+    int predicted;
+    size_t pos = 9;
+    uint32_t bw, bh, nblocks;
+    uint8_t *modes = NULL;
+    int16_t *mvs = NULL;
+    tile_job *jobs = NULL;
+    size_t ntiles, t = 0;
+    uint32_t ty, tx;
+    int rc = -1;
+
+    if (data == NULL || rgb == NULL || !dims_valid(w, h) || len < 9)
+        return -1;
+    pw = read_u32le(data);
+    ph = read_u32le(data + 4);
+    if (pw != w || ph != h)
+        return -1;
+    predicted = (data[8] & 0x01) != 0;
+    if ((data[8] & 0xfe) != 0)
+        return -1;
+    if (predicted && ref == NULL)
+        return -1;
+
+    bw = (w + BLOCK_SIZE - 1) / BLOCK_SIZE;
+    bh = (h + BLOCK_SIZE - 1) / BLOCK_SIZE;
+    nblocks = bw * bh;
+
+    if (predicted) {
+        size_t blk;
+        modes = (uint8_t *)malloc(nblocks);
+        mvs = (int16_t *)malloc(nblocks * 2 * sizeof(int16_t));
+        if (modes == NULL || mvs == NULL)
+            goto done;
+        for (blk = 0; blk < nblocks; blk++) {
+            uint32_t zx, zy;
+            if (pos >= len)
+                goto done;
+            modes[blk] = data[pos++];
+            if (modes[blk] > 1)
+                goto done;
+            if (modes[blk] != 0) {
+                if (read_uvarint(data, len, &pos, &zx) != 0 ||
+                    read_uvarint(data, len, &pos, &zy) != 0)
+                    goto done;
+                mvs[blk * 2] = (int16_t)unzigzag(zx);
+                mvs[blk * 2 + 1] = (int16_t)unzigzag(zy);
+                if (mvs[blk * 2] < -65 || mvs[blk * 2] > 65 ||
+                    mvs[blk * 2 + 1] < -65 || mvs[blk * 2 + 1] > 65)
+                    goto done;
+            } else {
+                mvs[blk * 2] = 0;
+                mvs[blk * 2 + 1] = 0;
+            }
+        }
+    }
+
+    ntiles = (size_t)tile_cols(w) * tile_rows(h);
+    jobs = (tile_job *)malloc(ntiles * sizeof(tile_job));
+    if (jobs == NULL)
+        goto done;
+    for (ty = 0; ty < tile_rows(h); ty++) {
+        for (tx = 0; tx < tile_cols(w); tx++) {
+            uint32_t tlen;
+            if (pos + 4 > len)
+                goto done;
+            tlen = read_u32le(data + pos);
+            pos += 4;
+            if (tlen > len - pos)
+                goto done;
+            jobs[t].data = data + pos;
+            jobs[t].len = tlen;
+            jobs[t].ref = ref;
+            jobs[t].modes = modes;
+            jobs[t].mvs = mvs;
+            jobs[t].rgb = rgb;
+            jobs[t].w = w;
+            jobs[t].h = h;
+            jobs[t].tx0 = tx * TILE_SIZE;
+            jobs[t].ty0 = ty * TILE_SIZE;
+            jobs[t].tw = w - tx * TILE_SIZE < TILE_SIZE
+                             ? w - tx * TILE_SIZE
+                             : TILE_SIZE;
+            jobs[t].th = h - ty * TILE_SIZE < TILE_SIZE
+                             ? h - ty * TILE_SIZE
+                             : TILE_SIZE;
+            jobs[t].result = -1;
+            pos += tlen;
+            t++;
+        }
+    }
+    if (pos != len)
+        goto done;
+
+    rc = decode_tiles(jobs, ntiles);
+
+done:
+    free(jobs);
+    free(modes);
+    free(mvs);
+    return rc;
+}
