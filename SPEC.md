@@ -1,16 +1,16 @@
 # ZVX — Zero-loss Video eXtended
 
-## Specification v0.10 (DRAFT)
+## Specification v0.11 (DRAFT)
 
 - **Format name:** ZVX — *Zero-loss Video eXtended*
 - **File extension:** `.zvx`
 - **MIME type:** `video/x-zvx` (proposed)
 - **Magic bytes:** `ZVX1` (`0x5A 0x56 0x58 0x31`) at offset 0
 - **License:** MIT (see LICENSE)
-- **Status:** DRAFT — open questions marked with [?]. Container v5
-  and the v0.10 codec below are implemented in libzvx 0.10.0.
-  Container v1 (v0.2), v2 (v0.3), v3 (v0.4+) and v4
-  (v0.8/v0.9) files still decode; the v1 payload format is documented in the v0.2 spec
+- **Status:** DRAFT — open questions marked with [?]. Container v6
+  and the v0.11 codec below are implemented in libzvx 0.11.0.
+  Container v1 (v0.2), v2 (v0.3), v3 (v0.4+), v4
+  (v0.8/v0.9) and v5 (v0.10) files still decode; the v1 payload format is documented in the v0.2 spec
   for reference, the v2 payload in §3.3/§4.4 below. v0.5 adds
   benchmarks vs FFV1, a demo clip, release polish and the MIT
   license file (see BENCHMARKS.md). v0.6 adds multithreaded
@@ -29,6 +29,9 @@
   for 8-bit RGB (container v5, §4.5): on real camera footage
   ZVX drops from 57.74% to 47.44% of raw, beating lossless
   x264rgb (56.59%) and narrowing the FFV1 gap to 1.35x.
+  v0.11 splits the rANS contexts by channel and intra/inter
+  (24 tables per tile, container v6, §4.2): footage drops to
+  44.63% of raw and the FFV1 gap to 1.27x.
 
 ## 1. Goals
 
@@ -227,7 +230,7 @@ Pipeline per tile: **predict → residual → entropy-code**.
   with the inter predictor defined as the transform of the RGB
   motion-compensated pixel (half-pel averaging in RGB first).
 
-### 4.2 Entropy coding (implemented in v0.3, extended in v0.4, v0.8)
+### 4.2 Entropy coding (implemented in v0.3, extended in v0.4, v0.8, v0.11)
 
 - Residuals are zigzag-mapped to unsigned values 0..2*(2^bit_depth
   - 1) (0..510 at 8-bit, 0..131070 at 16-bit) and coded with
@@ -251,6 +254,21 @@ Pipeline per tile: **predict → residual → entropy-code**.
   decoded pixels. Smooth areas (small residuals) and textured
   areas (large residuals) get separate models, which is where
   most of the v0.8 gain comes from on real footage.
+- **24 contexts (v0.11, 8-bit RGB only):** the four activity
+  tables are split by channel and by intra/inter prediction
+  mode, for 24 per-tile tables:
+  `ctx = band*6 + inter*3 + ch`, where band is the v0.8
+  activity band and ch is the channel index in the tile's
+  domain (R/G/B or Y/Co/Cg). Channel and mode are known to
+  the decoder before each symbol, so nothing extra is
+  signalled. Measured on the exact encoder residuals (table
+  overhead included): footage -5.9%, ball -37% and pan -32%
+  of coded tile bytes vs the shared 4-table model. Finer
+  activity bands (8) and previous-residual-magnitude contexts
+  were measured and rejected — their table overhead (4 bytes
+  per distinct symbol per context) ate the entropy gain,
+  which also makes compressing the tables themselves the
+  obvious next step.
 - **Raw fallback:** if the coded form is larger than the raw pixels,
   the tile is stored raw instead. A tile therefore never grows
   beyond raw size + 9 bytes. Pure noise hits this fallback. A tile
@@ -302,6 +320,8 @@ u32 tile_w, u32 tile_h, u8 tile_flags, then pixel data
   bit 1 (0x02): 1 = the tile's residuals are in the YCoCg-R
   domain (§4.5), 0 = RGB. Raw tiles (bit 0) always store
   packed RGB24 regardless.
+- Tile payload (v6, 8-bit RGB only): as v5, except the coded
+  form carries 24 tables (ctx 0..23, §4.2) instead of four.
 - v0.4 supports RGB 8/10/12/16-bit, with or without alpha; YCbCr
   is still rejected by the encoder.
 
@@ -396,10 +416,14 @@ u32 tile_w, u32 tile_h, u8 tile_flags, then pixel data
     57.74% -> 47.44% of raw (-17.9%); now beats lossless
     x264rgb on real footage (0.84x), FFV1 gap 1.64x -> 1.35x.
     Done (libzvx 0.10.0).
-11. **v0.11** — Next incremental release; scope set by the next
-    cycle run (candidates: richer context model, closing the
-    remaining speed/size gap vs FFV1 on real footage; §9 open
-    questions).
+11. **v0.11** — 24-context rANS (activity x channel x
+    intra/inter, §4.2) for 8-bit RGB, container v6. Footage
+    47.44% -> 44.63% of raw (-5.9%), ball -29%, pan -13%;
+    FFV1 gap 1.35x -> 1.27x. Done (libzvx 0.11.0).
+12. **v0.12** — Next incremental release; scope set by the next
+    cycle run (candidates: compressed frequency tables,
+    closing the remaining speed/size gap vs FFV1 on real
+    footage; §9 open questions).
 
 ## 9. Open questions [?]
 
@@ -411,4 +435,7 @@ u32 tile_w, u32 tile_h, u8 tile_flags, then pixel data
   is 4 activity tables, thresholds 8/32/128, 12-bit rANS;
   a 12-context activity x direction model was tested and did
   NOT beat it — an early prototype number for it was a bug
-  that dropped the two highest-activity contexts.)
+  that dropped the two highest-activity contexts. Extended in
+  v0.11: the 4 bands split by channel and intra/inter (24
+  contexts) DO beat it; finer bands and previous-residual
+  contexts do not, because of table overhead.)

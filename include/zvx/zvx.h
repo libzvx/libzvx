@@ -11,16 +11,16 @@ extern "C" {
 #endif
 
 #define ZVX_VERSION_MAJOR 0
-#define ZVX_VERSION_MINOR 10
+#define ZVX_VERSION_MINOR 11
 #define ZVX_VERSION_PATCH 0
 
 /* Magic bytes at the start of every .zvx file: "ZVX1" */
 #define ZVX_MAGIC "ZVX1"
 #define ZVX_MAGIC_LEN 4
 
-/* Container version written in the file header (v5 for 8-bit RGB,
+/* Container version written in the file header (v6 for 8-bit RGB,
  * v3 when the stream needs HDR or alpha). */
-#define ZVX_CONTAINER_VERSION 5
+#define ZVX_CONTAINER_VERSION 6
 
 /* Error codes (0 = ok, negative = error). */
 #define ZVX_OK 0
@@ -78,10 +78,10 @@ typedef struct {
 typedef struct zvx_encoder zvx_encoder;
 typedef struct zvx_decoder zvx_decoder;
 
-/* Library version as "0.10.0". */
+/* Library version as "0.11.0". */
 const char *zvx_version_string(void);
 
-/* --- Encoder (v0.10: per-tile YCoCg-R selection) --- */
+/* --- Encoder (v0.11: 24-context rANS) --- */
 zvx_encoder *zvx_encoder_create(const zvx_video_info *video,
                                 const zvx_audio_info *audio);
 void zvx_encoder_destroy(zvx_encoder *enc);
@@ -91,9 +91,9 @@ size_t zvx_encode_frame_max_size(const zvx_video_info *video);
  * Predicted frame: motion-compensated against the previous frame.
  * The first frame, or one encoded without a previous frame, is
  * automatically a keyframe. RGB only, 8/10/12/16-bit, with or
- * without alpha; YCbCr is still rejected in v0.10. 8-bit RGB
- * without alpha uses the v5 codec (per-tile RGB/YCoCg-R
- * selection + MED + context rANS); HDR or alpha still use the
+ * without alpha; YCbCr is still rejected. 8-bit RGB without
+ * alpha uses the v6 codec (per-tile RGB/YCoCg-R selection +
+ * MED + 24-context rANS); HDR or alpha still use the
  * v3 codec. */
 int zvx_encode_frame(zvx_encoder *enc, const zvx_frame *frame,
                      uint8_t *out, size_t out_cap, size_t *out_len);
@@ -104,10 +104,10 @@ int zvx_encode_keyframe(zvx_encoder *enc, const zvx_frame *frame,
 /* --- Decoder --- */
 zvx_decoder *zvx_decoder_create(void);
 void zvx_decoder_destroy(zvx_decoder *dec);
-/* Container version of the files this decoder reads: 5
- * (current, v0.10 8-bit RGB), 4 (v0.8/v0.9 files), 3 (v0.4+
- * HDR/alpha files), 2 (v0.3 files) or 1 (v0.2 files,
- * single-tile Rice format). Defaults to 5. */
+/* Container version of the files this decoder reads: 6
+ * (current, v0.11 8-bit RGB), 5 (v0.10 files), 4 (v0.8/v0.9
+ * files), 3 (v0.4+ HDR/alpha files), 2 (v0.3 files) or 1
+ * (v0.2 files, single-tile Rice format). Defaults to 6. */
 void zvx_decoder_set_container_version(zvx_decoder *dec, int version);
 /* Decode one coded frame payload into frame. frame must have width,
  * height and planes[0..2] allocated (stride = width samples);
@@ -128,7 +128,7 @@ int zvx_write_frame_header(FILE *f, uint8_t type, uint32_t frame_no,
                            uint32_t payload_len);
 /* Read the file header + stream descriptors. audio is filled only
  * when *has_audio comes back 1. *version reports the container
- * version (1, 2, 3 or 4). */
+ * version (1..6). */
 int zvx_read_header_ex(FILE *f, zvx_video_info *video,
                        zvx_audio_info *audio, int *has_audio,
                        int *version);

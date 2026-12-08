@@ -9,17 +9,17 @@ encode and decode, and a complete container (video + audio + chapters
 - **Magic bytes:** `ZVX1`
 - **License:** MIT (see [LICENSE](LICENSE))
 - **Language:** C11, no dependencies
-- **Status:** v0.10 — working codec with inter prediction,
-  context-adaptive rANS entropy coding, per-tile reversible
-  YCoCg-R colour-transform selection, tiled multithreaded
-  encode and decode, seek index, chapters, HDR bit depths
-  (10/12/16-bit) and alpha, plus measured benchmarks against
-  FFV1 and lossless x264rgb on synthetic clips and real camera
-  footage, and a demo clip. Encode → decode round-trips are
-  bit-exact, verified by tests. Honest headline: ZVX wins big
-  on smooth synthetic content and now beats lossless x264rgb
-  on real camera footage, but still loses to FFV1 there — see
-  v0.10 results below.
+- **Status:** v0.11 — working codec with inter prediction,
+  24-context rANS entropy coding, per-tile reversible YCoCg-R
+  colour-transform selection, tiled multithreaded encode and
+  decode, seek index, chapters, HDR bit depths (10/12/16-bit)
+  and alpha, plus measured benchmarks against FFV1 and lossless
+  x264rgb on synthetic clips and real camera footage, and a
+  demo clip. Encode → decode round-trips are bit-exact,
+  verified by tests. Honest headline: ZVX wins big on smooth
+  synthetic content and beats lossless x264rgb on real camera
+  footage, but still loses to FFV1 there — see v0.11 results
+  below.
 
 ## What is ZVX?
 
@@ -33,8 +33,8 @@ formats (FFV1, HuffYUV, H.264/AV1 lossless) by combining:
 2. **Efficient entropy coding** — rANS since v0.3
    (near-arithmetic-coding ratio at near-Huffman speed), with a
    per-tile frequency table; since v0.8 the rANS coding is
-   context-adaptive: four per-tile tables selected by the local
-   gradient activity of each symbol.
+   context-adaptive, and since v0.11 each tile carries 24
+   tables: local gradient activity x channel x intra/inter.
 3. **Tiles** — frames split into independent 512x512 tiles for real
    multithreaded encode and decode, smooth even at 4K (decode
    since v0.3, encode since v0.6).
@@ -213,6 +213,42 @@ decode time; both remain far faster than x264rgb there
 The demo clip's tiles pick RGB, so it re-encodes to the same
 128,468 bytes (container v5). All decodes verified bit-exact.
 
+## v0.11 results
+
+Richer rANS context model: the four activity-band tables that
+v0.8–v0.10 shared across all channels and both prediction
+modes are now split by channel and by intra/inter — 24
+contexts per tile (`ctx = band*6 + inter*3 + ch`, container
+v6; HDR and alpha stay on v3, and v1–v5 files still decode
+bit-exact). Channel and mode are known to the decoder before
+each symbol, so the split costs no signalling, only bigger
+per-tile tables. The model was chosen by measuring the exact
+encoder residuals: channel split alone -2.1% and mode split
+alone -3.1% on footage, together -5.9%; finer activity bands
+and previous-residual contexts were measured and rejected
+(their table overhead ate the entropy gain). Measured the
+same way as v0.10 (median of 3, full method and numbers in
+[BENCHMARKS.md](BENCHMARKS.md)):
+
+| Clip | ZVX v0.10 → v0.11 | FFV1 | x264rgb lossless |
+|------|--------------------|------|------------------|
+| footage 1280x720x30 | 47.44% → **44.63% of raw (-5.9%)** | 35.23% | 56.59% |
+| ball 320x240x60 | 1.86% → **1.31% (-29%)** | 15.13% | 1.04% |
+| pan 1280x720x30 | 0.64% → **0.56% (-13%)** | 7.60% | 4.57% |
+| noise 320x240x30 | 100.42% → **100.42%** | 110.96% | 100.29% |
+
+On real footage the FFV1 gap narrowed from 1.35x to **1.27x**
+and ZVX is now 0.79x the size of lossless x264rgb there —
+FFV1 is still ahead, and still the honest number to quote.
+The synthetic wins are large because inter residuals there
+are near-zero and were previously modelled together with
+intra residuals. The cost is speed: footage encode 7.40 s →
+8.54 s and decode 3.57 s → 4.56 s on this VM (FFV1 also ran
+~10% slower in the same bench run, so part of that is host
+load; the rest is 24 tables per tile). The demo clip
+re-encodes to 89,943 bytes (was 128,468, -30%, container
+v6). All decodes verified bit-exact.
+
 ## Benchmarks
 
 Measured against FFV1 and lossless x264rgb (via ffmpeg) on
@@ -249,9 +285,9 @@ ctest --test-dir build
 Or with plain GCC:
 
 ```sh
-gcc -std=c11 -O2 -Wall -Wextra -Iinclude -o build/zvxenc tools/zvxenc.c src/zvx.c src/codec.c
-gcc -std=c11 -O2 -Wall -Wextra -Iinclude -o build/zvxdec tools/zvxdec.c src/zvx.c src/codec.c
-gcc -std=c11 -O2 -Wall -Wextra -Iinclude -o build/zvxinfo tools/zvxinfo.c src/zvx.c src/codec.c
+gcc -std=c11 -O2 -Wall -Wextra -Iinclude -o build/zvxenc tools/zvxenc.c src/*.c -lm -lpthread
+gcc -std=c11 -O2 -Wall -Wextra -Iinclude -o build/zvxdec tools/zvxdec.c src/*.c -lm -lpthread
+gcc -std=c11 -O2 -Wall -Wextra -Iinclude -o build/zvxinfo tools/zvxinfo.c src/*.c -lm -lpthread
 ```
 
 ## Tools
@@ -300,7 +336,9 @@ zvxdec --seek 7 -o frame7.raw clip.zvx
    (byte-identical output to v0.8; see v0.9 results above) (done)
 10. **v0.10** — per-tile reversible YCoCg-R colour-transform
     selection, container v5 (done)
-11. **v0.11** — next incremental release (scope set by the next
+11. **v0.11** — 24-context rANS (activity x channel x
+    intra/inter), container v6 (done)
+12. **v0.12** — next incremental release (scope set by the next
     cycle run; candidates in SPEC §9)
 
 ## Contributing
