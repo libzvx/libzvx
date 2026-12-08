@@ -9,8 +9,9 @@ encode and decode, and a complete container (video + audio + chapters
 - **Magic bytes:** `ZVX1`
 - **License:** MIT (see [LICENSE](LICENSE))
 - **Language:** C11, no dependencies
-- **Status:** v0.11 — working codec with inter prediction,
-  24-context rANS entropy coding, per-tile reversible YCoCg-R
+- **Status:** v0.12 — working codec with inter prediction,
+  24-context rANS entropy coding with compressed frequency
+  tables, per-tile reversible YCoCg-R
   colour-transform selection, tiled multithreaded encode and
   decode, seek index, chapters, HDR bit depths (10/12/16-bit)
   and alpha, plus measured benchmarks against FFV1 and lossless
@@ -18,7 +19,7 @@ encode and decode, and a complete container (video + audio + chapters
   demo clip. Encode → decode round-trips are bit-exact,
   verified by tests. Honest headline: ZVX wins big on smooth
   synthetic content and beats lossless x264rgb on real camera
-  footage, but still loses to FFV1 there — see v0.11 results
+  footage, but still loses to FFV1 there — see v0.12 results
   below.
 
 ## What is ZVX?
@@ -35,6 +36,8 @@ formats (FFV1, HuffYUV, H.264/AV1 lossless) by combining:
    per-tile frequency table; since v0.8 the rANS coding is
    context-adaptive, and since v0.11 each tile carries 24
    tables: local gradient activity x channel x intra/inter.
+   Since v0.12 those tables are Exp-Golomb bit-packed instead
+   of fixed 4-byte entries.
 3. **Tiles** — frames split into independent 512x512 tiles for real
    multithreaded encode and decode, smooth even at 4K (decode
    since v0.3, encode since v0.6).
@@ -249,6 +252,38 @@ load; the rest is 24 tables per tile). The demo clip
 re-encodes to 89,943 bytes (was 128,468, -30%, container
 v6). All decodes verified bit-exact.
 
+## v0.12 results
+
+Compressed frequency tables: prediction, contexts, transform
+selection and the rANS stream are unchanged from v0.11 — only
+how each tile stores its 24 frequency tables changed
+(container v7; HDR and alpha stay on v3, and v1–v6 files
+still decode bit-exact). v0.11 stored a u16 count plus
+`(u16 symbol, u16 freq)` per entry — 4 bytes, mostly zeros:
+on the footage clip the tables were 1.37 MB of the 37.0 MB
+file, 85% of symbol gaps were 0 (consecutive symbols) and a
+third of frequencies were 1. v0.12 stores a uvarint count
+plus the entries bit-packed as Exp-Golomb codes of
+`(gap, freq - 1)`. Measured on the exact v0.11 tables first:
+delta+varint would give 0.71 MB, a bitmap 0.90 MB,
+Exp-Golomb 0.33 MB. Same bench as v0.11 (median of 3, full
+method and numbers in [BENCHMARKS.md](BENCHMARKS.md)):
+
+| Clip | ZVX v0.11 → v0.12 | FFV1 | x264rgb lossless |
+|------|--------------------|------|------------------|
+| footage 1280x720x30 | 44.63% → **43.37% of raw (-2.8%)** | 35.23% | 56.59% |
+| ball 320x240x60 | 1.31% → **1.17% (-11%)** | 15.13% | 1.04% |
+| pan 1280x720x30 | 0.56% → **0.54% (-3.0%)** | 7.60% | 4.57% |
+| noise 320x240x30 | 100.42% → **100.42%** | 110.96% | 100.29% |
+
+On real footage the FFV1 gap narrowed from 1.27x to **1.23x**
+and ZVX is now 0.77x the size of lossless x264rgb there —
+FFV1 is still ahead, and still the honest number to quote.
+Speed is unchanged within noise (footage encode 8.54 s →
+8.55 s, decode 4.56 s → 4.61 s on this VM). The demo clip
+re-encodes to 79,152 bytes (was 89,943, -12%, container v7).
+All decodes verified bit-exact.
+
 ## Benchmarks
 
 Measured against FFV1 and lossless x264rgb (via ffmpeg) on
@@ -338,7 +373,9 @@ zvxdec --seek 7 -o frame7.raw clip.zvx
     selection, container v5 (done)
 11. **v0.11** — 24-context rANS (activity x channel x
     intra/inter), container v6 (done)
-12. **v0.12** — next incremental release (scope set by the next
+12. **v0.12** — compressed frequency tables (Exp-Golomb
+    bit-packed), container v7 (done)
+13. **v0.13** — next incremental release (scope set by the next
     cycle run; candidates in SPEC §9)
 
 ## Contributing

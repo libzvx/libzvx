@@ -1,16 +1,16 @@
 # ZVX — Zero-loss Video eXtended
 
-## Specification v0.11 (DRAFT)
+## Specification v0.12 (DRAFT)
 
 - **Format name:** ZVX — *Zero-loss Video eXtended*
 - **File extension:** `.zvx`
 - **MIME type:** `video/x-zvx` (proposed)
 - **Magic bytes:** `ZVX1` (`0x5A 0x56 0x58 0x31`) at offset 0
 - **License:** MIT (see LICENSE)
-- **Status:** DRAFT — open questions marked with [?]. Container v6
-  and the v0.11 codec below are implemented in libzvx 0.11.0.
+- **Status:** DRAFT — open questions marked with [?]. Container v7
+  and the v0.12 codec below are implemented in libzvx 0.12.0.
   Container v1 (v0.2), v2 (v0.3), v3 (v0.4+), v4
-  (v0.8/v0.9) and v5 (v0.10) files still decode; the v1 payload format is documented in the v0.2 spec
+  (v0.8/v0.9), v5 (v0.10) and v6 (v0.11) files still decode; the v1 payload format is documented in the v0.2 spec
   for reference, the v2 payload in §3.3/§4.4 below. v0.5 adds
   benchmarks vs FFV1, a demo clip, release polish and the MIT
   license file (see BENCHMARKS.md). v0.6 adds multithreaded
@@ -31,7 +31,10 @@
   x264rgb (56.59%) and narrowing the FFV1 gap to 1.35x.
   v0.11 splits the rANS contexts by channel and intra/inter
   (24 tables per tile, container v6, §4.2): footage drops to
-  44.63% of raw and the FFV1 gap to 1.27x.
+  44.63% of raw and the FFV1 gap to 1.27x. v0.12 compresses
+  the frequency tables themselves (Exp-Golomb bit-packed
+  entries, container v7, §4.2/§4.4): footage drops to 43.37%
+  of raw and the FFV1 gap to 1.23x.
 
 ## 1. Goals
 
@@ -75,7 +78,7 @@ and v0.3 files end after the last frame (no trailer).
 | Field | Size | Value |
 |---|---|---|
 | magic | 4 bytes | `ZVX1` |
-| version | 1 byte | `4` (8-bit RGB files written by v0.8; `3` for HDR or alpha, `2` for v0.3 files, `1` for v0.2 files) |
+| version | 1 byte | `7` (8-bit RGB files written by v0.12; `6` v0.11, `5` v0.10, `4` v0.8/v0.9, `3` for HDR or alpha, `2` for v0.3 files, `1` for v0.2 files) |
 | flags | 1 byte | bit 0: has audio, bit 1: has alpha, bit 2: has index |
 | header size | 2 bytes | `8` |
 
@@ -116,6 +119,12 @@ Each frame starts with a 12-byte header:
 | payload_len | u32 |
 | reserved | u16 (0) |
 
+- Video payload (v7, container version 7): as v6, except each
+  tile's 24 frequency tables are Exp-Golomb bit-packed (§4.2).
+  Always 8-bit RGB; HDR and alpha still use v3.
+- Video payload (v6, container version 6): as v5, except each
+  coded tile carries 24 per-context frequency tables
+  (activity x channel x intra/inter, §4.2) instead of four.
 - Video payload (v5, container version 5): the same 9-byte
   payload header, motion data and four-table tiles as v4, plus
   per-tile colour-transform selection (§4.5): tile_flags bit 1
@@ -230,7 +239,7 @@ Pipeline per tile: **predict → residual → entropy-code**.
   with the inter predictor defined as the transform of the RGB
   motion-compensated pixel (half-pel averaging in RGB first).
 
-### 4.2 Entropy coding (implemented in v0.3, extended in v0.4, v0.8, v0.11)
+### 4.2 Entropy coding (implemented in v0.3, extended in v0.4, v0.8, v0.11, v0.12)
 
 - Residuals are zigzag-mapped to unsigned values 0..2*(2^bit_depth
   - 1) (0..510 at 8-bit, 0..131070 at 16-bit) and coded with
@@ -269,6 +278,22 @@ Pipeline per tile: **predict → residual → entropy-code**.
   per distinct symbol per context) ate the entropy gain,
   which also makes compressing the tables themselves the
   obvious next step.
+- **Compressed frequency tables (v0.12, 8-bit RGB only):**
+  each of the 24 tables is stored as a uvarint entry count
+  followed by the entries bit-packed MSB-first (byte-aligned
+  per context, final byte zero-padded): for each entry in
+  increasing symbol order, an order-0 Exp-Golomb code of the
+  symbol gap (`sym - prev_sym - 1`, prev starts at -1) and an
+  Exp-Golomb code of `freq - 1`. Exp-Golomb order 0 writes
+  value v as `floor(log2(v+1))` zero bits followed by `v+1`
+  in binary, so v = 0 costs 1 bit — the common case for both
+  fields (85% of gaps are 0 on real footage, a third of
+  frequencies are 1). An empty context is a single zero count
+  byte. On the bench footage the tables shrink from 1.37 MB
+  to ~0.33 MB; delta+varint (0.71 MB) and bitmap+varint
+  (0.90 MB) were measured on the same tables and rejected.
+  Prediction, contexts and the rANS stream are unchanged
+  from v0.11.
 - **Raw fallback:** if the coded form is larger than the raw pixels,
   the tile is stored raw instead. A tile therefore never grows
   beyond raw size + 9 bytes. Pure noise hits this fallback. A tile
@@ -321,7 +346,12 @@ u32 tile_w, u32 tile_h, u8 tile_flags, then pixel data
   domain (§4.5), 0 = RGB. Raw tiles (bit 0) always store
   packed RGB24 regardless.
 - Tile payload (v6, 8-bit RGB only): as v5, except the coded
-  form carries 24 tables (ctx 0..23, §4.2) instead of four.
+  form carries 24 tables (ctx 0..23, §4.2) instead of four,
+  each stored as `u16 table_count` plus `(u16 symbol, u16
+  freq)` pairs.
+- Tile payload (v7, 8-bit RGB only): as v6, except each of
+  the 24 tables is stored compressed (§4.2): uvarint count
+  plus Exp-Golomb bit-packed `(gap, freq - 1)` entries.
 - v0.4 supports RGB 8/10/12/16-bit, with or without alpha; YCbCr
   is still rejected by the encoder.
 
@@ -420,10 +450,15 @@ u32 tile_w, u32 tile_h, u8 tile_flags, then pixel data
     intra/inter, §4.2) for 8-bit RGB, container v6. Footage
     47.44% -> 44.63% of raw (-5.9%), ball -29%, pan -13%;
     FFV1 gap 1.35x -> 1.27x. Done (libzvx 0.11.0).
-12. **v0.12** — Next incremental release; scope set by the next
-    cycle run (candidates: compressed frequency tables,
-    closing the remaining speed/size gap vs FFV1 on real
-    footage; §9 open questions).
+12. **v0.12** — Compressed frequency tables (Exp-Golomb
+    bit-packed `(gap, freq - 1)` entries, §4.2) for 8-bit
+    RGB, container v7. Footage 44.63% -> 43.37% of raw
+    (-2.8%), ball -11%, pan -3.0%, noise unchanged; FFV1 gap
+    1.27x -> 1.23x. Done (libzvx 0.12.0).
+13. **v0.13** — Next incremental release; scope set by the next
+    cycle run (candidates: richer contexts now that tables
+    are cheap, closing the remaining speed/size gap vs FFV1
+    on real footage; §9 open questions).
 
 ## 9. Open questions [?]
 
@@ -438,4 +473,6 @@ u32 tile_w, u32 tile_h, u8 tile_flags, then pixel data
   that dropped the two highest-activity contexts. Extended in
   v0.11: the 4 bands split by channel and intra/inter (24
   contexts) DO beat it; finer bands and previous-residual
-  contexts do not, because of table overhead.)
+  contexts do not, because of table overhead. v0.12 shrinks
+  that overhead ~4x by bit-packing the tables, so the richer
+  contexts are worth re-measuring.)
