@@ -9,18 +9,17 @@ encode and decode, and a complete container (video + audio + chapters
 - **Magic bytes:** `ZVX1`
 - **License:** MIT (see [LICENSE](LICENSE))
 - **Language:** C11, no dependencies
-- **Status:** v0.9 — working codec with inter prediction,
-  context-adaptive rANS entropy coding, tiled multithreaded
+- **Status:** v0.10 — working codec with inter prediction,
+  context-adaptive rANS entropy coding, per-tile reversible
+  YCoCg-R colour-transform selection, tiled multithreaded
   encode and decode, seek index, chapters, HDR bit depths
   (10/12/16-bit) and alpha, plus measured benchmarks against
   FFV1 and lossless x264rgb on synthetic clips and real camera
   footage, and a demo clip. Encode → decode round-trips are
-  bit-exact, verified by tests. v0.9 speeds up encode and
-  decode with no bitstream change (see v0.9 results below).
-  Honest headline: ZVX wins big
-  on smooth synthetic content and now essentially ties lossless
-  x264rgb on real camera footage, but still loses to FFV1
-  there — see v0.8 results below.
+  bit-exact, verified by tests. Honest headline: ZVX wins big
+  on smooth synthetic content and now beats lossless x264rgb
+  on real camera footage, but still loses to FFV1 there — see
+  v0.10 results below.
 
 ## What is ZVX?
 
@@ -181,6 +180,39 @@ decode is now closer (3.06 s vs 2.10 s) — the remaining gap is
 the next work. The demo clip re-encodes byte-identical
 (128,468 bytes). All decodes verified bit-exact.
 
+## v0.10 results
+
+Per-tile colour-transform selection: each 512x512 tile of an
+8-bit RGB frame is now coded in whichever domain a sampled
+residual-entropy gate estimates smaller — plain RGB (as in
+v0.8/v0.9) or the reversible YCoCg-R transform, which
+decorrelates the colour channels (container v5; HDR and alpha
+stay on v3, and v1–v4 files still decode bit-exact). Motion
+compensation is defined in RGB (half-pel averaging first); a
+YCoCg tile's predictor is the transform of that pixel. Only
+the winning domain's full residual pass runs, so encode stays
+fast. Measured the same way as v0.9 (median of 3, full method
+and numbers in [BENCHMARKS.md](BENCHMARKS.md)):
+
+| Clip | ZVX v0.9 → v0.10 | FFV1 | x264rgb lossless |
+|------|-------------------|------|------------------|
+| footage 1280x720x30 | 57.74% → **47.44% of raw (-17.9%)** | 35.23% | 56.59% |
+| ball 320x240x60 | 1.87% → **1.86%** | 15.13% | 1.04% |
+| pan 1280x720x30 | 0.64% → **0.64%** | 7.60% | 4.57% |
+| noise 320x240x30 | 100.42% → **100.42%** | 110.96% | 100.29% |
+
+On real footage ZVX now **beats lossless x264rgb** (0.84x its
+size, was 1.02x) and the gap to FFV1 narrowed from 1.64x to
+**1.35x** — still a loss, and still the honest number to
+quote. Synthetic clips are unchanged in size (their tiles
+mostly keep picking RGB) and slightly faster. Speed on
+footage: encode 7.27 s → 7.40 s, decode 3.06 s → 3.57 s vs
+v0.9 — the -17.9% size win costs about 2% encode and 17%
+decode time; both remain far faster than x264rgb there
+(11.24 s / 6.63 s) and slower than FFV1 (2.27 s / 2.34 s).
+The demo clip's tiles pick RGB, so it re-encodes to the same
+128,468 bytes (container v5). All decodes verified bit-exact.
+
 ## Benchmarks
 
 Measured against FFV1 and lossless x264rgb (via ffmpeg) on
@@ -266,7 +298,9 @@ zvxdec --seek 7 -o frame7.raw clip.zvx
    tried and rejected (done)
 9. **v0.9** — faster encode/decode, bitstream unchanged
    (byte-identical output to v0.8; see v0.9 results above) (done)
-10. **v0.10** — next incremental release (scope set by the next
+10. **v0.10** — per-tile reversible YCoCg-R colour-transform
+    selection, container v5 (done)
+11. **v0.11** — next incremental release (scope set by the next
     cycle run; candidates in SPEC §9)
 
 ## Contributing

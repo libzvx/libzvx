@@ -1,16 +1,16 @@
 # ZVX — Zero-loss Video eXtended
 
-## Specification v0.9 (DRAFT)
+## Specification v0.10 (DRAFT)
 
 - **Format name:** ZVX — *Zero-loss Video eXtended*
 - **File extension:** `.zvx`
 - **MIME type:** `video/x-zvx` (proposed)
 - **Magic bytes:** `ZVX1` (`0x5A 0x56 0x58 0x31`) at offset 0
 - **License:** MIT (see LICENSE)
-- **Status:** DRAFT — open questions marked with [?]. Container v4
-  and the v0.8 codec below are implemented in libzvx 0.9.0.
-  Container v1 (v0.2), v2 (v0.3) and v3 (v0.4+) files still
-  decode; the v1 payload format is documented in the v0.2 spec
+- **Status:** DRAFT — open questions marked with [?]. Container v5
+  and the v0.10 codec below are implemented in libzvx 0.10.0.
+  Container v1 (v0.2), v2 (v0.3), v3 (v0.4+) and v4
+  (v0.8/v0.9) files still decode; the v1 payload format is documented in the v0.2 spec
   for reference, the v2 payload in §3.3/§4.4 below. v0.5 adds
   benchmarks vs FFV1, a demo clip, release polish and the MIT
   license file (see BENCHMARKS.md). v0.6 adds multithreaded
@@ -24,7 +24,11 @@
   per-tile frequency tables selected by local activity) with the
   MED predictor kept — see §4.2 and the GAP experiment note in
   §4.1. v0.9 changes no codec: faster encode/decode with a
-  byte-identical bitstream (see README, v0.9 results).
+  byte-identical bitstream (see README, v0.9 results). v0.10
+  adds per-tile reversible YCoCg-R colour-transform selection
+  for 8-bit RGB (container v5, §4.5): on real camera footage
+  ZVX drops from 57.74% to 47.44% of raw, beating lossless
+  x264rgb (56.59%) and narrowing the FFV1 gap to 1.35x.
 
 ## 1. Goals
 
@@ -109,6 +113,11 @@ Each frame starts with a 12-byte header:
 | payload_len | u32 |
 | reserved | u16 (0) |
 
+- Video payload (v5, container version 5): the same 9-byte
+  payload header, motion data and four-table tiles as v4, plus
+  per-tile colour-transform selection (§4.5): tile_flags bit 1
+  marks a YCoCg-R tile. Always 8-bit RGB; HDR and alpha still
+  use v3.
 - Video payload (v4, container version 4): the same 9-byte
   payload header as v2 (u32 width, u32 height, u8 flags), then
   motion data and tiles as in v2; each coded tile carries four
@@ -211,8 +220,12 @@ Pipeline per tile: **predict → residual → entropy-code**.
   Because the codec is lossless, the encoder's reference frame
   is exactly what the decoder reconstructs — no drift.
 - **Residual:** the difference between the pixel and its prediction.
-  For lossless coding there is no transform/quantization step — the
-  residual is coded directly (like FFV1 and JPEG-LS).
+  There is no quantization step — the residual is coded directly
+  (like FFV1 and JPEG-LS). Since v0.10 an 8-bit RGB tile may
+  first pass through the reversible YCoCg-R colour transform
+  (§4.5); prediction and residuals then run in that domain,
+  with the inter predictor defined as the transform of the RGB
+  motion-compensated pixel (half-pel averaging in RGB first).
 
 ### 4.2 Entropy coding (implemented in v0.3, extended in v0.4, v0.8)
 
@@ -285,8 +298,39 @@ u32 tile_w, u32 tile_h, u8 tile_flags, then pixel data
   motion data are the same as v2.
 - Tile payload (v2): the same, except the table entries are
   `(u16 symbol, u16 freq)` and raw samples are packed RGB24 bytes.
+- Tile payload (v5, 8-bit RGB only): as v4, plus tile_flags
+  bit 1 (0x02): 1 = the tile's residuals are in the YCoCg-R
+  domain (§4.5), 0 = RGB. Raw tiles (bit 0) always store
+  packed RGB24 regardless.
 - v0.4 supports RGB 8/10/12/16-bit, with or without alpha; YCbCr
   is still rejected by the encoder.
+
+### 4.5 Colour transform (implemented in v0.10, 8-bit RGB)
+
+- Each tile is coded in RGB or in the reversible **YCoCg-R**
+  transform (Malvar & Sullivan), whichever the encoder
+  estimates smaller; tile_flags bit 1 records the choice, so
+  the decoder never needs the estimator. Forward:
+  `Co = R-B; t = B + floor(Co/2); Cg = G-t; Y = t + floor(Cg/2)`.
+  Inverse: `t = Y - floor(Cg/2); G = Cg+t; B = t - floor(Co/2);
+  R = B+Co`. Ranges: Y 0..255, Co/Cg -255..255, so YCoCg
+  residuals span -255..255 (Y) and -510..510 (Co/Cg) — 1021
+  zigzag symbols instead of RGB's 511. Forward + inverse is
+  exact on every RGB triple (brute-force tested).
+- Prediction in a YCoCg tile: MED intra prediction on the
+  transformed neighbours (missing neighbours are 0, as in RGB);
+  inter prediction is the YCoCg-R transform of the RGB
+  motion-compensated pixel — half-pel averaging happens in
+  RGB, then the transform is applied. Context activity is
+  computed from the transformed neighbours with the same
+  thresholds. Motion search and intra/inter mode decisions
+  stay in the RGB domain.
+- Encoder selection (not part of the bitstream): a sampled
+  gate estimates each domain's coded size from residuals at
+  ~1/8 of the tile's pixels (one histogram per domain) and
+  only the winner's full residual pass runs; small tiles
+  (<= 8192 pixels) are evaluated exactly in both domains.
+  The gate can only affect size, never correctness.
 
 ## 5. Audio
 
@@ -347,10 +391,15 @@ u32 tile_w, u32 tile_h, u8 tile_flags, then pixel data
    step. Bitstream byte-identical to v0.8 on every clip.
    Footage encode 10.02 s -> 7.27 s, decode 3.55 s -> 3.06 s;
    pan encode 10.05 s -> 3.46 s. Done (libzvx 0.9.0).
-10. **v0.10** — Next incremental release; scope set by the next
-    cycle run (candidates: richer context model — e.g. more
-    activity bands or directional contexts, now that the
-    4-context model works; §9 open questions).
+10. **v0.10** — Per-tile reversible YCoCg-R colour-transform
+    selection for 8-bit RGB, container v5 (§4.5). Footage
+    57.74% -> 47.44% of raw (-17.9%); now beats lossless
+    x264rgb on real footage (0.84x), FFV1 gap 1.64x -> 1.35x.
+    Done (libzvx 0.10.0).
+11. **v0.11** — Next incremental release; scope set by the next
+    cycle run (candidates: richer context model, closing the
+    remaining speed/size gap vs FFV1 on real footage; §9 open
+    questions).
 
 ## 9. Open questions [?]
 

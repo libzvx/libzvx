@@ -6,7 +6,7 @@
  * context-adaptive), intra round-trips, inter (predicted)
  * sequences, keyframe-only mode, error paths, decoding of v0.2
  * (container v1) and v0.3 (container v2) payloads, HDR bit depths
- * (10/12/16-bit), alpha, and container v2/v3/v4 I/O.
+ * (10/12/16-bit), alpha, and container v2/v3/v4/v5 I/O.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -497,9 +497,9 @@ static void test_inter_sequence(void)
         CHECK(0, "inter sequence setup");
         return;
     }
-    /* The 8-bit frames below are v4 payloads; the decoder must be
+    /* The 8-bit frames below are v5 payloads; the decoder must be
      * told (in real use the version comes from the file header). */
-    zvx_decoder_set_container_version(dec, 4);
+    zvx_decoder_set_container_version(dec, 5);
     r = (uint16_t *)malloc(n * sizeof(uint16_t));
     g = (uint16_t *)malloc(n * sizeof(uint16_t));
     b = (uint16_t *)malloc(n * sizeof(uint16_t));
@@ -611,7 +611,7 @@ static void test_predicted_without_ref(void)
     vi.transfer = ZVX_TRANSFER_SDR;
     enc = zvx_encoder_create(&vi, NULL);
     dec = zvx_decoder_create();
-    zvx_decoder_set_container_version(dec, 4);
+    zvx_decoder_set_container_version(dec, 5);
     r = (uint16_t *)malloc(n * sizeof(uint16_t));
     g = (uint16_t *)malloc(n * sizeof(uint16_t));
     b = (uint16_t *)malloc(n * sizeof(uint16_t));
@@ -737,6 +737,8 @@ out:
 /* ------------------------------------------------------------------ */
 
 #include "codec2.h"
+#include "codec4.h"
+#include "codec5.h"
 
 /* Gradient scaled to the bit depth, shifted by `shift` pixels. */
 static void fill_gradient_depth(uint16_t *r, uint16_t *g, uint16_t *b,
@@ -823,7 +825,7 @@ static void test_hdr_sequence(int bit_depth, int has_alpha)
     vi.has_alpha = (uint8_t)has_alpha;
     enc = zvx_encoder_create(&vi, NULL);
     dec = zvx_decoder_create();
-    /* HDR/alpha payloads are container v3, not the v4 default. */
+    /* HDR/alpha payloads are container v3, not the v5 default. */
     zvx_decoder_set_container_version(dec, 3);
     r = (uint16_t *)malloc(n * sizeof(uint16_t));
     g = (uint16_t *)malloc(n * sizeof(uint16_t));
@@ -1055,8 +1057,268 @@ static void test_v2_compat(void)
     free(coded);
 }
 
+/* ------------------------------------------------------------------ */
+/* v0.10: codec5 — per-tile YCoCg-R transform selection.              */
+/* ------------------------------------------------------------------ */
+
+/* Brute-force YCoCg-R round-trip over ALL 256^3 RGB triples:
+ * forward + inverse must be the identity on every input. */
+static void test_ycocg_bruteforce(void)
+{
+    int r, g, b, ok = 1;
+
+    for (r = 0; r < 256 && ok; r++) {
+        for (g = 0; g < 256 && ok; g++) {
+            for (b = 0; b < 256; b++) {
+                int y, co, cg, r2, g2, b2;
+                zvx_ycocg_forward(r, g, b, &y, &co, &cg);
+                if (y < 0 || y > 255 || co < -255 || co > 255 ||
+                    cg < -255 || cg > 255) {
+                    ok = 0;
+                    break;
+                }
+                zvx_ycocg_inverse(y, co, cg, &r2, &g2, &b2);
+                if (r2 != r || g2 != g || b2 != b) {
+                    ok = 0;
+                    break;
+                }
+            }
+        }
+    }
+    CHECK(ok, "YCoCg-R forward+inverse is exact on all 256^3 triples");
+}
+
+/* Pack uint16 planes (8-bit values) into packed RGB24. */
+static void pack_rgb8(uint16_t *r, uint16_t *g, uint16_t *b,
+                      uint8_t *packed, size_t n)
+{
+    size_t i;
+    for (i = 0; i < n; i++) {
+        packed[i * 3 + 0] = (uint8_t)r[i];
+        packed[i * 3 + 1] = (uint8_t)g[i];
+        packed[i * 3 + 2] = (uint8_t)b[i];
+    }
+}
+
+/* Encode one packed frame with codec5, decode it back, compare
+ * every byte. Returns the coded length, or 0 on failure. */
+static size_t codec5_roundtrip(const uint8_t *packed,
+                               const uint8_t *ref,
+                               int keyframe, uint32_t w, uint32_t h,
+                               uint8_t *decoded, const char *name)
+{
+    size_t max_coded = zvx_codec5_max_size(w, h);
+    uint8_t *coded = (uint8_t *)malloc(max_coded);
+    size_t len = 0;
+    int rc;
+    char buf[128];
+
+    if (coded == NULL) {
+        CHECK(0, name);
+        return 0;
+    }
+    len = zvx_codec5_encode_frame(packed, ref, keyframe, w, h, coded,
+                                  max_coded);
+    snprintf(buf, sizeof(buf), "%s: v5 encode ok", name);
+    CHECK(len > 0, buf);
+    if (len == 0) {
+        free(coded);
+        return 0;
+    }
+    rc = zvx_codec5_decode_frame(coded, len, ref, decoded, w, h);
+    snprintf(buf, sizeof(buf), "%s: v5 decode ok", name);
+    CHECK(rc == 0, buf);
+    snprintf(buf, sizeof(buf), "%s: v5 bit-exact", name);
+    CHECK(rc == 0 &&
+              memcmp(packed, decoded, (size_t)w * h * 3) == 0,
+          buf);
+    free(coded);
+    return len;
+}
+
+/* Flags byte of tile 0 in a keyframe payload: 9-byte frame
+ * header, u32 tile length, then u32 tw, u32 th, u8 flags. */
+static int keyframe_tile0_flags(const uint8_t *coded)
+{
+    return coded[9 + 4 + 8];
+}
+
+/* Channel-shared texture: one high-frequency base pattern carried
+ * by all three channels with small fixed offsets, so Co/Cg are
+ * (near-)constant and YCoCg must win the per-tile choice. A
+ * smooth gradient would NOT work here — the >>1 rounding in the
+ * transform puts a +/-1 sawtooth on Y that MED cannot predict —
+ * which is exactly why the choice is per tile. */
+static void fill_correlated(uint16_t *r, uint16_t *g, uint16_t *b,
+                            uint32_t w, uint32_t h)
+{
+    uint32_t x, y;
+    for (y = 0; y < h; y++) {
+        for (x = 0; x < w; x++) {
+            size_t d = (size_t)y * w + x;
+            uint32_t base =
+                40 + (x * x + y * 7) % 160;
+            r[d] = (uint16_t)base;
+            g[d] = (uint16_t)(base + 10);
+            b[d] = (uint16_t)(base - 8);
+        }
+    }
+}
+
+static void test_codec5_frames(void)
+{
+    const uint32_t w = 64, h = 48;
+    size_t n = (size_t)w * h, raw = n * 3;
+    uint16_t *r, *g, *b;
+    uint8_t *packed, *decoded, *coded;
+    size_t max_coded, len;
+
+    r = (uint16_t *)malloc(n * sizeof(uint16_t));
+    g = (uint16_t *)malloc(n * sizeof(uint16_t));
+    b = (uint16_t *)malloc(n * sizeof(uint16_t));
+    packed = (uint8_t *)malloc(raw);
+    decoded = (uint8_t *)malloc(raw);
+    max_coded = zvx_codec5_max_size(w, h);
+    coded = (uint8_t *)malloc(max_coded);
+    CHECK(r != NULL && g != NULL && b != NULL && packed != NULL &&
+              decoded != NULL && coded != NULL,
+          "v5 frames setup");
+    if (r == NULL || g == NULL || b == NULL || packed == NULL ||
+        decoded == NULL || coded == NULL) {
+        free(r);
+        free(g);
+        free(b);
+        free(packed);
+        free(decoded);
+        free(coded);
+        return;
+    }
+
+    /* Smooth gradient: RGB must win (YCoCg puts a +/-1 sawtooth
+     * on smooth gradients that MED cannot predict). */
+    fill_gradient(r, g, b, w, h);
+    pack_rgb8(r, g, b, packed, n);
+    len = codec5_roundtrip(packed, NULL, 1, w, h, decoded,
+                           "v5 gradient 64x48");
+    CHECK(len > 0 && len < raw, "v5 gradient compresses below raw");
+    CHECK(len > 0 &&
+              zvx_codec5_encode_frame(packed, NULL, 1, w, h, coded,
+                                      max_coded) > 0 &&
+              (keyframe_tile0_flags(coded) & 0x02) == 0,
+          "v5 gradient tile picks RGB");
+
+    /* Correlated channels: YCoCg must win. */
+    fill_correlated(r, g, b, w, h);
+    pack_rgb8(r, g, b, packed, n);
+    len = codec5_roundtrip(packed, NULL, 1, w, h, decoded,
+                           "v5 correlated 64x48");
+    CHECK(len > 0 && len < raw, "v5 correlated compresses below raw");
+    CHECK(len > 0 &&
+              zvx_codec5_encode_frame(packed, NULL, 1, w, h, coded,
+                                      max_coded) > 0 &&
+              (keyframe_tile0_flags(coded) & 0x02) != 0,
+          "v5 correlated tile picks YCoCg");
+
+    /* Noise: raw fallback, never grows. */
+    fill_noise(r, g, b, w, h);
+    pack_rgb8(r, g, b, packed, n);
+    len = codec5_roundtrip(packed, NULL, 1, w, h, decoded,
+                           "v5 noise 64x48");
+    CHECK(len > 0 && len <= raw + 64,
+          "v5 noise never exceeds raw + 64 bytes");
+
+    /* Sharp edges: checker + hard edges, bit-exact. */
+    fill_checker(r, g, b, w, h);
+    pack_rgb8(r, g, b, packed, n);
+    codec5_roundtrip(packed, NULL, 1, w, h, decoded,
+                     "v5 checker 64x48");
+    fill_sharp_edge(r, g, b, w, h);
+    pack_rgb8(r, g, b, packed, n);
+    codec5_roundtrip(packed, NULL, 1, w, h, decoded,
+                     "v5 sharp edge 64x48");
+
+    /* Multi-frame sequence: keyframe + predicted frames, with
+     * the reference chained through the decoded frames. */
+    {
+        const int frames = 8;
+        uint8_t *prev = (uint8_t *)malloc(raw);
+        int f, ok = 1;
+        if (prev == NULL) {
+            CHECK(0, "v5 sequence setup");
+            ok = 0;
+        }
+        for (f = 0; f < frames && ok; f++) {
+            char name[64];
+            fill_moving(r, g, b, w, h, f);
+            pack_rgb8(r, g, b, packed, n);
+            snprintf(name, sizeof(name), "v5 moving frame %d", f);
+            len = codec5_roundtrip(packed, f == 0 ? NULL : prev,
+                                   f == 0, w, h, decoded, name);
+            if (len == 0)
+                ok = 0;
+            memcpy(prev, decoded, raw);
+        }
+        CHECK(ok, "v5 moving sequence bit-exact");
+        free(prev);
+    }
+
+    free(r);
+    free(g);
+    free(b);
+    free(packed);
+    free(decoded);
+    free(coded);
+}
+
+/* A v5 frame that picks RGB tiles must produce tile payload
+ * bytes identical to the v4 encoder for the same frame. */
+static void test_codec5_v4_crosscheck(void)
+{
+    const uint32_t w = 64, h = 48;
+    size_t n = (size_t)w * h;
+    uint16_t *r, *g, *b;
+    uint8_t *packed, *c4, *c5;
+    size_t max4, max5, len4, len5;
+
+    r = (uint16_t *)malloc(n * sizeof(uint16_t));
+    g = (uint16_t *)malloc(n * sizeof(uint16_t));
+    b = (uint16_t *)malloc(n * sizeof(uint16_t));
+    packed = (uint8_t *)malloc(n * 3);
+    max4 = zvx_codec4_max_size(w, h);
+    max5 = zvx_codec5_max_size(w, h);
+    c4 = (uint8_t *)malloc(max4);
+    c5 = (uint8_t *)malloc(max5);
+    CHECK(r != NULL && g != NULL && b != NULL && packed != NULL &&
+              c4 != NULL && c5 != NULL,
+          "v5/v4 cross-check setup");
+    if (r == NULL || g == NULL || b == NULL || packed == NULL ||
+        c4 == NULL || c5 == NULL) {
+        free(r);
+        free(g);
+        free(b);
+        free(packed);
+        free(c4);
+        free(c5);
+        return;
+    }
+    fill_gradient(r, g, b, w, h);
+    pack_rgb8(r, g, b, packed, n);
+    len4 = zvx_codec4_encode_frame(packed, NULL, 1, w, h, c4, max4);
+    len5 = zvx_codec5_encode_frame(packed, NULL, 1, w, h, c5, max5);
+    CHECK(len4 > 0 && len5 > 0, "v5/v4 cross-check encodes");
+    CHECK(len4 == len5 && len4 > 0 &&
+              memcmp(c4, c5, len4) == 0,
+          "v5 RGB-tile frame byte-identical to v4");
+    free(r);
+    free(g);
+    free(b);
+    free(packed);
+    free(c4);
+    free(c5);
+}
+
 /* Container round-trip: a 10-bit file is written as version 3, an
- * 8-bit file as version 2; both read back and decode. */
+ * 8-bit file as version 5; both read back and decode. */
 static void test_container_io(void)
 {
     const uint32_t w = 64, h = 48;
@@ -1161,7 +1423,7 @@ static void test_container_io(void)
     free(coded);
     zvx_encoder_destroy(enc);
 
-    /* 8-bit -> container v4. */
+    /* 8-bit -> container v5. */
     vi.bit_depth = 8;
     enc = zvx_encoder_create(&vi, NULL);
     max_coded = zvx_encode_frame_max_size(&vi);
@@ -1184,21 +1446,21 @@ static void test_container_io(void)
         goto out;
     }
     CHECK(zvx_write_header(f, &vi, NULL) == ZVX_OK,
-          "container io: v4 header written");
+          "container io: v5 header written");
     CHECK(zvx_write_frame_header(f, 'V', 0, (uint32_t)out_len) ==
               ZVX_OK,
-          "container io: v4 frame header written");
+          "container io: v5 frame header written");
     CHECK(fwrite(coded, 1, out_len, f) == out_len,
-          "container io: v4 payload written");
+          "container io: v5 payload written");
     rewind(f);
     rc = zvx_read_header_ex(f, &vi2, NULL, &has_audio, &version);
-    CHECK(rc == ZVX_OK && version == 4,
-          "container io: 8-bit file reads back as version 4");
+    CHECK(rc == ZVX_OK && version == 5,
+          "container io: 8-bit file reads back as version 5");
     rc = zvx_read_frame(f, &type, &frame_no, &payload, &payload_len);
     CHECK(rc == ZVX_OK && type == 'V',
-          "container io: v4 frame read back");
+          "container io: v5 frame read back");
     dec = zvx_decoder_create();
-    zvx_decoder_set_container_version(dec, 4);
+    zvx_decoder_set_container_version(dec, 5);
     memset(&frame, 0, sizeof(frame));
     frame.width = w;
     frame.height = h;
@@ -1211,7 +1473,7 @@ static void test_container_io(void)
               memcmp(r, dr, n * sizeof(uint16_t)) == 0 &&
               memcmp(g, dg, n * sizeof(uint16_t)) == 0 &&
               memcmp(b, db, n * sizeof(uint16_t)) == 0,
-          "container io: v4 frame bit-exact");
+          "container io: v5 frame bit-exact");
     zvx_decoder_destroy(dec);
     free(payload);
     fclose(f);
@@ -1266,9 +1528,9 @@ int main(void)
     vi.transfer = ZVX_TRANSFER_SDR;
     enc = zvx_encoder_create(&vi, NULL);
     dec = zvx_decoder_create();
-    /* The 8-bit frames below are v4 payloads; the decoder must be
+    /* The 8-bit frames below are v5 payloads; the decoder must be
      * told (in real use the version comes from the file header). */
-    zvx_decoder_set_container_version(dec, 4);
+    zvx_decoder_set_container_version(dec, 5);
     CHECK(enc != NULL, "encoder context created");
     CHECK(dec != NULL, "decoder context created");
     if (enc == NULL || dec == NULL)
@@ -1387,6 +1649,9 @@ int main(void)
     test_predicted_without_ref();
     test_v1_compat();
     test_v2_compat();
+    test_ycocg_bruteforce();
+    test_codec5_frames();
+    test_codec5_v4_crosscheck();
     test_container_io();
     test_hdr_sequence(10, 0);
     test_hdr_sequence(12, 0);

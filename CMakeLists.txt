@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(libzvx VERSION 0.9.0 LANGUAGES C)
+project(libzvx VERSION 0.10.0 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -17,12 +17,13 @@ add_library(zvx
   src/codec2.c
   src/codec3.c
   src/codec4.c
+  src/codec5.c
   src/rans.c
   src/index.c
 )
 
 find_package(Threads REQUIRED)
-target_link_libraries(zvx PRIVATE Threads::Threads)
+target_link_libraries(zvx PRIVATE Threads::Threads m)
 target_include_directories(zvx PUBLIC include)
 
 # CLI tools
