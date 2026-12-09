@@ -9,8 +9,8 @@ encode and decode, and a complete container (video + audio + chapters
 - **Magic bytes:** `ZVX1`
 - **License:** MIT (see [LICENSE](LICENSE))
 - **Language:** C11, no dependencies
-- **Status:** v0.12 — working codec with inter prediction,
-  24-context rANS entropy coding with compressed frequency
+- **Status:** v0.13 — working codec with inter prediction,
+  48-context rANS entropy coding with compressed frequency
   tables, per-tile reversible YCoCg-R
   colour-transform selection, tiled multithreaded encode and
   decode, seek index, chapters, HDR bit depths (10/12/16-bit)
@@ -19,7 +19,7 @@ encode and decode, and a complete container (video + audio + chapters
   demo clip. Encode → decode round-trips are bit-exact,
   verified by tests. Honest headline: ZVX wins big on smooth
   synthetic content and beats lossless x264rgb on real camera
-  footage, but still loses to FFV1 there — see v0.12 results
+  footage, but still loses to FFV1 there — see v0.13 results
   below.
 
 ## What is ZVX?
@@ -37,7 +37,9 @@ formats (FFV1, HuffYUV, H.264/AV1 lossless) by combining:
    context-adaptive, and since v0.11 each tile carries 24
    tables: local gradient activity x channel x intra/inter.
    Since v0.12 those tables are Exp-Golomb bit-packed instead
-   of fixed 4-byte entries.
+   of fixed 4-byte entries, and since v0.13 each context is
+   also split by whether the previous symbol was zero
+   (48 tables).
 3. **Tiles** — frames split into independent 512x512 tiles for real
    multithreaded encode and decode, smooth even at 4K (decode
    since v0.3, encode since v0.6).
@@ -284,6 +286,44 @@ Speed is unchanged within noise (footage encode 8.54 s →
 re-encodes to 79,152 bytes (was 89,943, -12%, container v7).
 All decodes verified bit-exact.
 
+## v0.13 results
+
+48-context rANS: each of the 24 v0.12 contexts (activity band
+x channel x intra/inter) is split by whether the previous
+symbol in tile raster order was zero or not
+(`ctx = (band*6 + inter*3 + ch)*2 + (prev != 0)`, container
+v8; HDR and alpha stay on v3, and v1–v7 files still decode
+bit-exact). This is the previous-residual context idea that
+v0.11 measured and rejected — correctly, at the old table
+prices. Re-measured on the exact v0.12 encoder residuals with
+exact Exp-Golomb table costing, the rejection turned out to
+be an artifact of the 4-byte table entries: with v0.12's
+bit-packed tables the split pays. Finer prev-magnitude
+classes (3 or 4), 8 activity bands, same-channel previous
+symbol and a direction split were all measured too and lost
+to plain zero-vs-nonzero on real footage — almost all the
+gain is in that one bit, and extra contexts eat it back in
+table bytes. Same bench as v0.12 (median of 3, full method
+and numbers in [BENCHMARKS.md](BENCHMARKS.md)):
+
+| Clip | ZVX v0.12 → v0.13 | FFV1 | x264rgb lossless |
+|------|--------------------|------|------------------|
+| footage 1280x720x30 | 43.37% → **42.18% of raw (-2.7%)** | 35.23% | 56.59% |
+| ball 320x240x60 | 1.17% → **1.00% (-14%)** | 15.13% | 1.04% |
+| pan 1280x720x30 | 0.54% → **0.53% (-1.2%)** | 7.60% | 4.57% |
+| noise 320x240x30 | 100.42% → **100.42%** | 110.96% | 100.29% |
+
+On real footage the FFV1 gap narrowed from 1.23x to **1.20x**
+and ZVX is now 0.75x the size of lossless x264rgb there;
+on ball ZVX now also beats x264rgb (1.00% vs 1.04%).
+FFV1 is still ahead on real footage, and still the honest
+number to quote. Speed is unchanged within noise (footage
+encode 8.55 s → 8.50 s, decode 4.61 s → 4.70 s on this VM;
+the 48 decode tables are ~767 KiB per tile job, so decode
+is the number to watch). The demo clip re-encodes to
+68,806 bytes (was 79,152, -13%, container v8). All decodes
+verified bit-exact.
+
 ## Benchmarks
 
 Measured against FFV1 and lossless x264rgb (via ffmpeg) on
@@ -375,7 +415,9 @@ zvxdec --seek 7 -o frame7.raw clip.zvx
     intra/inter), container v6 (done)
 12. **v0.12** — compressed frequency tables (Exp-Golomb
     bit-packed), container v7 (done)
-13. **v0.13** — next incremental release (scope set by the next
+13. **v0.13** — 48-context rANS (each v0.12 context split by
+    previous-symbol-zero-or-not), container v8 (done)
+14. **v0.14** — next incremental release (scope set by the next
     cycle run; candidates in SPEC §9)
 
 ## Contributing
