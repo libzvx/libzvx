@@ -1,4 +1,4 @@
-/* test_roundtrip.c - bit-exact round-trip tests for the v0.15 codec.
+/* test_roundtrip.c - bit-exact round-trip tests for the v0.16 codec.
  *
  * Encodes synthetic frames with the library, decodes them back and
  * byte-compares against the source. Any single differing pixel is
@@ -6,7 +6,7 @@
  * context-adaptive), intra round-trips, inter (predicted)
  * sequences, keyframe-only mode, error paths, decoding of v0.2
  * (container v1) and v0.3 (container v2) payloads, HDR bit depths
- * (10/12/16-bit), alpha, and container v2/v3/v4/v5/v6/v7/v8/v9 I/O.
+ * (10/12/16-bit), alpha, and container v2..v10 I/O.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -497,9 +497,9 @@ static void test_inter_sequence(void)
         CHECK(0, "inter sequence setup");
         return;
     }
-    /* The 8-bit frames below are v9 payloads; the decoder must be
+    /* The 8-bit frames below are v10 payloads; the decoder must be
      * told (in real use the version comes from the file header). */
-    zvx_decoder_set_container_version(dec, 9);
+    zvx_decoder_set_container_version(dec, 10);
     r = (uint16_t *)malloc(n * sizeof(uint16_t));
     g = (uint16_t *)malloc(n * sizeof(uint16_t));
     b = (uint16_t *)malloc(n * sizeof(uint16_t));
@@ -611,7 +611,7 @@ static void test_predicted_without_ref(void)
     vi.transfer = ZVX_TRANSFER_SDR;
     enc = zvx_encoder_create(&vi, NULL);
     dec = zvx_decoder_create();
-    zvx_decoder_set_container_version(dec, 9);
+    zvx_decoder_set_container_version(dec, 10);
     r = (uint16_t *)malloc(n * sizeof(uint16_t));
     g = (uint16_t *)malloc(n * sizeof(uint16_t));
     b = (uint16_t *)malloc(n * sizeof(uint16_t));
@@ -743,6 +743,7 @@ out:
 #include "codec7.h"
 #include "codec8.h"
 #include "codec9.h"
+#include "codec10.h"
 
 /* Gradient scaled to the bit depth, shifted by `shift` pixels. */
 static void fill_gradient_depth(uint16_t *r, uint16_t *g, uint16_t *b,
@@ -2393,6 +2394,439 @@ static void test_codec9_beats_v8(void)
     }
 }
 
+
+/* ------------------------------------------------------------------ */
+/* v0.16: codec10 — 60-context rANS + mode-shift intra bias.          */
+/* ------------------------------------------------------------------ */
+
+/* Encode one packed frame with codec10, decode it back, compare
+ * every byte. Returns the coded length, or 0 on failure. */
+static size_t codec10_roundtrip(const uint8_t *packed,
+                                const uint8_t *ref,
+                                int keyframe, uint32_t w, uint32_t h,
+                                uint8_t *decoded, const char *name)
+{
+    size_t max_coded = zvx_codec10_max_size(w, h);
+    uint8_t *coded = (uint8_t *)malloc(max_coded);
+    size_t len = 0;
+    int rc;
+    char buf[128];
+
+    if (coded == NULL) {
+        CHECK(0, name);
+        return 0;
+    }
+    len = zvx_codec10_encode_frame(packed, ref, keyframe, w, h, coded,
+                                   max_coded);
+    snprintf(buf, sizeof(buf), "%s: v10 encode ok", name);
+    CHECK(len > 0, buf);
+    if (len == 0) {
+        free(coded);
+        return 0;
+    }
+    rc = zvx_codec10_decode_frame(coded, len, ref, decoded, w, h);
+    snprintf(buf, sizeof(buf), "%s: v10 decode ok", name);
+    CHECK(rc == 0, buf);
+    snprintf(buf, sizeof(buf), "%s: v10 bit-exact", name);
+    CHECK(rc == 0 &&
+              memcmp(packed, decoded, (size_t)w * h * 3) == 0,
+          buf);
+    free(coded);
+    return len;
+}
+
+static void test_codec10_frames(void)
+{
+    const uint32_t w = 64, h = 48;
+    size_t n = (size_t)w * h, raw = n * 3;
+    uint16_t *r, *g, *b;
+    uint8_t *packed, *decoded, *prev;
+    size_t len;
+
+    r = (uint16_t *)malloc(n * sizeof(uint16_t));
+    g = (uint16_t *)malloc(n * sizeof(uint16_t));
+    b = (uint16_t *)malloc(n * sizeof(uint16_t));
+    packed = (uint8_t *)malloc(raw);
+    decoded = (uint8_t *)malloc(raw);
+    prev = (uint8_t *)malloc(raw);
+    CHECK(r != NULL && g != NULL && b != NULL && packed != NULL &&
+              decoded != NULL && prev != NULL,
+          "v10 frames setup");
+    if (r == NULL || g == NULL || b == NULL || packed == NULL ||
+        decoded == NULL || prev == NULL) {
+        free(r);
+        free(g);
+        free(b);
+        free(packed);
+        free(decoded);
+        free(prev);
+        return;
+    }
+
+    /* Smooth gradient: systematic +/-1 MED residuals, the
+     * mode-shift's home ground. */
+    fill_gradient(r, g, b, w, h);
+    pack_rgb8(r, g, b, packed, n);
+    len = codec10_roundtrip(packed, NULL, 1, w, h, decoded,
+                            "v10 gradient 64x48");
+    CHECK(len > 0 && len < raw, "v10 gradient compresses below raw");
+
+    /* Textured frame: high-activity intra contexts. */
+    fill_textured_moving(r, g, b, w, h, 0);
+    pack_rgb8(r, g, b, packed, n);
+    len = codec10_roundtrip(packed, NULL, 1, w, h, decoded,
+                            "v10 textured 64x48");
+    CHECK(len > 0 && len < raw, "v10 textured compresses below raw");
+
+    fill_checker(r, g, b, w, h);
+    pack_rgb8(r, g, b, packed, n);
+    codec10_roundtrip(packed, NULL, 1, w, h, decoded,
+                      "v10 checker 64x48");
+
+    fill_noise(r, g, b, w, h);
+    pack_rgb8(r, g, b, packed, n);
+    len = codec10_roundtrip(packed, NULL, 1, w, h, decoded,
+                            "v10 noise 64x48");
+    CHECK(len > 0 && len <= raw + 64,
+          "v10 noise never exceeds raw + 64 bytes");
+
+    /* Predicted frames: moving square over a gradient (intra
+     * background with mode-shift, inter square blocks). */
+    {
+        int f, ok = 1;
+        for (f = 0; f < 6; f++) {
+            fill_moving(r, g, b, w, h, f);
+            pack_rgb8(r, g, b, packed, n);
+            len = codec10_roundtrip(packed, f == 0 ? NULL : prev,
+                                    f == 0, w, h, decoded,
+                                    "v10 moving sequence");
+            if (len == 0)
+                ok = 0;
+            memcpy(prev, packed, raw);
+        }
+        CHECK(ok, "v10 moving sequence frames round-trip");
+    }
+
+    /* Tiny frames (partial blocks, mode bits not byte-aligned,
+     * mode-shift state barely warmed up). */
+    {
+        uint8_t tiny[3 * 3 * 2] = { 10, 20, 30, 40, 50, 60,
+                                    70, 80, 90, 15, 25, 35,
+                                    45, 55, 65, 75, 85, 95 };
+        uint8_t tiny_dec[3 * 3 * 2];
+        codec10_roundtrip(tiny, NULL, 1, 1, 1, tiny_dec, "v10 1x1");
+        codec10_roundtrip(tiny, NULL, 1, 3, 2, tiny_dec, "v10 3x2");
+        codec10_roundtrip(tiny, tiny, 0, 3, 2, tiny_dec,
+                          "v10 3x2 predicted");
+    }
+
+    free(r);
+    free(g);
+    free(b);
+    free(packed);
+    free(decoded);
+    free(prev);
+}
+
+/* Moving square over a diagonal gradient (like the bench ball
+ * clip): the blue channel's slope in both axes gives MED a
+ * systematic +/-1 residual for the mode-shift to absorb.
+ * (fill_moving's axis-aligned gradient is already predicted
+ * exactly, so there the 60 tables only add overhead.) */
+static void fill_diagonal_moving(uint16_t *r, uint16_t *g, uint16_t *b,
+                                 uint32_t w, uint32_t h, int n)
+{
+    uint32_t x, y;
+    int sx = 8 + n * 4;
+    for (y = 0; y < h; y++) {
+        for (x = 0; x < w; x++) {
+            size_t d = (size_t)y * w + x;
+            r[d] = (uint16_t)(x * 255 / (w - 1));
+            g[d] = (uint16_t)(y * 255 / (h - 1));
+            b[d] = (uint16_t)((x + y) * 255 / (w + h - 2));
+            if (x >= (uint32_t)sx && x < (uint32_t)sx + 12 &&
+                y >= 10 && y < 22) {
+                r[d] = 255;
+                g[d] = 255;
+                b[d] = 255;
+            }
+        }
+    }
+}
+
+/* codec10 must beat codec9 on (a) a noisy moving sequence
+ * (MED-branch contexts; the bench-footage situation) and (b) a
+ * clean moving sequence (mode-shift absorbing the systematic
+ * +/-1 gradient residuals), multi-tile frames must round-trip,
+ * and corrupt table/mode data must be rejected. */
+static void test_codec10_beats_v9(void)
+{
+    const uint32_t w = 320, h = 240;
+    const int frames = 8;
+    size_t n = (size_t)w * h, raw = n * 3;
+    uint16_t *r, *g, *b;
+    uint8_t *packed, *decoded, *prev, *c9, *c10;
+    size_t max9 = zvx_codec9_max_size(w, h);
+    size_t max10 = zvx_codec10_max_size(w, h);
+    size_t total9 = 0, total10 = 0, len10 = 0;
+    int f, ok = 1;
+
+    r = (uint16_t *)malloc(n * sizeof(uint16_t));
+    g = (uint16_t *)malloc(n * sizeof(uint16_t));
+    b = (uint16_t *)malloc(n * sizeof(uint16_t));
+    packed = (uint8_t *)malloc(raw);
+    decoded = (uint8_t *)malloc(raw);
+    prev = (uint8_t *)malloc(raw);
+    c9 = (uint8_t *)malloc(max9);
+    c10 = (uint8_t *)malloc(max10);
+    CHECK(r != NULL && g != NULL && b != NULL && packed != NULL &&
+              decoded != NULL && prev != NULL && c9 != NULL &&
+              c10 != NULL,
+          "v10 vs v9 setup");
+    if (r == NULL || g == NULL || b == NULL || packed == NULL ||
+        decoded == NULL || prev == NULL || c9 == NULL || c10 == NULL) {
+        ok = 0;
+    }
+    for (f = 0; f < frames && ok; f++) {
+        size_t len9;
+        fill_noisy_moving(r, g, b, w, h, f);
+        pack_rgb8(r, g, b, packed, n);
+        len9 = zvx_codec9_encode_frame(packed, f == 0 ? NULL : prev,
+                                       f == 0, w, h, c9, max9);
+        len10 = zvx_codec10_encode_frame(packed, f == 0 ? NULL : prev,
+                                         f == 0, w, h, c10, max10);
+        if (len9 == 0 || len10 == 0 ||
+            zvx_codec10_decode_frame(c10, len10,
+                                     f == 0 ? NULL : prev,
+                                     decoded, w, h) != 0 ||
+            memcmp(packed, decoded, raw) != 0) {
+            ok = 0;
+            break;
+        }
+        total9 += len9;
+        total10 += len10;
+        memcpy(prev, packed, raw);
+    }
+    CHECK(ok, "v10 noisy moving 320x240 sequence bit-exact");
+    CHECK(ok && total10 < total9,
+          "v10 branch contexts smaller than v9 on noisy sequence");
+
+    /* Clean moving sequence: diagonal-gradient background
+     * coded intra, where the mode-shift absorbs the
+     * systematic +/-1 MED residuals and must win big. */
+    total9 = 0;
+    total10 = 0;
+    ok = 1;
+    for (f = 0; f < frames && ok; f++) {
+        size_t len9;
+        fill_diagonal_moving(r, g, b, w, h, f);
+        pack_rgb8(r, g, b, packed, n);
+        len9 = zvx_codec9_encode_frame(packed, f == 0 ? NULL : prev,
+                                       f == 0, w, h, c9, max9);
+        len10 = zvx_codec10_encode_frame(packed, f == 0 ? NULL : prev,
+                                         f == 0, w, h, c10, max10);
+        if (len9 == 0 || len10 == 0 ||
+            zvx_codec10_decode_frame(c10, len10,
+                                     f == 0 ? NULL : prev,
+                                     decoded, w, h) != 0 ||
+            memcmp(packed, decoded, raw) != 0) {
+            ok = 0;
+            break;
+        }
+        total9 += len9;
+        total10 += len10;
+        memcpy(prev, packed, raw);
+    }
+    CHECK(ok, "v10 clean moving 320x240 sequence bit-exact");
+    CHECK(ok && total10 < total9,
+          "v10 mode-shift smaller than v9 on clean sequence");
+
+    /* Corrupt inputs: huge first table count (keyframe layout:
+     * 9-byte frame header + u32 tile length + 9-byte tile
+     * header, then the first context's count varint at offset
+     * 22), truncated frames, and oversized MV diff varints
+     * must all be rejected; the intact frames still decode. */
+    if (ok) {
+        fill_textured_moving(r, g, b, w, h, 0);
+        pack_rgb8(r, g, b, packed, n);
+        len10 = zvx_codec10_encode_frame(packed, NULL, 1, w, h, c10,
+                                         max10);
+        CHECK(len10 > 30, "v10 corrupt-table setup encodes");
+        if (len10 > 30) {
+            uint8_t saved[3];
+            memcpy(saved, c10 + 22, 3);
+            c10[22] = 0xff;
+            c10[23] = 0xff;
+            c10[24] = 0x03;
+            CHECK(zvx_codec10_decode_frame(c10, len10, NULL, decoded,
+                                           w, h) != 0,
+                  "v10 huge table count rejected");
+            memcpy(c10 + 22, saved, 3);
+            CHECK(zvx_codec10_decode_frame(c10, len10 - 1, NULL,
+                                           decoded, w, h) != 0,
+                  "v10 truncated frame rejected");
+            CHECK(zvx_codec10_decode_frame(c10, len10, NULL, decoded,
+                                           w, h) == 0 &&
+                      memcmp(packed, decoded, raw) == 0,
+                  "v10 restored frame still bit-exact");
+        }
+
+        fill_moving(r, g, b, w, h, 0);
+        pack_rgb8(r, g, b, packed, n);
+        memcpy(prev, packed, raw);
+        fill_moving(r, g, b, w, h, 1);
+        pack_rgb8(r, g, b, packed, n);
+        len10 = zvx_codec10_encode_frame(packed, prev, 0, w, h, c10,
+                                         max10);
+        CHECK(len10 > 40, "v10 corrupt-mode setup encodes");
+        if (len10 > 40) {
+            uint8_t bad[32];
+            size_t bp;
+            int trial;
+            static const uint8_t huge[][5] = {
+                {0xfe, 0xff, 0xff, 0xff, 0x0f}, /* zx huge */
+                {0x80, 0x80, 0x08, 0x00, 0x00}, /* delta 65536 */
+                {0x86, 0x04, 0x00, 0x00, 0x00}, /* zx 518 > 260 */
+            };
+            static const size_t huge_len[] = {5, 3, 2};
+            CHECK(zvx_codec10_decode_frame(c10, 12, prev, decoded,
+                                           w, h) != 0,
+                  "v10 truncated mode section rejected");
+            CHECK(zvx_codec10_decode_frame(c10, len10, prev, decoded,
+                                           w, h) == 0 &&
+                      memcmp(packed, decoded, raw) == 0,
+                  "v10 intact predicted frame bit-exact");
+            for (trial = 0; trial < 3; trial++) {
+                memset(bad, 0, sizeof(bad));
+                bad[0] = 32;
+                bad[4] = 32;
+                bad[8] = 1;     /* predicted */
+                bad[9] = 0x0f;  /* all 4 blocks inter */
+                bad[10] = 0x00; /* no MV equals prediction */
+                bp = 11;
+                memcpy(bad + bp, huge[trial], huge_len[trial]);
+                bp += huge_len[trial];
+                bad[bp++] = 0; /* zy = 0 */
+                CHECK(zvx_codec10_decode_frame(bad, bp, prev,
+                                               decoded, 32,
+                                               32) != 0,
+                      "v10 oversized MV diff rejected");
+            }
+        }
+    }
+    free(r);
+    free(g);
+    free(b);
+    free(packed);
+    free(decoded);
+    free(prev);
+    free(c9);
+    free(c10);
+
+    /* Multi-tile predicted frame (600x520 crosses the 512 tile
+     * grid; mode-shift state resets per tile). */
+    {
+        const uint32_t mw = 600, mh = 520;
+        size_t mn = (size_t)mw * mh, mraw = mn * 3;
+        uint16_t *mr = (uint16_t *)malloc(mn * sizeof(uint16_t));
+        uint16_t *mg = (uint16_t *)malloc(mn * sizeof(uint16_t));
+        uint16_t *mb = (uint16_t *)malloc(mn * sizeof(uint16_t));
+        uint8_t *mpacked = (uint8_t *)malloc(mraw);
+        uint8_t *mprev = (uint8_t *)malloc(mraw);
+        uint8_t *mdecoded = (uint8_t *)malloc(mraw);
+        CHECK(mr != NULL && mg != NULL && mb != NULL &&
+                  mpacked != NULL && mprev != NULL &&
+                  mdecoded != NULL,
+              "v10 multi-tile setup");
+        if (mr != NULL && mg != NULL && mb != NULL &&
+            mpacked != NULL && mprev != NULL && mdecoded != NULL) {
+            fill_moving(mr, mg, mb, mw, mh, 3);
+            pack_rgb8(mr, mg, mb, mprev, mn);
+            fill_moving(mr, mg, mb, mw, mh, 4);
+            pack_rgb8(mr, mg, mb, mpacked, mn);
+            codec10_roundtrip(mpacked, mprev, 0, mw, mh, mdecoded,
+                              "v10 multi-tile 600x520 predicted");
+            codec10_roundtrip(mprev, NULL, 1, mw, mh, mdecoded,
+                              "v10 multi-tile 600x520 keyframe");
+        }
+        free(mr);
+        free(mg);
+        free(mb);
+        free(mpacked);
+        free(mprev);
+        free(mdecoded);
+    }
+}
+
+/* Backward compatibility: v0.15 (container v9) payloads still
+ * decode through the public decoder. */
+static void test_v9_backward_compat(void)
+{
+    const uint32_t w = 64, h = 48;
+    size_t n = (size_t)w * h, raw = n * 3;
+    uint16_t *r, *g, *b, *dr, *dg, *db;
+    uint8_t *packed, *prev, *coded;
+    size_t max_coded = zvx_codec9_max_size(w, h);
+    zvx_decoder *dec;
+    int f, ok = 1;
+
+    r = (uint16_t *)malloc(n * sizeof(uint16_t));
+    g = (uint16_t *)malloc(n * sizeof(uint16_t));
+    b = (uint16_t *)malloc(n * sizeof(uint16_t));
+    dr = (uint16_t *)malloc(n * sizeof(uint16_t));
+    dg = (uint16_t *)malloc(n * sizeof(uint16_t));
+    db = (uint16_t *)malloc(n * sizeof(uint16_t));
+    packed = (uint8_t *)malloc(raw);
+    prev = (uint8_t *)malloc(raw);
+    coded = (uint8_t *)malloc(max_coded);
+    dec = zvx_decoder_create();
+    CHECK(r != NULL && g != NULL && b != NULL && dr != NULL &&
+              dg != NULL && db != NULL && packed != NULL &&
+              prev != NULL && coded != NULL && dec != NULL,
+          "v9 compat setup");
+    if (r == NULL || g == NULL || b == NULL || dr == NULL ||
+        dg == NULL || db == NULL || packed == NULL || prev == NULL ||
+        coded == NULL || dec == NULL) {
+        ok = 0;
+    } else {
+        zvx_decoder_set_container_version(dec, 9);
+        for (f = 0; f < 4 && ok; f++) {
+            zvx_frame frame;
+            size_t len;
+            fill_moving(r, g, b, w, h, f);
+            pack_rgb8(r, g, b, packed, n);
+            len = zvx_codec9_encode_frame(
+                packed, f == 0 ? NULL : prev, f == 0, w, h, coded,
+                max_coded);
+            memset(&frame, 0, sizeof(frame));
+            frame.width = w;
+            frame.height = h;
+            frame.planes[0] = dr;
+            frame.planes[1] = dg;
+            frame.planes[2] = db;
+            frame.stride[0] = frame.stride[1] = frame.stride[2] = w;
+            if (len == 0 ||
+                zvx_decode_frame(dec, coded, len, &frame) != ZVX_OK ||
+                memcmp(r, dr, n * sizeof(uint16_t)) != 0 ||
+                memcmp(g, dg, n * sizeof(uint16_t)) != 0 ||
+                memcmp(b, db, n * sizeof(uint16_t)) != 0)
+                ok = 0;
+            memcpy(prev, packed, raw);
+        }
+    }
+    CHECK(ok, "v9 payloads decode bit-exact via public decoder");
+    zvx_decoder_destroy(dec);
+    free(r);
+    free(g);
+    free(b);
+    free(dr);
+    free(dg);
+    free(db);
+    free(packed);
+    free(prev);
+    free(coded);
+}
+
 /* Backward compatibility: v0.13/v0.14 (container v8) payloads
  * still decode through the public decoder. */
 static void test_v8_backward_compat(void)
@@ -2775,7 +3209,7 @@ static void test_container_io(void)
     free(coded);
     zvx_encoder_destroy(enc);
 
-    /* 8-bit -> container v8. */
+    /* 8-bit -> container v10. */
     vi.bit_depth = 8;
     enc = zvx_encoder_create(&vi, NULL);
     max_coded = zvx_encode_frame_max_size(&vi);
@@ -2798,21 +3232,21 @@ static void test_container_io(void)
         goto out;
     }
     CHECK(zvx_write_header(f, &vi, NULL) == ZVX_OK,
-          "container io: v8 header written");
+          "container io: v10 header written");
     CHECK(zvx_write_frame_header(f, 'V', 0, (uint32_t)out_len) ==
               ZVX_OK,
-          "container io: v9 frame header written");
+          "container io: v10 frame header written");
     CHECK(fwrite(coded, 1, out_len, f) == out_len,
-          "container io: v9 payload written");
+          "container io: v10 payload written");
     rewind(f);
     rc = zvx_read_header_ex(f, &vi2, NULL, &has_audio, &version);
-    CHECK(rc == ZVX_OK && version == 9,
-          "container io: 8-bit file reads back as version 9");
+    CHECK(rc == ZVX_OK && version == 10,
+          "container io: 8-bit file reads back as version 10");
     rc = zvx_read_frame(f, &type, &frame_no, &payload, &payload_len);
     CHECK(rc == ZVX_OK && type == 'V',
-          "container io: v9 frame read back");
+          "container io: v10 frame read back");
     dec = zvx_decoder_create();
-    zvx_decoder_set_container_version(dec, 9);
+    zvx_decoder_set_container_version(dec, 10);
     memset(&frame, 0, sizeof(frame));
     frame.width = w;
     frame.height = h;
@@ -2825,7 +3259,7 @@ static void test_container_io(void)
               memcmp(r, dr, n * sizeof(uint16_t)) == 0 &&
               memcmp(g, dg, n * sizeof(uint16_t)) == 0 &&
               memcmp(b, db, n * sizeof(uint16_t)) == 0,
-          "container io: v9 frame bit-exact");
+          "container io: v10 frame bit-exact");
     zvx_decoder_destroy(dec);
     free(payload);
     fclose(f);
@@ -2880,9 +3314,9 @@ int main(void)
     vi.transfer = ZVX_TRANSFER_SDR;
     enc = zvx_encoder_create(&vi, NULL);
     dec = zvx_decoder_create();
-    /* The 8-bit frames below are v9 payloads; the decoder must be
+    /* The 8-bit frames below are v10 payloads; the decoder must be
      * told (in real use the version comes from the file header). */
-    zvx_decoder_set_container_version(dec, 9);
+    zvx_decoder_set_container_version(dec, 10);
     CHECK(enc != NULL, "encoder context created");
     CHECK(dec != NULL, "decoder context created");
     if (enc == NULL || dec == NULL)
@@ -3012,6 +3446,9 @@ int main(void)
     test_codec8_beats_v7();
     test_codec9_frames();
     test_codec9_beats_v8();
+    test_codec10_frames();
+    test_codec10_beats_v9();
+    test_v9_backward_compat();
     test_v8_backward_compat();
     test_v5_backward_compat();
     test_v6_backward_compat();

@@ -9,20 +9,21 @@ encode and decode, and a complete container (video + audio + chapters
 - **Magic bytes:** `ZVX1`
 - **License:** MIT (see [LICENSE](LICENSE))
 - **Language:** C11, no dependencies
-- **Status:** v0.15 — working codec with inter prediction,
-  48-context rANS entropy coding with compressed frequency
+- **Status:** v0.16 — working codec with inter prediction,
+  60-context rANS entropy coding with compressed frequency
   tables, per-tile reversible YCoCg-R
   colour-transform selection, entropy-based intra/inter mode
-  decision, bit-packed mode/MV section, tiled multithreaded
+  decision, bit-packed mode/MV section, MED-branch contexts
+  and a causal mode-shift bias, tiled multithreaded
   encode and decode, seek index, chapters, HDR bit depths
   (10/12/16-bit) and alpha, plus measured benchmarks against
   FFV1 and lossless x264rgb on synthetic clips and real camera
   footage, and a demo clip. Encode → decode round-trips are
   bit-exact, verified by tests. Honest headline: ZVX wins big
-  on smooth synthetic content, beats lossless x264rgb on real
-  camera footage, and since v0.15 edges out FFV1 there too
-  (35.13% vs 35.23% of raw) — see v0.15 results below. FFV1
-  still encodes ~2.5x faster.
+  on smooth synthetic content and beats both lossless x264rgb
+  and FFV1 on real camera footage (34.24% vs FFV1's 35.23% of
+  raw) — see v0.16 results below. FFV1 still encodes and
+  decodes faster.
 
 ## What is ZVX?
 
@@ -43,9 +44,11 @@ formats (FFV1, HuffYUV, H.264/AV1 lossless) by combining:
    context-adaptive, and since v0.11 each tile carries 24
    tables: local gradient activity x channel x intra/inter.
    Since v0.12 those tables are Exp-Golomb bit-packed instead
-   of fixed 4-byte entries, and since v0.13 each context is
-   also split by whether the previous symbol was zero
-   (48 tables).
+   of fixed 4-byte entries, since v0.13 each context is
+   also split by whether the previous symbol was zero, and
+   since v0.16 low-activity intra contexts are split by which
+   MED branch fired (60 tables) with a causal mode-shift
+   bias on the prediction.
 3. **Tiles** — frames split into independent 512x512 tiles for real
    multithreaded encode and decode, smooth even at 4K (decode
    since v0.3, encode since v0.6).
@@ -409,6 +412,50 @@ comparisons are rough) and FFV1 still encodes footage
 faster. Demo clip
 re-encoded: 68,806 → 46,041 bytes.
 
+## v0.16 results
+
+Context/bias refinement, measured first with exact costing on
+the v0.15 encoder's residuals (quantized cross-entropy plus
+exact Exp-Golomb table bytes; baseline reproduced the real
+files within 0.03%), then confirmed by the official bench
+(median of 3, all decodes bit-exact; full numbers in
+[BENCHMARKS.md](BENCHMARKS.md)). Container v10, 8-bit RGB;
+v1-v9 files still decode.
+
+1. **MED-branch contexts (60 tables).** Which MED branch fired
+   (pred = min(W,N), max(W,N), or W+N-NW) turns out to be a
+   strong context feature the earlier rounds had not tried:
+   splitting low-activity intra contexts by branch, keeping
+   the previous-symbol-zero split, and shrinking the now
+   rarely used inter contexts to a 2-band model gives 60
+   contexts. Finer previous-symbol classes, direction splits
+   and finer activity bands were all measured and lost to
+   table overhead, as in v0.11/v0.13.
+2. **Mode-shift bias.** JPEG-LS-style mean bias correction was
+   measured and rejected — it destroys P(residual = 0) and
+   costs +4.6% on footage, the same failure as the AVG
+   predictor. What works is shifting the prediction by +-1
+   only when, in that (branch x sign(NE-N) x channel) context,
+   residual +1 (or -1) has occurred more often than residual
+   0 so far in the tile: on noisy content nothing shifts, on
+   deterministic gradients the systematic +-1 is absorbed.
+
+| Clip | ZVX v0.15 → v0.16 | FFV1 | x264rgb | enc / dec v0.16 |
+|------|-------------------|------|---------|-----------------|
+| footage 1280x720x30 | 35.13% → **34.24%** of raw (-2.6%) | 35.23% | 56.59% | 7.09 s / 4.40 s |
+| pan 1280x720x30 | 0.20% → **0.09%** (-54%) | 7.60% | 4.57% | 3.22 s / 1.30 s |
+| ball 320x240x60 | 0.66% → **0.39%** (-41%) | 15.13% | 1.04% | 0.59 s / 0.36 s |
+| noise 320x240x30 | 100.34% → **100.34%** | 110.96% | 100.29% | 0.59 s / 0.07 s |
+
+On real footage ZVX is now 0.97x FFV1 and 0.60x lossless
+x264rgb. The honest caveat: speed. The mode-shift state is a
+per-symbol serial dependency and there are 12 more tables per
+tile; this run's footage encode/decode (7.09 s / 4.40 s vs
+FFV1's 2.24 s / 2.39 s) is slower than the v0.15 run's, and
+while shared-CPU host load makes cross-run times rough,
+speed recovery is the obvious next target. Demo clip
+re-encoded: 46,041 → 27,186 bytes (0.4% of raw).
+
 ## Benchmarks
 
 Measured against FFV1 and lossless x264rgb (via ffmpeg) on
@@ -510,7 +557,11 @@ zvxdec --seek 7 -o frame7.raw clip.zvx
     bit-packed mode/MV section, container v9 (footage
     42.18% -> 35.13% of raw, now level with FFV1; pan -63%,
     ball -33%; see v0.15 results above) (done)
-16. **v0.16** — next incremental release (scope set by the next
+16. **v0.16** — MED-branch contexts (60 tables) + causal
+    mode-shift bias, container v10 (footage 35.13% -> 34.24%
+    of raw, 0.97x FFV1; pan -54%, ball -41%; see v0.16
+    results above) (done)
+17. **v0.17** — next incremental release (scope set by the next
     cycle run; candidates in SPEC §9)
 
 ## Contributing

@@ -1,23 +1,22 @@
 # ZVX — Zero-loss Video eXtended
 
-## Specification v0.15 (DRAFT)
+## Specification v0.16 (DRAFT)
 
 - **Format name:** ZVX — *Zero-loss Video eXtended*
 - **File extension:** `.zvx`
 - **MIME type:** `video/x-zvx` (proposed)
 - **Magic bytes:** `ZVX1` (`0x5A 0x56 0x58 0x31`) at offset 0
 - **License:** MIT (see LICENSE)
-- **Status:** DRAFT — open questions marked with [?]. Container v9
-  and the v0.15 codec below are implemented in libzvx 0.15.0
-  (entropy-based mode decision + bit-packed mode/MV section,
-  §3.3/§4.1; footage 42.18% -> 35.13% of raw, level with
-  FFV1). v0.14 was a speed-only release with a byte-identical
+- **Status:** DRAFT — open questions marked with [?]. Container v10
+  and the v0.16 codec below are implemented in libzvx 0.16.0
+  (MED-branch contexts + mode-shift bias, §4.1/§4.2; footage
+  35.13% -> 34.24% of raw, 0.97x FFV1). v0.14 was a speed-only release with a byte-identical
   bitstream (MC plane row cache, direct decode-table build,
   motion-search visited-candidate skip — footage encode
   8.50 s -> 5.71 s, decode 4.70 s -> 2.70 s on the bench VM).
   Container v1 (v0.2), v2 (v0.3), v3 (v0.4+), v4
-  (v0.8/v0.9), v5 (v0.10), v6 (v0.11), v7 (v0.12) and v8
-  (v0.13/v0.14) files still decode; the v1 payload format is documented in the v0.2 spec
+  (v0.8/v0.9), v5 (v0.10), v6 (v0.11), v7 (v0.12), v8
+  (v0.13/v0.14) and v9 (v0.15) files still decode; the v1 payload format is documented in the v0.2 spec
   for reference, the v2 payload in §3.3/§4.4 below. v0.5 adds
   benchmarks vs FFV1, a demo clip, release polish and the MIT
   license file (see BENCHMARKS.md). v0.6 adds multithreaded
@@ -49,7 +48,14 @@
   costing in both colour domains) and bit-packs the mode/MV
   section (container v9, §3.3/§4.1): footage drops to 35.13%
   of raw, level with FFV1 (35.23%), pan drops 63% and ball
-  33%.
+  33%. v0.16 refines the context model now that footage is
+  ~all-intra: low-activity intra contexts split by which MED
+  branch fired, inter contexts shrink to a 2-band model (60
+  tables), plus a causal mode-shift bias (container v10,
+  §4.1/§4.2): footage drops to 34.24% of raw (0.97x FFV1),
+  pan drops 54% and ball 41%. Mean (JPEG-LS-style) bias
+  correction was measured and rejected (+4.6% on footage —
+  it destroys P(residual = 0)).
 
 ## 1. Goals
 
@@ -282,6 +288,22 @@ Pipeline per tile: **predict → residual → entropy-code**.
   larger motion-search ranges (±48/±64 measured worse with
   the diamond search). HDR/alpha (container v3) still use the
   SAD decision.
+- **Mode-shift bias (v0.16, 8-bit RGB, intra only):** per
+  (MED branch x sign(NE-N) x channel) context — 27 count
+  contexts, state reset per tile — the codec counts how often
+  the original residual (value minus unshifted MED prediction)
+  was -1, 0 or +1. The prediction is shifted by +1 only when
+  count(+1) > count(0) and count(+1) >= count(-1), by -1 only
+  when count(-1) > count(0) and count(-1) > count(+1), and
+  clamped to the channel range (0..255, or -255..255 for
+  Co/Cg); the coded residual is value minus the shifted
+  prediction. The decoder recomputes the identical state from
+  decoded pixels, so nothing is signalled. On noisy content
+  count(0) wins and nothing shifts; on deterministic
+  gradients the systematic +-1 residual is absorbed. Mean
+  bias correction (JPEG-LS style) was measured first and
+  rejected: +4.6% on footage, because shifting by the mean
+  destroys P(residual = 0), which dominates the entropy.
 - **Residual:** the difference between the pixel and its prediction.
   There is no quantization step — the residual is coded directly
   (like FFV1 and JPEG-LS). Since v0.10 an 8-bit RGB tile may
@@ -290,7 +312,7 @@ Pipeline per tile: **predict → residual → entropy-code**.
   with the inter predictor defined as the transform of the RGB
   motion-compensated pixel (half-pel averaging in RGB first).
 
-### 4.2 Entropy coding (implemented in v0.3, extended in v0.4, v0.8, v0.11, v0.12, v0.13)
+### 4.2 Entropy coding (implemented in v0.3, extended in v0.4, v0.8, v0.11, v0.12, v0.13, v0.16)
 
 - Residuals are zigzag-mapped to unsigned values 0..2*(2^bit_depth
   - 1) (0..510 at 8-bit, 0..131070 at 16-bit) and coded with
@@ -361,6 +383,22 @@ Pipeline per tile: **predict → residual → entropy-code**.
   the same residuals and all lost to zero-vs-nonzero on
   footage (extra contexts eat the entropy gain back in table
   bytes).
+- **60 contexts (v0.16, 8-bit RGB only):** the context model
+  is reshaped around the v0.15 mode decision, which made
+  footage ~99.9% intra. Low-activity intra contexts (bands
+  0-1, act <= 32) split by which MED branch fired (0:
+  NW >= max(W,N), pred = min(W,N); 1: NW <= min(W,N),
+  pred = max(W,N); 2: pred = W+N-NW), keeping channel and
+  previous-symbol-zero: `ctx = ((band*3 + ch)*2 + prev2)*3 +
+  branch` (0..35). High-activity intra keeps the v0.13 model:
+  `36 + ((band-2)*3 + ch)*2 + prev2` (36..47). Inter shrinks
+  to a 2-band model: `48 + ((act > 32)*3 + ch)*2 + prev2`
+  (48..59). Measured on the exact v0.15 residuals with exact
+  table costing, combined with the mode-shift bias (§4.1):
+  footage -2.6%, ball -41%, pan -54% of file size. Finer
+  previous-symbol classes, direction splits, finer bands and
+  W/N-residual-zero splits were measured on the same
+  residuals and all lost to table overhead.
 - **Raw fallback:** if the coded form is larger than the raw pixels,
   the tile is stored raw instead. A tile therefore never grows
   beyond raw size + 9 bytes. Pure noise hits this fallback. A tile
@@ -543,10 +581,15 @@ u32 tile_w, u32 tile_h, u8 tile_flags, then pixel data
     35.13% of raw (-16.7%; FFV1 35.23%, gap closed), pan
     -63%, ball -33%, noise ~unchanged; encode somewhat slower
     (per-block entropy costing). Done (libzvx 0.15.0).
-16. **v0.16** — Next incremental release; scope set by the next
-    cycle run (candidates: context/bias refinement now that
-    footage is ~all-intra, encode speed vs FFV1; §9 open
-    questions).
+16. **v0.16** — MED-branch contexts (60 tables) + causal
+    mode-shift bias for 8-bit RGB, container v10 (§4.1/§4.2).
+    Footage 35.13% -> 34.24% of raw (-2.6%; 0.97x FFV1),
+    pan -54%, ball -41%, noise unchanged; speed somewhat
+    slower (per-symbol mode-shift state). Done (libzvx
+    0.16.0).
+17. **v0.17** — Next incremental release; scope set by the next
+    cycle run (candidates: encode/decode speed recovery vs
+    FFV1, §9 open questions).
 
 ## 9. Open questions [?]
 
