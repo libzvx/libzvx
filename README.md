@@ -9,7 +9,7 @@ encode and decode, and a complete container (video + audio + chapters
 - **Magic bytes:** `ZVX1`
 - **License:** MIT (see [LICENSE](LICENSE))
 - **Language:** C11, no dependencies
-- **Status:** v0.13 — working codec with inter prediction,
+- **Status:** v0.14 — working codec with inter prediction,
   48-context rANS entropy coding with compressed frequency
   tables, per-tile reversible YCoCg-R
   colour-transform selection, tiled multithreaded encode and
@@ -19,7 +19,7 @@ encode and decode, and a complete container (video + audio + chapters
   demo clip. Encode → decode round-trips are bit-exact,
   verified by tests. Honest headline: ZVX wins big on smooth
   synthetic content and beats lossless x264rgb on real camera
-  footage, but still loses to FFV1 there — see v0.13 results
+  footage, but still loses to FFV1 there — see v0.14 results
   below.
 
 ## What is ZVX?
@@ -324,6 +324,38 @@ is the number to watch). The demo clip re-encodes to
 68,806 bytes (was 79,152, -13%, container v8). All decodes
 verified bit-exact.
 
+## v0.14 results
+
+Speed only, bitstream unchanged: every output is byte-identical
+to v0.13 (verified on all four bench clips and the demo clip,
+which re-encodes to the same 68,806 bytes). Profiling found the
+real bug first: the motion-compensated plane cache held only
+the last block visited, but raster order revisits each block on
+16 consecutive pixel rows interleaved with its row neighbours —
+so every inter block's 18x19 plane was rebuilt 16 times
+(237M `mc_pixel` calls to decode the 30-frame footage clip;
+~15M suffice). v0.14 caches the planes of the whole block row,
+builds them through an in-frame fast path, inlines the YCoCg-R
+transform, builds the decode rANS tables directly while parsing
+the Exp-Golomb entries (no freq/cum arrays, no extra scans),
+skips motion-search candidates the diamond walk already
+evaluated, and checks the SAD early-abort once per row. Same
+bench as v0.13 (median of 3, full method and numbers in
+[BENCHMARKS.md](BENCHMARKS.md)):
+
+| Clip | ZVX size (unchanged) | encode v0.13 → v0.14 | decode v0.13 → v0.14 |
+|------|----------------------|----------------------|----------------------|
+| footage 1280x720x30 | 42.18% of raw | 8.50 s → **5.71 s (-33%)** | 4.70 s → **2.70 s (-43%)** |
+| pan 1280x720x30 | 0.53% | — → **2.59 s** | — → **1.25 s** |
+| ball 320x240x60 | 1.00% | — → **0.43 s** | — → **0.32 s** |
+| noise 320x240x30 | 100.42% | — → **0.50 s** | — → **0.06 s** |
+
+Sizes are unchanged, so the honest headline stands: on real
+footage ZVX is 1.20x FFV1 and 0.75x lossless x264rgb. The speed
+gap to FFV1 on footage narrows to encode 5.71 s vs 2.27 s and
+decode 2.70 s vs 2.20 s — decode is now close. All decodes
+verified bit-exact.
+
 ## Benchmarks
 
 Measured against FFV1 and lossless x264rgb (via ffmpeg) on
@@ -417,7 +449,11 @@ zvxdec --seek 7 -o frame7.raw clip.zvx
     bit-packed), container v7 (done)
 13. **v0.13** — 48-context rANS (each v0.12 context split by
     previous-symbol-zero-or-not), container v8 (done)
-14. **v0.14** — next incremental release (scope set by the next
+14. **v0.14** — faster encode/decode, bitstream unchanged
+    (byte-identical output to v0.13; MC plane row cache,
+    direct decode-table build, motion-search visited skip;
+    see v0.14 results above) (done)
+15. **v0.15** — next incremental release (scope set by the next
     cycle run; candidates in SPEC §9)
 
 ## Contributing

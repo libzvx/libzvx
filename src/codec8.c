@@ -2,6 +2,17 @@
  * 48-context rANS, per-tile YCoCg-R transform selection,
  * compressed frequency tables.
  *
+ * v0.14 (speed only, bitstream unchanged): the motion-
+ * compensated plane cache now holds every block column of the
+ * current block row instead of only the last block visited.
+ * Raster order revisits each block on 16 consecutive pixel
+ * rows, interleaved with the other blocks in its row, so the
+ * old single-block cache rebuilt the 18x19 plane 16 times per
+ * inter block (237M mc_pixel calls to decode the 30-frame
+ * footage clip; ~15M suffice). Plane building also gets an
+ * in-frame fast path (no per-pixel clamps) and the YCoCg-R
+ * transform is inlined. Output is byte-identical to v0.13.
+ *
  * Identical to the v7 codec (codec7.c) except for the context
  * model: each of the 24 v7 contexts (activity band x
  * intra/inter x channel) is split by whether the previous
@@ -67,6 +78,9 @@ static uint32_t read_u32le(const uint8_t *p)
  * section; the tile helpers need it for the MC plane. */
 static inline void mc_pixel(const uint8_t *ref, uint32_t w, uint32_t h,
                      int x, int y, int mx, int my, int rgb[3]);
+/* Defined with the MC plane cache below. */
+static inline void ycocg_forward_i(int r, int g, int b,
+                                   int *y, int *co, int *cg);
 
 /* Gradients of the seven neighbours. nb holds W, N, NW, NE,
  * WW, NN, NNE in that order. */
@@ -98,13 +112,7 @@ static int med_predict(int a, int b, int c)
 /* Activity band -> context. */
 static int gap_ctx(int act)
 {
-    if (act <= 8)
-        return 0;
-    if (act <= 32)
-        return 1;
-    if (act <= 128)
-        return 2;
-    return 3;
+    return (act > 8) + (act > 32) + (act > 128);
 }
 
 /* Neighbour offsets (W, N, NW, NE, WW, NN, NNE), shared by the
@@ -197,8 +205,10 @@ static int unzigzag(uint32_t z)
     return (int)((z >> 1) ^ (uint32_t)(-(int)(z & 1u)));
 }
 
-/* The reversible YCoCg-R transform (zvx_ycocg_forward /
- * zvx_ycocg_inverse) is shared with codec5; see codec5.h. */
+/* The reversible YCoCg-R transform: shared definitions in
+ * codec5 (zvx_ycocg_forward / zvx_ycocg_inverse, codec5.h);
+ * codec8 inlines identical copies (ycocg_forward_i /
+ * ycocg_inverse_i below) since v0.14. */
 
 /* Transform one tile of the current frame into a tile-local
  * int16 YCoCg buffer (stride tw). */
@@ -214,7 +224,7 @@ static void transform_tile_ycocg(const uint8_t *rgb, uint32_t w,
                 rgb + ((size_t)(ty0 + ly) * w + tx0 + lx) * 3;
             int y, co, cg;
             size_t d = ((size_t)ly * tw + lx) * 3;
-            zvx_ycocg_forward(p[0], p[1], p[2], &y, &co, &cg);
+            ycocg_forward_i(p[0], p[1], p[2], &y, &co, &cg);
             out[d + 0] = (int16_t)y;
             out[d + 1] = (int16_t)co;
             out[d + 2] = (int16_t)cg;
@@ -517,6 +527,158 @@ static inline void mc_pixel(const uint8_t *ref, uint32_t w, uint32_t h,
         rgb[ch] = (a[ch] + b[ch] + c[ch] + d[ch] + 2) / 4;
 }
 
+/* YCoCg-R transform, inlined (identical arithmetic to
+ * zvx_ycocg_forward / zvx_ycocg_inverse in codec5.c, which stay
+ * the shared definitions for the older codecs; the brute-force
+ * transform test plus the byte-identical output check pin the
+ * equivalence). The out-of-line calls cost a measurable share
+ * of encode/decode at ~83M symbols per footage clip. */
+static inline int floor_div2_i(int x)
+{
+    return (x - (x & 1)) / 2;
+}
+
+static inline void ycocg_forward_i(int r, int g, int b,
+                                   int *y, int *co, int *cg)
+{
+    int c_o = r - b;
+    int t = b + floor_div2_i(c_o);
+    int c_g = g - t;
+    *y = t + floor_div2_i(c_g);
+    *co = c_o;
+    *cg = c_g;
+}
+
+static inline void ycocg_inverse_i(int y, int co, int cg,
+                                   int *r, int *g, int *b)
+{
+    int t = y - floor_div2_i(cg);
+    int gg = cg + t;
+    int bb = t - floor_div2_i(co);
+    *r = bb + co;
+    *g = gg;
+    *b = bb;
+}
+
+/* Motion-compensated plane cache for one block row of a tile.
+ * A plane holds the MC pixels of one 16x16 block plus the
+ * neighbour halo the context model reads: block-local coords
+ * px -2..16, py -2..15, per channel, in the tile's domain
+ * (RGB or YCoCg). Tiles are at most TILE_SIZE wide, so at most
+ * 32 block columns; the whole cache is 32*3*18*19 int16 =
+ * ~66 KiB on the stack. Raster-order coding revisits each
+ * block on 16 pixel rows interleaved with its row neighbours,
+ * so caching only the last block (the pre-v0.14 code) rebuilt
+ * every plane 16 times. Values are identical either way: same
+ * mc_pixel arithmetic, same clamping, same transform. */
+#define MC_PLANE_W 19
+#define MC_PLANE_H 18
+#define MC_MAX_COLS (TILE_SIZE / BLOCK_SIZE)
+
+typedef struct {
+    int16_t plane[MC_MAX_COLS][3][MC_PLANE_H][MC_PLANE_W];
+    uint8_t valid[MC_MAX_COLS];
+    uint32_t by; /* block row the valid flags belong to */
+} mc_row_cache;
+
+static void mc_row_cache_init(mc_row_cache *cache)
+{
+    memset(cache->valid, 0, sizeof(cache->valid));
+    cache->by = 0xffffffffu;
+}
+
+/* Build (or fetch) the MC plane of block (bx, by), which sits
+ * at tile-local block column `col`. Returns a pointer to
+ * [3][MC_PLANE_H][MC_PLANE_W] int16 values. */
+static const int16_t *mc_row_plane(mc_row_cache *cache,
+                                   const uint8_t *ref,
+                                   uint32_t w, uint32_t h,
+                                   uint32_t bx, uint32_t by,
+                                   uint32_t col, int mx, int my,
+                                   int ycocg)
+{
+    int16_t *pl = &cache->plane[col][0][0][0];
+    int ix, iy, fx, fy, x0, y0, py, px, ch;
+
+    if (cache->by != by) {
+        memset(cache->valid, 0, sizeof(cache->valid));
+        cache->by = by;
+    }
+    if (cache->valid[col])
+        return pl;
+    cache->valid[col] = 1;
+
+    ix = mx >> 1;
+    iy = my >> 1;
+    fx = mx & 1;
+    fy = my & 1;
+    x0 = (int)bx * (int)BLOCK_SIZE - 2 + ix;
+    y0 = (int)by * (int)BLOCK_SIZE - 2 + iy;
+    /* Fast path: every half-pel tap of the whole plane is
+     * in-frame, so the clamps in mc_pixel are dead. Taps span
+     * x0..x0+18+fx and y0..y0+17+fy. */
+    if (x0 >= 0 && x0 + MC_PLANE_W - 1 + fx < (int)w &&
+        y0 >= 0 && y0 + MC_PLANE_H - 1 + fy < (int)h) {
+        for (py = 0; py < MC_PLANE_H; py++) {
+            const uint8_t *rp =
+                ref + ((size_t)(y0 + py) * w + (uint32_t)x0) * 3;
+            const uint8_t *rp1 = fy ? rp + (size_t)w * 3 : rp;
+            for (px = 0; px < MC_PLANE_W; px++) {
+                int t[3];
+                if (!fx && !fy) {
+                    t[0] = rp[0];
+                    t[1] = rp[1];
+                    t[2] = rp[2];
+                } else if (fx && !fy) {
+                    t[0] = (rp[0] + rp[3] + 1) / 2;
+                    t[1] = (rp[1] + rp[4] + 1) / 2;
+                    t[2] = (rp[2] + rp[5] + 1) / 2;
+                } else if (!fx && fy) {
+                    t[0] = (rp[0] + rp1[0] + 1) / 2;
+                    t[1] = (rp[1] + rp1[1] + 1) / 2;
+                    t[2] = (rp[2] + rp1[2] + 1) / 2;
+                } else {
+                    t[0] = (rp[0] + rp[3] + rp1[0] + rp1[3] + 2) / 4;
+                    t[1] = (rp[1] + rp[4] + rp1[1] + rp1[4] + 2) / 4;
+                    t[2] = (rp[2] + rp[5] + rp1[2] + rp1[5] + 2) / 4;
+                }
+                if (ycocg) {
+                    int yv, co, cg;
+                    ycocg_forward_i(t[0], t[1], t[2], &yv, &co, &cg);
+                    t[0] = yv;
+                    t[1] = co;
+                    t[2] = cg;
+                }
+                for (ch = 0; ch < 3; ch++)
+                    pl[(ch * MC_PLANE_H + py) * MC_PLANE_W + px] =
+                        (int16_t)t[ch];
+                rp += 3;
+                rp1 += 3;
+            }
+        }
+        return pl;
+    }
+    for (py = -2; py < MC_PLANE_H - 2; py++) {
+        for (px = -2; px < MC_PLANE_W - 2; px++) {
+            int t[3];
+            mc_pixel(ref, w, h,
+                     (int)bx * (int)BLOCK_SIZE + px,
+                     (int)by * (int)BLOCK_SIZE + py, mx, my, t);
+            if (ycocg) {
+                int yv, co, cg;
+                ycocg_forward_i(t[0], t[1], t[2], &yv, &co, &cg);
+                t[0] = yv;
+                t[1] = co;
+                t[2] = cg;
+            }
+            for (ch = 0; ch < 3; ch++)
+                pl[(ch * MC_PLANE_H + py + 2) * MC_PLANE_W + px + 2] =
+                    (int16_t)t[ch];
+        }
+    }
+    return pl;
+}
+
 /* SAD of one block between the current frame and the reference
  * shifted by integer (dx, dy). The reference is clamped at the
  * frame edges, as before.
@@ -559,9 +721,13 @@ static uint32_t block_sad(const uint8_t *cur, const uint8_t *ref,
                                   abs(cp[2] - rp[2]));
                 cp += 3;
                 rp += 3;
-                if (sad > limit)
-                    return sad;
             }
+            /* Row-granular abort (v0.14): a partial sum already
+             * over limit stays over limit, so checking once per
+             * row preserves every caller decision and lets the
+             * inner loop vectorise. */
+            if (sad > limit)
+                return sad;
         }
         return sad;
     }
@@ -628,9 +794,9 @@ static uint32_t block_sad_hp(const uint8_t *cur, const uint8_t *ref,
                 cp += 3;
                 r0 += 3;
                 r1 += 3;
-                if (sad > limit)
-                    return sad;
             }
+            if (sad > limit)
+                return sad;
         }
         return sad;
     }
@@ -698,6 +864,16 @@ static uint32_t motion_search(const uint8_t *cur, const uint8_t *ref,
     int dx = 0, dy = 0, step = MV_RANGE / 2;
     uint32_t best = block_sad(cur, ref, w, h, bx, by, 0, 0,
                               UINT32_MAX);
+    /* Candidates already evaluated (v0.14): the diamond walk
+     * revisits positions after the centre moves. Skipping a
+     * repeat cannot change the outcome — best only decreases,
+     * so a candidate that lost (s >= best then) or aborted
+     * (partial sum > best then) still cannot win now, where
+     * winning needs s < best. Bit dx+32 of row dy+32. */
+    uint64_t visited[2 * MV_RANGE + 1][2];
+    memset(visited, 0, sizeof(visited));
+    visited[MV_RANGE][MV_RANGE >> 6] |=
+        1ull << (MV_RANGE & 63);
     static const int nb[8][2] = { { -1, -1 }, { 0, -1 }, { 1, -1 },
                                   { -1, 0 },  { 1, 0 },
                                   { -1, 1 },  { 0, 1 },  { 1, 1 } };
@@ -712,6 +888,11 @@ static uint32_t motion_search(const uint8_t *cur, const uint8_t *ref,
             if (ndx < -MV_RANGE || ndx > MV_RANGE ||
                 ndy < -MV_RANGE || ndy > MV_RANGE)
                 continue;
+            if (visited[ndy + MV_RANGE][(ndx + MV_RANGE) >> 6] &
+                (1ull << ((ndx + MV_RANGE) & 63)))
+                continue;
+            visited[ndy + MV_RANGE][(ndx + MV_RANGE) >> 6] |=
+                1ull << ((ndx + MV_RANGE) & 63);
             s = block_sad(cur, ref, w, h, bx, by, ndx, ndy, best);
             if (s < best) {
                 best = s;
@@ -772,13 +953,15 @@ static uint32_t motion_search(const uint8_t *cur, const uint8_t *ref,
  * (motion vectors are geometric; reusing them for YCoCg tiles
  * only affects size, never correctness).
  *
- * Speed (v0.9): neighbours are loaded as triples once per
- * pixel instead of once per channel, and inter pixels read
- * their neighbours from a per-block motion-compensated plane
- * (mc[ch][py][px], block-local coords -2..16) built once per
- * block — the old code spent 8 mc_sample calls per
- * pixel-channel. All values are identical to the old per-pixel
- * calls (same mc_pixel, same clamping, same MED/context). */
+ * Speed (v0.9, cache fixed in v0.14): neighbours are loaded
+ * as triples once per pixel instead of once per channel, and
+ * inter pixels read their neighbours from a motion-compensated
+ * plane (block-local coords -2..16) cached per block column
+ * for the whole block row — the old code spent 8 mc_sample
+ * calls per pixel-channel, and the v0.9 single-block cache
+ * still rebuilt each plane 16 times. All values are identical
+ * to the old per-pixel calls (same mc_pixel arithmetic, same
+ * clamping, same MED/context). */
 static void tile_residuals(const uint8_t *rgb, const uint8_t *ref,
                            const int16_t *tcur, int ycocg,
                            const uint8_t *modes, const int16_t *mvs,
@@ -793,9 +976,11 @@ static void tile_residuals(const uint8_t *rgb, const uint8_t *ref,
     int ch;
     uint32_t prev_sym = 0; /* previous symbol, tile raster order */
 
-    /* Motion-compensated plane for the current inter block. */
-    int mc[3][19][19];
-    uint32_t cbx = 0xffffffffu, cby = 0xffffffffu;
+    /* Motion-compensated planes for the current block row
+     * (v0.14: caching only the last block rebuilt each plane
+     * on every one of its 16 pixel rows). */
+    mc_row_cache mc_cache;
+    mc_row_cache_init(&mc_cache);
 
     for (ly = 0; ly < th; ly++) {
         for (lx = 0; lx < tw; lx++) {
@@ -816,42 +1001,25 @@ static void tile_residuals(const uint8_t *rgb, const uint8_t *ref,
                     cur3[ch] = cp[ch];
             }
             if (inter) {
-                int mx = mvs[blk * 2], my = mvs[blk * 2 + 1];
                 int lbx = (int)(x - bx * BLOCK_SIZE);
                 int lby = (int)(y - by * BLOCK_SIZE);
                 int k;
-                if (bx != cbx || by != cby) {
-                    int py, px;
-                    for (py = -2; py <= 15; py++) {
-                        for (px = -2; px <= 16; px++) {
-                            int t[3];
-                            mc_pixel(ref, w, h,
-                                     (int)bx * (int)BLOCK_SIZE + px,
-                                     (int)by * (int)BLOCK_SIZE + py,
-                                     mx, my, t);
-                            if (ycocg) {
-                                int yv, co, cg;
-                                zvx_ycocg_forward(t[0], t[1], t[2],
-                                                  &yv, &co, &cg);
-                                t[0] = yv;
-                                t[1] = co;
-                                t[2] = cg;
-                            }
-                            for (ch = 0; ch < 3; ch++)
-                                mc[ch][py + 2][px + 2] = t[ch];
-                        }
-                    }
-                    cbx = bx;
-                    cby = by;
-                }
+                const int16_t *pl = mc_row_plane(
+                    &mc_cache, ref, w, h, bx, by,
+                    bx - tx0 / BLOCK_SIZE, mvs[blk * 2],
+                    mvs[blk * 2 + 1], ycocg);
                 for (ch = 0; ch < 3; ch++) {
                     int nb7[7], dh, dv, act, pred, r;
+                    const int16_t *pc =
+                        pl + (ch * MC_PLANE_H + lby + 2) *
+                                 MC_PLANE_W +
+                             lbx + 2;
                     for (k = 0; k < 7; k++)
-                        nb7[k] = mc[ch][lby + 2 + NB_OFF[k][1]]
-                                       [lbx + 2 + NB_OFF[k][0]];
+                        nb7[k] = pc[NB_OFF[k][1] * MC_PLANE_W +
+                                    NB_OFF[k][0]];
                     gap_gradients(nb7, &dh, &dv);
                     act = dh + dv;
-                    pred = mc[ch][lby + 2][lbx + 2];
+                    pred = pc[0];
                     r = cur3[ch] - pred;
                     symbols[idx] = zigzag(r);
                     ctxs[idx] = (uint8_t)((gap_ctx(act) * 6 + 3 + ch) *
@@ -992,12 +1160,12 @@ static int tile_gate_ycocg(const uint8_t *rgb, const uint8_t *ref,
             int cur_rgb[3], cur_y[3], pred_rgb[3], pred_y[3];
             for (ch = 0; ch < 3; ch++)
                 cur_rgb[ch] = cp[ch];
-            zvx_ycocg_forward(cur_rgb[0], cur_rgb[1], cur_rgb[2],
+            ycocg_forward_i(cur_rgb[0], cur_rgb[1], cur_rgb[2],
                               &cur_y[0], &cur_y[1], &cur_y[2]);
             if (inter) {
                 mc_pixel(ref, w, h, (int)x, (int)y,
                          mvs[blk * 2], mvs[blk * 2 + 1], pred_rgb);
-                zvx_ycocg_forward(pred_rgb[0], pred_rgb[1],
+                ycocg_forward_i(pred_rgb[0], pred_rgb[1],
                                   pred_rgb[2], &pred_y[0],
                                   &pred_y[1], &pred_y[2]);
             } else {
@@ -1021,7 +1189,7 @@ static int tile_gate_ycocg(const uint8_t *rgb, const uint8_t *ref,
                         for (ch = 0; ch < 3; ch++)
                             nb_rgb[k][ch] = 0;
                     }
-                    zvx_ycocg_forward(nb_rgb[k][0], nb_rgb[k][1],
+                    ycocg_forward_i(nb_rgb[k][0], nb_rgb[k][1],
                                       nb_rgb[k][2], &nb_y[k][0],
                                       &nb_y[k][1], &nb_y[k][2]);
                 }
@@ -1361,20 +1529,26 @@ static void decode_tile_job(tile_job *job)
         /* Decode tables: stab maps (ctx, slot) -> symbol
          * (uint16, 384 KiB for 48 contexts) and fc packs each
          * symbol's freq | cum<<13 into one uint32 (freq needs
-         * 13 bits: it can be 4096). The v5 codec used a single
-         * uint64 per slot (one load per symbol), but at 48
-         * contexts that table is 1.5 MiB and thrashes cache;
-         * two smaller dependent loads are faster here. An
-         * empty context has fc all zero, so any decode from it
-         * fails on the zero frequency. Heap, not stack. */
-        uint16_t *freq = (uint16_t *)malloc(
-            (size_t)ZVX_NCTX * ZVX_SYMS_YCOCG * sizeof(uint16_t));
-        uint16_t *cum = (uint16_t *)malloc(
-            (size_t)ZVX_NCTX * ZVX_SYMS_YCOCG * sizeof(uint16_t));
+         * 13 bits: it can be 4096), at a padded stride of
+         * 1024 so the per-symbol index is a shift. The v5
+         * codec used a single uint64 per slot (one load per
+         * symbol), but at 48 contexts that table is 1.5 MiB
+         * and thrashes cache; two smaller dependent loads are
+         * faster here. Heap, not stack.
+         *
+         * v0.14: stab/fc are built directly while parsing the
+         * Exp-Golomb entries (they arrive in symbol order, so
+         * cum is the running sum). The old code materialised
+         * freq+cum arrays, memset/calloc'd ~490 KiB per tile
+         * and scanned all 48*nsyms entries twice more. fc
+         * entries for absent symbols are never read (stab
+         * only points at present symbols); an empty context
+         * gets a zeroed stab row and fc[..][0] = 0, so any
+         * decode from it still fails on the zero frequency. */
         uint16_t *stab = (uint16_t *)malloc(
             (size_t)ZVX_NCTX * ZVX_RANS_PROB_SIZE * sizeof(uint16_t));
-        uint32_t *fc = (uint32_t *)calloc(
-            (size_t)ZVX_NCTX * ZVX_SYMS_YCOCG, sizeof(uint32_t));
+        uint32_t *fc = (uint32_t *)malloc(
+            (size_t)ZVX_NCTX * 1024 * sizeof(uint32_t));
         int16_t *trec = NULL;
         zvx_rans_decoder dec;
         const uint8_t *rans_data;
@@ -1384,27 +1558,27 @@ static void decode_tile_job(tile_job *job)
          * tile-local transformed buffer first (intra neighbours
          * read it), then inverse-transformed pixel by pixel into
          * the RGB output as each pixel's three channels land. */
-        if (freq == NULL || cum == NULL || stab == NULL ||
-            fc == NULL)
+        if (stab == NULL || fc == NULL)
             goto coded_fail;
 
         for (c = 0; c < ZVX_NCTX; c++) {
             uint32_t count, sum = 0;
             int prev = -1;
             bit_reader br;
+            uint16_t *stab_c =
+                stab + (size_t)c * ZVX_RANS_PROB_SIZE;
+            uint32_t *fc_c = fc + ((size_t)c << 10);
             if (read_uvarint(data, len, &pos, &count) != 0)
                 goto coded_fail;
             if (count > (uint32_t)nsyms)
                 goto coded_fail;
-            memset(freq + (size_t)c * nsyms, 0,
-                   (size_t)nsyms * sizeof(uint16_t));
             br.data = data;
             br.len = len;
             br.byte_pos = pos;
             br.acc = 0;
             br.acc_bits = 0;
             for (e = 0; e < (int)count; e++) {
-                uint32_t gap, fm1, f;
+                uint32_t gap, fm1, f, slot;
                 int sym;
                 if (br_get_eg(&br, &gap) != 0 ||
                     br_get_eg(&br, &fm1) != 0)
@@ -1413,39 +1587,25 @@ static void decode_tile_job(tile_job *job)
                 f = fm1 + 1u;
                 if (sym >= nsyms || f > ZVX_RANS_PROB_SIZE)
                     goto coded_fail;
-                freq[(size_t)c * nsyms + sym] = (uint16_t)f;
-                sum += f;
-                if (sum > ZVX_RANS_PROB_SIZE)
+                if (sum + f > ZVX_RANS_PROB_SIZE)
                     goto coded_fail;
+                fc_c[sym] = f | (sum << 13);
+                for (slot = sum; slot < sum + f; slot++)
+                    stab_c[slot] = (uint16_t)sym;
+                sum += f;
                 prev = sym;
             }
             pos = br_finish(&br);
             if (pos == 0)
                 goto coded_fail;
             if (count > 0) {
-                int sym2;
                 if (sum != ZVX_RANS_PROB_SIZE)
                     goto coded_fail;
-                zvx_rans_build_tables(freq + (size_t)c * nsyms,
-                                      nsyms,
-                                      cum + (size_t)c * nsyms,
-                                      NULL);
-                for (sym2 = 0; sym2 < nsyms; sym2++) {
-                    uint32_t f2 = freq[(size_t)c * nsyms + sym2];
-                    uint32_t c2 = cum[(size_t)c * nsyms + sym2];
-                    uint32_t slot2;
-                    fc[(size_t)c * nsyms + sym2] = f2 | (c2 << 13);
-                    for (slot2 = c2; slot2 < c2 + f2; slot2++)
-                        stab[(size_t)c * ZVX_RANS_PROB_SIZE +
-                             slot2] = (uint16_t)sym2;
-                }
             } else {
-                /* Empty context: fc stays zero (calloc), so any
-                 * decode from it fails on the zero frequency;
-                 * stab contents are then never trusted. */
-                memset(stab + (size_t)c * ZVX_RANS_PROB_SIZE, 0,
+                memset(stab_c, 0,
                        (size_t)ZVX_RANS_PROB_SIZE *
                            sizeof(uint16_t));
+                fc_c[0] = 0;
             }
         }
 
@@ -1486,10 +1646,11 @@ static void decode_tile_job(tile_job *job)
          * reconstructed (intra) or motion-compensated (inter). */
         {
             uint32_t bw = (job->w + BLOCK_SIZE - 1) / BLOCK_SIZE;
-            /* Motion-compensated plane for the current inter
-             * block (same layout and values as tile_residuals). */
-            int mc[3][19][19];
-            uint32_t cbx = 0xffffffffu, cby = 0xffffffffu;
+            /* Motion-compensated planes for the current block
+             * row (same layout and values as tile_residuals;
+             * v0.14 row cache, see mc_row_cache). */
+            mc_row_cache mc_cache;
+            mc_row_cache_init(&mc_cache);
             uint32_t prev_sym = 0; /* previous decoded symbol */
             for (ly = 0; ly < th; ly++) {
                 uint32_t y = job->ty0 + ly;
@@ -1507,45 +1668,27 @@ static void decode_tile_job(tile_job *job)
                     uint8_t *op = rowp + (size_t)lx * 3;
                     int pred3[3], act3[3];
                     if (inter) {
-                        int mx = job->mvs[blk * 2];
-                        int my = job->mvs[blk * 2 + 1];
                         int lbx = (int)(x & (BLOCK_SIZE - 1));
                         int lby = (int)(y & (BLOCK_SIZE - 1));
                         int k;
-                        if (bx != cbx || by != cby) {
-                            int py, px;
-                            for (py = -2; py <= 15; py++) {
-                                for (px = -2; px <= 16; px++) {
-                                    int t[3];
-                                    mc_pixel(job->ref, job->w, job->h,
-                                             (int)bx * (int)BLOCK_SIZE + px,
-                                             (int)by * (int)BLOCK_SIZE + py,
-                                             mx, my, t);
-                                    if (ycocg) {
-                                        int yv, co, cg;
-                                        zvx_ycocg_forward(t[0], t[1],
-                                                          t[2], &yv,
-                                                          &co, &cg);
-                                        t[0] = yv;
-                                        t[1] = co;
-                                        t[2] = cg;
-                                    }
-                                    for (ch = 0; ch < 3; ch++)
-                                        mc[ch][py + 2][px + 2] = t[ch];
-                                }
-                            }
-                            cbx = bx;
-                            cby = by;
-                        }
+                        const int16_t *pl = mc_row_plane(
+                            &mc_cache, job->ref, job->w, job->h,
+                            bx, by, bx - job->tx0 / BLOCK_SIZE,
+                            job->mvs[blk * 2],
+                            job->mvs[blk * 2 + 1], ycocg);
                         for (ch = 0; ch < 3; ch++) {
                             int nb7[7], dh, dv;
+                            const int16_t *pc =
+                                pl + (ch * MC_PLANE_H + lby + 2) *
+                                         MC_PLANE_W +
+                                     lbx + 2;
                             for (k = 0; k < 7; k++)
                                 nb7[k] =
-                                    mc[ch][lby + 2 + NB_OFF[k][1]]
-                                          [lbx + 2 + NB_OFF[k][0]];
+                                    pc[NB_OFF[k][1] * MC_PLANE_W +
+                                       NB_OFF[k][0]];
                             gap_gradients(nb7, &dh, &dv);
                             act3[ch] = dh + dv;
-                            pred3[ch] = mc[ch][lby + 2][lbx + 2];
+                            pred3[ch] = pc[0];
                         }
                     } else {
                         int nb[7][3];
@@ -1587,7 +1730,7 @@ static void decode_tile_job(tile_job *job)
                         s = stab[(size_t)ctx *
                                      ZVX_RANS_PROB_SIZE +
                                  slot];
-                        packed_fc = fc[(size_t)ctx * nsyms + s];
+                        packed_fc = fc[((size_t)ctx << 10) + s];
                         f = packed_fc & 0x1fffu;
                         c = packed_fc >> 13;
                         if (f == 0) {
@@ -1628,7 +1771,7 @@ static void decode_tile_job(tile_job *job)
                     }
                     if (ycocg) {
                         int r, g, b;
-                        zvx_ycocg_inverse(px3[0], px3[1], px3[2],
+                        ycocg_inverse_i(px3[0], px3[1], px3[2],
                                           &r, &g, &b);
                         op[0] = (uint8_t)r;
                         op[1] = (uint8_t)g;
@@ -1641,16 +1784,12 @@ static void decode_tile_job(tile_job *job)
         if (zvx_rans_decoder_finish(&dec) != 0)
             goto coded_fail;
         free(trec);
-        free(freq);
-        free(cum);
         free(stab);
         free(fc);
         job->result = 0;
         return;
     coded_fail:
         free(trec);
-        free(freq);
-        free(cum);
         free(stab);
         free(fc);
         return;

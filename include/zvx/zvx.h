@@ -11,7 +11,7 @@ extern "C" {
 #endif
 
 #define ZVX_VERSION_MAJOR 0
-#define ZVX_VERSION_MINOR 13
+#define ZVX_VERSION_MINOR 14
 #define ZVX_VERSION_PATCH 0
 
 /* Magic bytes at the start of every .zvx file: "ZVX1" */
@@ -78,10 +78,10 @@ typedef struct {
 typedef struct zvx_encoder zvx_encoder;
 typedef struct zvx_decoder zvx_decoder;
 
-/* Library version as "0.13.0". */
+/* Library version as "0.14.0". */
 const char *zvx_version_string(void);
 
-/* --- Encoder (v0.13: 48-context rANS) --- */
+/* --- Encoder (v0.14: 48-context rANS, faster encode/decode) --- */
 zvx_encoder *zvx_encoder_create(const zvx_video_info *video,
                                 const zvx_audio_info *audio);
 void zvx_encoder_destroy(zvx_encoder *enc);
@@ -105,7 +105,7 @@ int zvx_encode_keyframe(zvx_encoder *enc, const zvx_frame *frame,
 zvx_decoder *zvx_decoder_create(void);
 void zvx_decoder_destroy(zvx_decoder *dec);
 /* Container version of the files this decoder reads: 8
- * (current, v0.13 8-bit RGB), 7 (v0.12 files), 6 (v0.11
+ * (current, v0.13/v0.14 8-bit RGB), 7 (v0.12 files), 6 (v0.11
  * files), 5 (v0.10 files), 4 (v0.8/v0.9 files), 3 (v0.4+
  * HDR/alpha files), 2 (v0.3 files) or 1 (v0.2 files,
  * single-tile Rice format). Defaults to 8. */

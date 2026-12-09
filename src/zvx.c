@@ -1,4 +1,4 @@
-/* zvx.c - libzvx implementation (v0.13: 48-context rANS,
+/* zvx.c - libzvx implementation (v0.14: 48-context rANS,
  * container v8).
  *
  * The v1 tile codec (MED + Rice) lives in codec.c and is kept for

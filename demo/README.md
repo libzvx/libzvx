@@ -1,7 +1,7 @@
 # Demo clip
 
 `gradient-ball.zvx` — a 320x240, 30-frame clip at 30 fps: a smooth RGB
-gradient with a white ball moving across it. Encoded with ZVX 0.13.0 (container v8, 48-context rANS with Exp-Golomb bit-packed frequency tables; the same clip was 79,152 bytes with 0.12.0, 89,943 bytes with 0.11.0 and 128,468 bytes with 0.10.0).
+gradient with a white ball moving across it. Encoded with ZVX 0.13.0 (byte-identical when re-encoded with 0.14.0; container v8, 48-context rANS with Exp-Golomb bit-packed frequency tables; the same clip was 79,152 bytes with 0.12.0, 89,943 bytes with 0.11.0 and 128,468 bytes with 0.10.0).
 
 - Raw size: 6,912,000 bytes (320 x 240 x 3 bytes x 30 frames)
 - ZVX size: 68,806 bytes (**1.0% of raw**)

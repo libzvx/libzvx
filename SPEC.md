@@ -1,6 +1,6 @@
 # ZVX — Zero-loss Video eXtended
 
-## Specification v0.13 (DRAFT)
+## Specification v0.14 (DRAFT)
 
 - **Format name:** ZVX — *Zero-loss Video eXtended*
 - **File extension:** `.zvx`
@@ -8,7 +8,11 @@
 - **Magic bytes:** `ZVX1` (`0x5A 0x56 0x58 0x31`) at offset 0
 - **License:** MIT (see LICENSE)
 - **Status:** DRAFT — open questions marked with [?]. Container v8
-  and the v0.13 codec below are implemented in libzvx 0.13.0.
+  and the v0.13 codec below are implemented in libzvx 0.13.0;
+  v0.14 is a speed-only release with a byte-identical bitstream
+  (MC plane row cache, direct decode-table build, motion-search
+  visited-candidate skip — footage encode 8.50 s -> 5.71 s,
+  decode 4.70 s -> 2.70 s on the bench VM).
   Container v1 (v0.2), v2 (v0.3), v3 (v0.4+), v4
   (v0.8/v0.9), v5 (v0.10), v6 (v0.11) and v7 (v0.12) files
   still decode; the v1 payload format is documented in the v0.2 spec
@@ -487,7 +491,11 @@ u32 tile_w, u32 tile_h, u8 tile_flags, then pixel data
     container v8. Footage 43.37% -> 42.18% of raw (-2.7%),
     ball -14%, pan -1.2%, noise unchanged; FFV1 gap
     1.23x -> 1.20x. Done (libzvx 0.13.0).
-14. **v0.14** — Next incremental release; scope set by the next
+14. **v0.14** — Faster encode/decode, bitstream unchanged
+    (byte-identical output to v0.13). Footage encode
+    8.50 s -> 5.71 s (-33%), decode 4.70 s -> 2.70 s (-43%);
+    sizes unchanged. Done (libzvx 0.14.0).
+15. **v0.15** — Next incremental release; scope set by the next
     cycle run (candidates: closing the remaining speed/size
     gap vs FFV1 on real footage; §9 open questions).
 
