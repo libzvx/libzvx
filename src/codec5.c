@@ -1955,6 +1955,11 @@ int zvx_codec5_decode_frame(const uint8_t *data, size_t len,
                 if (read_uvarint(data, len, &pos, &zx) != 0 ||
                     read_uvarint(data, len, &pos, &zy) != 0)
                     goto done;
+                /* Reject before the int16 cast: a huge varint
+                 * would wrap into the legal range. Legal MVs
+                 * are in [-65, 65], so zigzag values <= 130. */
+                if (zx > 130 || zy > 130)
+                    goto done;
                 mvs[blk * 2] = (int16_t)unzigzag(zx);
                 mvs[blk * 2 + 1] = (int16_t)unzigzag(zy);
                 if (mvs[blk * 2] < -65 || mvs[blk * 2] > 65 ||

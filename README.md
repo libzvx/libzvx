@@ -9,18 +9,20 @@ encode and decode, and a complete container (video + audio + chapters
 - **Magic bytes:** `ZVX1`
 - **License:** MIT (see [LICENSE](LICENSE))
 - **Language:** C11, no dependencies
-- **Status:** v0.14 — working codec with inter prediction,
+- **Status:** v0.15 — working codec with inter prediction,
   48-context rANS entropy coding with compressed frequency
   tables, per-tile reversible YCoCg-R
-  colour-transform selection, tiled multithreaded encode and
-  decode, seek index, chapters, HDR bit depths (10/12/16-bit)
-  and alpha, plus measured benchmarks against FFV1 and lossless
-  x264rgb on synthetic clips and real camera footage, and a
-  demo clip. Encode → decode round-trips are bit-exact,
-  verified by tests. Honest headline: ZVX wins big on smooth
-  synthetic content and beats lossless x264rgb on real camera
-  footage, but still loses to FFV1 there — see v0.14 results
-  below.
+  colour-transform selection, entropy-based intra/inter mode
+  decision, bit-packed mode/MV section, tiled multithreaded
+  encode and decode, seek index, chapters, HDR bit depths
+  (10/12/16-bit) and alpha, plus measured benchmarks against
+  FFV1 and lossless x264rgb on synthetic clips and real camera
+  footage, and a demo clip. Encode → decode round-trips are
+  bit-exact, verified by tests. Honest headline: ZVX wins big
+  on smooth synthetic content, beats lossless x264rgb on real
+  camera footage, and since v0.15 edges out FFV1 there too
+  (35.13% vs 35.23% of raw) — see v0.15 results below. FFV1
+  still encodes ~2.5x faster.
 
 ## What is ZVX?
 
@@ -31,6 +33,10 @@ formats (FFV1, HuffYUV, H.264/AV1 lossless) by combining:
 1. **Modern prediction** — MED intra prediction plus
    motion-compensated inter prediction (16x16 blocks, diamond
    search, half-pel refinement) since v0.3 (FFV1 is intra-only).
+   Since v0.15 the intra/inter choice per block is made by
+   estimated coded size (entropy-approx cost of the residuals
+   in both colour domains), not SAD — on noisy footage SAD
+   systematically picked the wrong mode.
 2. **Efficient entropy coding** — rANS since v0.3
    (near-arithmetic-coding ratio at near-Huffman speed), with a
    per-tile frequency table; since v0.8 the rANS coding is
@@ -356,6 +362,53 @@ gap to FFV1 on footage narrows to encode 5.71 s vs 2.27 s and
 decode 2.70 s vs 2.20 s — decode is now close. All decodes
 verified bit-exact.
 
+## v0.15 results
+
+Two changes, both measured first on the bench clips
+(median of 3, all decodes bit-exact; full numbers in
+[BENCHMARKS.md](BENCHMARKS.md)):
+
+1. **Entropy-based mode decision.** The encoder used to code a
+   block inter whenever its motion-compensated SAD beat the
+   intra MED SAD. On noisy camera footage that picked inter
+   for 41.5% of blocks — but the inter residual is the
+   difference of two noisy frames, and its entropy is *higher*
+   than intra's; SAD cannot see that coded size is dominated
+   by how often the residual is exactly zero. v0.15 costs each
+   block as `sum 256*log2(1+8|residual|)` in both the RGB and
+   YCoCg domains (min wins, matching the per-tile transform
+   choice) and picks the cheaper mode. Footage flips to 99.9%
+   intra blocks. Per-block intra predictor selection
+   (MED/W/N/AVG/GRAD/NE) was measured and rejected: the other
+   predictors almost never produce exact-zero residuals, so
+   they code far larger than their SAD suggests (AVG: similar
+   SAD, +38% coded size on the footage keyframe). Larger
+   motion-search ranges also measured worse.
+2. **Bit-packed mode/MV section (container v9).** Predicted
+   frames used to store 1 mode byte per block plus two MV
+   varints per inter block — 70% of the whole pan file. v9
+   packs modes to 1 bit/block and stores one bit per inter
+   block for "MV equals the median-neighbour predictor", with
+   zigzag diff varints only for the rest. The tile bitstream
+   is unchanged from v8; v1-v8 files still decode.
+
+| Clip | ZVX v0.14 → v0.15 | FFV1 | x264rgb | enc / dec v0.15 |
+|------|-------------------|------|---------|-----------------|
+| footage 1280x720x30 | 42.18% → **35.13%** of raw (-16.7%) | 35.23% | 56.59% | 6.29 s / 3.30 s |
+| pan 1280x720x30 | 0.53% → **0.20%** (-63%) | 7.60% | 4.57% | 3.16 s / 1.42 s |
+| ball 320x240x60 | 1.00% → **0.66%** (-33%) | 15.13% | 1.04% | 0.52 s / 0.30 s |
+| noise 320x240x30 | 100.42% → **100.34%** | 110.96% | 100.29% | 0.70 s / 1.87 s |
+
+On real footage ZVX is now 1.00x FFV1 (35.13% vs 35.23% of
+raw — a hair smaller) and 0.62x lossless x264rgb. The honest
+caveats: encode got slower (the entropy costing runs per
+block; this bench run also hit host load on the shared-CPU
+VM — FFV1's own footage times inflated from 2.27 s/2.20 s in
+the v0.14 run to 3.92 s/5.67 s here, so cross-run time
+comparisons are rough) and FFV1 still encodes footage
+faster. Demo clip
+re-encoded: 68,806 → 46,041 bytes.
+
 ## Benchmarks
 
 Measured against FFV1 and lossless x264rgb (via ffmpeg) on
@@ -453,7 +506,11 @@ zvxdec --seek 7 -o frame7.raw clip.zvx
     (byte-identical output to v0.13; MC plane row cache,
     direct decode-table build, motion-search visited skip;
     see v0.14 results above) (done)
-15. **v0.15** — next incremental release (scope set by the next
+15. **v0.15** — entropy-based intra/inter mode decision +
+    bit-packed mode/MV section, container v9 (footage
+    42.18% -> 35.13% of raw, now level with FFV1; pan -63%,
+    ball -33%; see v0.15 results above) (done)
+16. **v0.16** — next incremental release (scope set by the next
     cycle run; candidates in SPEC §9)
 
 ## Contributing

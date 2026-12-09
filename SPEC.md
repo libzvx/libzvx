@@ -1,21 +1,23 @@
 # ZVX — Zero-loss Video eXtended
 
-## Specification v0.14 (DRAFT)
+## Specification v0.15 (DRAFT)
 
 - **Format name:** ZVX — *Zero-loss Video eXtended*
 - **File extension:** `.zvx`
 - **MIME type:** `video/x-zvx` (proposed)
 - **Magic bytes:** `ZVX1` (`0x5A 0x56 0x58 0x31`) at offset 0
 - **License:** MIT (see LICENSE)
-- **Status:** DRAFT — open questions marked with [?]. Container v8
-  and the v0.13 codec below are implemented in libzvx 0.13.0;
-  v0.14 is a speed-only release with a byte-identical bitstream
-  (MC plane row cache, direct decode-table build, motion-search
-  visited-candidate skip — footage encode 8.50 s -> 5.71 s,
-  decode 4.70 s -> 2.70 s on the bench VM).
+- **Status:** DRAFT — open questions marked with [?]. Container v9
+  and the v0.15 codec below are implemented in libzvx 0.15.0
+  (entropy-based mode decision + bit-packed mode/MV section,
+  §3.3/§4.1; footage 42.18% -> 35.13% of raw, level with
+  FFV1). v0.14 was a speed-only release with a byte-identical
+  bitstream (MC plane row cache, direct decode-table build,
+  motion-search visited-candidate skip — footage encode
+  8.50 s -> 5.71 s, decode 4.70 s -> 2.70 s on the bench VM).
   Container v1 (v0.2), v2 (v0.3), v3 (v0.4+), v4
-  (v0.8/v0.9), v5 (v0.10), v6 (v0.11) and v7 (v0.12) files
-  still decode; the v1 payload format is documented in the v0.2 spec
+  (v0.8/v0.9), v5 (v0.10), v6 (v0.11), v7 (v0.12) and v8
+  (v0.13/v0.14) files still decode; the v1 payload format is documented in the v0.2 spec
   for reference, the v2 payload in §3.3/§4.4 below. v0.5 adds
   benchmarks vs FFV1, a demo clip, release polish and the MIT
   license file (see BENCHMARKS.md). v0.6 adds multithreaded
@@ -42,7 +44,12 @@
   of raw and the FFV1 gap to 1.23x. v0.13 splits each context
   by whether the previous symbol was zero (48 tables per tile,
   container v8, §4.2): footage drops to 42.18% of raw and the
-  FFV1 gap to 1.20x.
+  FFV1 gap to 1.20x. v0.15 fixes the mode decision the SAD
+  criterion was getting wrong on noisy footage (entropy-approx
+  costing in both colour domains) and bit-packs the mode/MV
+  section (container v9, §3.3/§4.1): footage drops to 35.13%
+  of raw, level with FFV1 (35.23%), pan drops 63% and ball
+  33%.
 
 ## 1. Goals
 
@@ -127,6 +134,19 @@ Each frame starts with a 12-byte header:
 | payload_len | u32 |
 | reserved | u16 (0) |
 
+- Video payload (v9, container version 9): as v8, except the
+  motion data of predicted frames is bit-packed. After the
+  9-byte payload header: mode bits (1 bit per 16x16 block,
+  raster order, LSB first within each byte; 1 = inter,
+  0 = intra), then MV-same bits (1 bit per inter block,
+  raster order; 1 = the motion vector equals its predictor,
+  the per-component median of the left / top / top-right
+  neighbours' MVs with intra or out-of-frame neighbours
+  counting as (0,0)), then for each inter block whose MV
+  differs from the predictor, two zigzag LEB128 varints of
+  (mv - predictor) in half-pel units, raster order. Tiles
+  follow as in v8. Always 8-bit RGB; HDR and alpha still
+  use v3.
 - Video payload (v8, container version 8): as v7, except each
   coded tile carries 48 per-context frequency tables (the v7
   contexts split by previous-symbol-zero-or-not, §4.2).
@@ -237,12 +257,31 @@ Pipeline per tile: **predict → residual → entropy-code**.
   and did not beat plain MED on synthetic clips.
 - **Inter prediction:** block-based motion compensation, 16x16
   blocks, integer search range ±32 pixels (diamond search) plus
-  half-pel refinement (bilinear interpolation). A block is coded
-  inter only when its motion-compensated SAD beats the MED SAD
-  for that block; otherwise it stays intra. The first frame and
-  every keyframe (default every 30th frame) are intra-only.
+  half-pel refinement (bilinear interpolation). The first frame
+  and every keyframe (default every 30th frame) are intra-only.
   Because the codec is lossless, the encoder's reference frame
   is exactly what the decoder reconstructs — no drift.
+- **Mode decision (encoder only, not part of the bitstream):**
+  until v0.14 a block was coded inter when its
+  motion-compensated SAD beat the MED SAD. That criterion is
+  wrong on noisy content: inter residuals are differences of
+  two noisy frames and have higher entropy than intra
+  residuals even at lower SAD, because coded size is dominated
+  by P(residual = 0). Since v0.15 (8-bit RGB) each block is
+  costed as `sum 256*log2(1+8|residual|)` over its residuals,
+  in both the RGB and YCoCg domains with the min winning
+  (the tile transform is chosen per tile, §4.5, so the block
+  decision must not assume a domain), and the cheaper mode
+  wins; blocks whose intra cost is already negligible skip
+  motion search. Measured: bench footage flips from 58.5%
+  intra blocks to 99.9% and the file shrinks 16.4% from this
+  change alone. Per-block intra predictor selection
+  (MED/W/N/AVG/GRAD/NE) was measured and rejected in v0.15 —
+  non-MED predictors almost never yield exact-zero residuals
+  and code far larger than their SAD suggests — as were
+  larger motion-search ranges (±48/±64 measured worse with
+  the diamond search). HDR/alpha (container v3) still use the
+  SAD decision.
 - **Residual:** the difference between the pixel and its prediction.
   There is no quantization step — the residual is coded directly
   (like FFV1 and JPEG-LS). Since v0.10 an 8-bit RGB tile may
@@ -383,6 +422,8 @@ u32 tile_w, u32 tile_h, u8 tile_flags, then pixel data
 - Tile payload (v8, 8-bit RGB only): as v7, except the coded
   form carries 48 tables (ctx 0..47, §4.2), each stored
   compressed the same way.
+- Tile payload (v9, 8-bit RGB only): identical to v8; only
+  the frame-level mode/MV section changed (§3.3).
 - v0.4 supports RGB 8/10/12/16-bit, with or without alpha; YCbCr
   is still rejected by the encoder.
 
@@ -404,8 +445,9 @@ u32 tile_w, u32 tile_h, u8 tile_flags, then pixel data
   motion-compensated pixel — half-pel averaging happens in
   RGB, then the transform is applied. Context activity is
   computed from the transformed neighbours with the same
-  thresholds. Motion search and intra/inter mode decisions
-  stay in the RGB domain.
+  thresholds. Motion search stays in the RGB domain; since
+  v0.15 the mode decision costs residuals in both domains
+  (§4.1).
 - Encoder selection (not part of the bitstream): a sampled
   gate estimates each domain's coded size from residuals at
   ~1/8 of the tile's pixels (one histogram per domain) and
@@ -495,9 +537,16 @@ u32 tile_w, u32 tile_h, u8 tile_flags, then pixel data
     (byte-identical output to v0.13). Footage encode
     8.50 s -> 5.71 s (-33%), decode 4.70 s -> 2.70 s (-43%);
     sizes unchanged. Done (libzvx 0.14.0).
-15. **v0.15** — Next incremental release; scope set by the next
-    cycle run (candidates: closing the remaining speed/size
-    gap vs FFV1 on real footage; §9 open questions).
+15. **v0.15** — Entropy-based intra/inter mode decision
+    (both colour domains, §4.1) + bit-packed mode/MV section
+    for 8-bit RGB, container v9 (§3.3). Footage 42.18% ->
+    35.13% of raw (-16.7%; FFV1 35.23%, gap closed), pan
+    -63%, ball -33%, noise ~unchanged; encode somewhat slower
+    (per-block entropy costing). Done (libzvx 0.15.0).
+16. **v0.16** — Next incremental release; scope set by the next
+    cycle run (candidates: context/bias refinement now that
+    footage is ~all-intra, encode speed vs FFV1; §9 open
+    questions).
 
 ## 9. Open questions [?]
 

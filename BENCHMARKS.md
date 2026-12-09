@@ -37,33 +37,33 @@ bit-exact (sha256 of the decoded raw matches the source).
 
 | Codec | File size | % of raw | vs FFV1 | Encode | Decode |
 |-------|----------:|---------:|--------:|-------:|-------:|
-| ZVX | 134.8 KiB | 1.00% | 0.07x | 0.43 s | 0.32 s |
-| FFV1 | 1.99 MiB | 15.13% | — | 0.29 s | 0.31 s |
-| x264rgb lossless | 140.4 KiB | 1.04% | 0.07x | 0.12 s | 0.15 s |
+| ZVX | 89.7 KiB | 0.66% | 0.04x | 0.52 s | 0.30 s |
+| FFV1 | 1.99 MiB | 15.13% | — | 0.31 s | 0.35 s |
+| x264rgb lossless | 140.4 KiB | 1.04% | 0.07x | 0.16 s | 0.17 s |
 
 ## pan — 1280x720x30 (raw 79.10 MiB)
 
 | Codec | File size | % of raw | vs FFV1 | Encode | Decode |
 |-------|----------:|---------:|--------:|-------:|-------:|
-| ZVX | 431.2 KiB | 0.53% | 0.07x | 2.59 s | 1.25 s |
-| FFV1 | 6.01 MiB | 7.60% | — | 1.16 s | 0.85 s |
-| x264rgb lossless | 3.62 MiB | 4.57% | 0.60x | 1.62 s | 0.78 s |
+| ZVX | 158.9 KiB | 0.20% | 0.03x | 3.16 s | 1.42 s |
+| FFV1 | 6.01 MiB | 7.60% | — | 1.16 s | 0.97 s |
+| x264rgb lossless | 3.62 MiB | 4.57% | 0.60x | 2.04 s | 0.87 s |
 
 ## noise — 320x240x30 (raw 6.59 MiB)
 
 | Codec | File size | % of raw | vs FFV1 | Encode | Decode |
 |-------|----------:|---------:|--------:|-------:|-------:|
-| ZVX | 6.62 MiB | 100.42% | 0.91x | 0.50 s | 0.06 s |
-| FFV1 | 7.31 MiB | 110.96% | — | 0.30 s | 0.31 s |
-| x264rgb lossless | 6.61 MiB | 100.29% | 0.90x | 0.26 s | 0.09 s |
+| ZVX | 6.61 MiB | 100.34% | 0.90x | 0.70 s | 1.87 s |
+| FFV1 | 7.31 MiB | 110.96% | — | 0.93 s | 2.10 s |
+| x264rgb lossless | 6.61 MiB | 100.29% | 0.90x | 0.40 s | 0.45 s |
 
 ## footage — 1280x720x30 (raw 79.10 MiB)
 
 | Codec | File size | % of raw | vs FFV1 | Encode | Decode |
 |-------|----------:|---------:|--------:|-------:|-------:|
-| ZVX | 33.37 MiB | 42.18% | 1.20x | 5.71 s | 2.70 s |
-| FFV1 | 27.87 MiB | 35.23% | — | 2.27 s | 2.20 s |
-| x264rgb lossless | 44.76 MiB | 56.59% | 1.61x | 11.07 s | 6.65 s |
+| ZVX | 27.79 MiB | 35.13% | 1.00x | 6.29 s | 3.30 s |
+| FFV1 | 27.87 MiB | 35.23% | — | 3.92 s | 5.67 s |
+| x264rgb lossless | 44.76 MiB | 56.59% | 1.61x | 11.44 s | 7.07 s |
 
 ## Encode speed (multithreaded, v0.6)
 
@@ -81,4 +81,4 @@ cores should see more. Raw numbers:
 
 ## Reading
 
-Measured on this VM, on ball ZVX is 0.07x the size of FFV1 (1.0% vs 15.1% of raw); on pan ZVX is 0.07x the size of FFV1 (0.5% vs 7.6% of raw); on noise ZVX is 0.91x the size of FFV1 (100.4% vs 111.0% of raw); on footage ZVX is 1.20x the size of FFV1 (42.2% vs 35.2% of raw). Against lossless x264rgb, on ball ZVX is 0.96x the size of lossless x264rgb; on pan ZVX is 0.12x the size of lossless x264rgb; on noise ZVX is 1.00x the size of lossless x264rgb; on footage ZVX is 0.75x the size of lossless x264rgb. On pure noise ZVX stores essentially the raw frame (raw fallback, as designed — incompressible data cannot be compressed losslessly), so it neither wins nor loses there; FFV1 behaves the same way. ZVX's win on smooth synthetic content comes from its inter prediction and rANS coding, but these are clean synthetic clips — real camera footage with sensor noise and fine texture compresses worse for every codec here. On real camera footage (ParkJoy, first 30 frames at 1280x720) ZVX is 1.20x the size of FFV1 (42.2% vs 35.2% of raw), so the synthetic-clip gap does not fully survive sensor noise and fine texture — that is the honest number to quote.
+Measured on this VM, on ball ZVX is 0.04x the size of FFV1 (0.7% vs 15.1% of raw); on pan ZVX is 0.03x the size of FFV1 (0.2% vs 7.6% of raw); on noise ZVX is 0.90x the size of FFV1 (100.3% vs 111.0% of raw); on footage ZVX is 1.00x the size of FFV1 (35.1% vs 35.2% of raw). Against lossless x264rgb, on ball ZVX is 0.64x the size of lossless x264rgb; on pan ZVX is 0.04x the size of lossless x264rgb; on noise ZVX is 1.00x the size of lossless x264rgb; on footage ZVX is 0.62x the size of lossless x264rgb. On pure noise ZVX stores essentially the raw frame (raw fallback, as designed — incompressible data cannot be compressed losslessly), so it neither wins nor loses there; FFV1 behaves the same way. ZVX's win on smooth synthetic content comes from its inter prediction and rANS coding, but these are clean synthetic clips — real camera footage with sensor noise and fine texture compresses worse for every codec here. On real camera footage (ParkJoy, first 30 frames at 1280x720) ZVX is 1.00x the size of FFV1 (35.1% vs 35.2% of raw), so the synthetic-clip gap does not fully survive sensor noise and fine texture — that is the honest number to quote.
