@@ -350,6 +350,69 @@ size_t zvx_rans_encode_ctx_packed(const uint32_t *packed_syms,
     return 4 + (tcap - tpos);
 }
 
+size_t zvx_rans_encode_ctx_packed4(const uint32_t *packed_syms,
+                                   size_t n, const uint32_t *fc,
+                                   uint8_t *out, size_t out_cap)
+{
+    uint8_t *tmp;
+    size_t tcap = 2 * n + 8, tpos = tcap, i;
+    uint32_t x[4] = { ZVX_RANS_L, ZVX_RANS_L, ZVX_RANS_L,
+                      ZVX_RANS_L };
+    int lane;
+
+    if (packed_syms == NULL || fc == NULL || out == NULL || n == 0)
+        return 0;
+    pthread_once(&rans_inv_once, rans_inv_init);
+    tmp = (uint8_t *)malloc(tcap);
+    if (tmp == NULL)
+        return 0;
+
+    /* Four interleaved lanes (symbol i uses lane i & 3), one
+     * shared backward renorm buffer. Processing in reverse
+     * global order means the emission sequence is, per symbol
+     * from last to first, that symbol's renorm bytes low-first;
+     * stored reversed (the backward buffer), the stream is per
+     * symbol from first to last its renorm bytes in the order
+     * the decoder shifts them in -- exactly as the single-state
+     * stream, just with the state chosen by lane. Each lane's
+     * subsequence is an ordinary rANS stream starting and
+     * ending at ZVX_RANS_L, so a lane with no symbols (n < 4)
+     * simply stores ZVX_RANS_L. Same per-symbol arithmetic and
+     * caller guarantees as zvx_rans_encode_ctx_packed. */
+    for (i = n; i-- > 0;) {
+        uint32_t pk = packed_syms[i];
+        uint32_t packed_fc =
+            fc[((pk >> 16) << 10) | (pk & 0xffffu)];
+        uint32_t f = packed_fc & 0x1fffu;
+        uint32_t cc = packed_fc >> 13;
+        uint32_t x_max =
+            ((ZVX_RANS_L >> ZVX_RANS_PROB_BITS) << 8) * f;
+        uint32_t rem, st;
+        if (f == 0) {
+            free(tmp);
+            return 0;
+        }
+        st = x[i & 3];
+        while (st >= x_max) {
+            tmp[--tpos] = (uint8_t)(st & 0xffu);
+            st >>= 8;
+        }
+        x[i & 3] =
+            ((rans_divmod_fast(st, f, &rem)) << ZVX_RANS_PROB_BITS) +
+            rem + cc;
+    }
+
+    if (out_cap < 16 + (tcap - tpos)) {
+        free(tmp);
+        return 0;
+    }
+    for (lane = 0; lane < 4; lane++)
+        write_u32le(out + 4 * lane, x[lane]);
+    memcpy(out + 16, tmp + tpos, tcap - tpos);
+    free(tmp);
+    return 16 + (tcap - tpos);
+}
+
 int zvx_rans_decoder_init(zvx_rans_decoder *d, const uint8_t *data,
                           size_t len)
 {

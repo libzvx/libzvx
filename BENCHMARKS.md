@@ -37,33 +37,33 @@ bit-exact (sha256 of the decoded raw matches the source).
 
 | Codec | File size | % of raw | vs FFV1 | Encode | Decode |
 |-------|----------:|---------:|--------:|-------:|-------:|
-| ZVX | 53.3 KiB | 0.40% | 0.03x | 0.58 s | 0.31 s |
-| FFV1 | 1.99 MiB | 15.13% | — | 0.31 s | 0.30 s |
-| x264rgb lossless | 140.4 KiB | 1.04% | 0.07x | 0.17 s | 0.14 s |
+| ZVX | 53.9 KiB | 0.40% | 0.03x | 0.63 s | 0.30 s |
+| FFV1 | 1.99 MiB | 15.13% | — | 0.32 s | 0.34 s |
+| x264rgb lossless | 140.4 KiB | 1.04% | 0.07x | 0.15 s | 0.14 s |
 
 ## pan — 1280x720x30 (raw 79.10 MiB)
 
 | Codec | File size | % of raw | vs FFV1 | Encode | Decode |
 |-------|----------:|---------:|--------:|-------:|-------:|
-| ZVX | 61.0 KiB | 0.08% | 0.01x | 2.28 s | 1.36 s |
-| FFV1 | 6.01 MiB | 7.60% | — | 1.02 s | 0.88 s |
-| x264rgb lossless | 3.62 MiB | 4.57% | 0.60x | 1.66 s | 0.86 s |
+| ZVX | 62.8 KiB | 0.08% | 0.01x | 1.99 s | 1.23 s |
+| FFV1 | 6.01 MiB | 7.60% | — | 1.09 s | 0.79 s |
+| x264rgb lossless | 3.62 MiB | 4.57% | 0.60x | 1.81 s | 0.89 s |
 
 ## noise — 320x240x30 (raw 6.59 MiB)
 
 | Codec | File size | % of raw | vs FFV1 | Encode | Decode |
 |-------|----------:|---------:|--------:|-------:|-------:|
-| ZVX | 6.61 MiB | 100.34% | 0.90x | 0.50 s | 0.05 s |
+| ZVX | 6.61 MiB | 100.34% | 0.90x | 0.55 s | 0.07 s |
 | FFV1 | 7.31 MiB | 110.96% | — | 0.30 s | 0.30 s |
-| x264rgb lossless | 6.61 MiB | 100.29% | 0.90x | 0.27 s | 0.09 s |
+| x264rgb lossless | 6.61 MiB | 100.29% | 0.90x | 0.30 s | 0.13 s |
 
 ## footage — 1280x720x30 (raw 79.10 MiB)
 
 | Codec | File size | % of raw | vs FFV1 | Encode | Decode |
 |-------|----------:|---------:|--------:|-------:|-------:|
-| ZVX | 26.09 MiB | 32.98% | 0.94x | 5.26 s | 3.33 s |
-| FFV1 | 27.87 MiB | 35.23% | — | 2.11 s | 2.21 s |
-| x264rgb lossless | 44.76 MiB | 56.59% | 1.61x | 11.18 s | 6.62 s |
+| ZVX | 26.09 MiB | 32.98% | 0.94x | 5.17 s | 3.05 s |
+| FFV1 | 27.87 MiB | 35.23% | — | 2.12 s | 2.08 s |
+| x264rgb lossless | 44.76 MiB | 56.59% | 1.61x | 11.44 s | 6.96 s |
 
 ## Encode speed (multithreaded, v0.6)
 

@@ -1,4 +1,4 @@
-/* test_roundtrip.c - bit-exact round-trip tests for the v0.18 codec.
+/* test_roundtrip.c - bit-exact round-trip tests for the v0.19 codec.
  *
  * Encodes synthetic frames with the library, decodes them back and
  * byte-compares against the source. Any single differing pixel is
@@ -6,7 +6,7 @@
  * context-adaptive), intra round-trips, inter (predicted)
  * sequences, keyframe-only mode, error paths, decoding of v0.2
  * (container v1) and v0.3 (container v2) payloads, HDR bit depths
- * (10/12/16-bit), alpha, and container v2..v11 I/O.
+ * (10/12/16-bit), alpha, and container v2..v12 I/O.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -383,6 +383,124 @@ static void test_rans(void)
         free(stream);
     }
 
+    /* Interleaved 4-state packed rANS (v0.19): 3 contexts,
+     * packed sym|ctx<<16 symbols against fc tables at stride
+     * 1024, decoded by hand per the stream spec (16-byte lane
+     * state header, symbol i on lane i & 3, shared forward
+     * renorm bytes). Covers n < 4 (empty lanes store exactly
+     * ZVX_RANS_L), odd n, a long stream, and zero-frequency
+     * rejection. */
+    {
+        static const size_t ns[] = { 1, 2, 3, 4, 5, 7, 100, 20000 };
+        uint32_t counts[3][511];
+        uint16_t freqs[3 * 511], cums[3 * 511];
+        uint32_t slots[3 * 4096];
+        uint32_t *fc = (uint32_t *)calloc(3 * 1024, sizeof(uint32_t));
+        uint32_t *packed = (uint32_t *)malloc(n * sizeof(uint32_t));
+        uint8_t *stream = (uint8_t *)malloc(2 * n + 32);
+        size_t ni;
+        int c, ok = 1;
+
+        memset(counts, 0, sizeof(counts));
+        for (i = 0; i < n; i++) {
+            s = s * 1664525u + 1013904223u;
+            c = (int)(i % 3);
+            if (c == 0)
+                syms[i] = ((s % 10) < 9) ? 0 : (uint32_t)((s >> 16) % 20);
+            else if (c == 1)
+                syms[i] = (uint32_t)((s >> 16) % 40);
+            else
+                syms[i] = (uint32_t)((s >> 16) % 511);
+            counts[c][syms[i]]++;
+            packed[i] = syms[i] | ((uint32_t)c << 16);
+        }
+        for (c = 0; c < 3; c++) {
+            uint32_t sym;
+            if (zvx_rans_normalize_freq(counts[c], 511,
+                                        freqs + (size_t)c * 511) != 0)
+                ok = 0;
+            zvx_rans_build_tables(freqs + (size_t)c * 511, 511,
+                                  cums + (size_t)c * 511,
+                                  slots + (size_t)c * 4096);
+            for (sym = 0; sym < 511; sym++)
+                fc[((size_t)c << 10) + sym] =
+                    freqs[(size_t)c * 511 + sym] |
+                    ((uint32_t)cums[(size_t)c * 511 + sym] << 13);
+        }
+        CHECK(ok && fc != NULL && packed != NULL && stream != NULL,
+              "rANS packed4 tables build");
+        for (ni = 0; ni < sizeof(ns) / sizeof(ns[0]) && ok; ni++) {
+            size_t m = ns[ni], stream_len, j;
+            uint32_t st[4];
+            const uint8_t *ptr, *end;
+            int lane;
+            stream_len = zvx_rans_encode_ctx_packed4(packed, m, fc,
+                                                     stream,
+                                                     2 * m + 32);
+            if (stream_len < 16) {
+                ok = 0;
+                break;
+            }
+            for (lane = 0; lane < 4; lane++) {
+                st[lane] = (uint32_t)stream[4 * lane] |
+                           ((uint32_t)stream[4 * lane + 1] << 8) |
+                           ((uint32_t)stream[4 * lane + 2] << 16) |
+                           ((uint32_t)stream[4 * lane + 3] << 24);
+                if (st[lane] < ZVX_RANS_L ||
+                    st[lane] >= (1u << 31))
+                    ok = 0;
+                /* A lane with no symbols keeps the initial state. */
+                if ((size_t)lane >= m && st[lane] != ZVX_RANS_L)
+                    ok = 0;
+            }
+            ptr = stream + 16;
+            end = stream + stream_len;
+            for (j = 0; j < m && ok; j++) {
+                uint32_t x, slot, sym, f, cc;
+                c = (int)(packed[j] >> 16);
+                x = st[j & 3];
+                slot = x & (ZVX_RANS_PROB_SIZE - 1);
+                sym = slots[(size_t)c * 4096 + slot];
+                if (sym != (packed[j] & 0xffffu))
+                    ok = 0;
+                f = freqs[(size_t)c * 511 + sym];
+                cc = cums[(size_t)c * 511 + sym];
+                if (f == 0)
+                    ok = 0;
+                x = f * (x >> ZVX_RANS_PROB_BITS) + (slot - cc);
+                while (x < ZVX_RANS_L) {
+                    if (ptr >= end) {
+                        ok = 0;
+                        break;
+                    }
+                    x = (x << 8) | *ptr++;
+                }
+                st[j & 3] = x;
+            }
+            if (st[0] != ZVX_RANS_L || st[1] != ZVX_RANS_L ||
+                st[2] != ZVX_RANS_L || st[3] != ZVX_RANS_L ||
+                ptr != end)
+                ok = 0;
+        }
+        CHECK(ok, "rANS packed4 round-trip (n=1..20000, empty lanes)");
+        /* Zero frequency for an emitted symbol must fail: ctx 0
+         * never produced symbol 500 in the counts above (its
+         * symbols are < 20), so its freq is 0. */
+        {
+            uint32_t bad = 500u | (0u << 16);
+            CHECK((fc[500] & 0x1fffu) == 0 &&
+                      zvx_rans_encode_ctx_packed4(&bad, 1, fc, stream,
+                                                  34) == 0,
+                  "rANS packed4 zero frequency rejected");
+            CHECK(zvx_rans_encode_ctx_packed4(packed, 0, fc, stream,
+                                              32) == 0,
+                  "rANS packed4 n=0 rejected");
+        }
+        free(fc);
+        free(packed);
+        free(stream);
+    }
+
     free(syms);
 }
 
@@ -497,9 +615,9 @@ static void test_inter_sequence(void)
         CHECK(0, "inter sequence setup");
         return;
     }
-    /* The 8-bit frames below are v11 payloads; the decoder must be
+    /* The 8-bit frames below are v12 payloads; the decoder must be
      * told (in real use the version comes from the file header). */
-    zvx_decoder_set_container_version(dec, 11);
+    zvx_decoder_set_container_version(dec, 12);
     r = (uint16_t *)malloc(n * sizeof(uint16_t));
     g = (uint16_t *)malloc(n * sizeof(uint16_t));
     b = (uint16_t *)malloc(n * sizeof(uint16_t));
@@ -611,7 +729,7 @@ static void test_predicted_without_ref(void)
     vi.transfer = ZVX_TRANSFER_SDR;
     enc = zvx_encoder_create(&vi, NULL);
     dec = zvx_decoder_create();
-    zvx_decoder_set_container_version(dec, 11);
+    zvx_decoder_set_container_version(dec, 12);
     r = (uint16_t *)malloc(n * sizeof(uint16_t));
     g = (uint16_t *)malloc(n * sizeof(uint16_t));
     b = (uint16_t *)malloc(n * sizeof(uint16_t));
@@ -745,6 +863,7 @@ out:
 #include "codec9.h"
 #include "codec10.h"
 #include "codec11.h"
+#include "codec12.h"
 
 /* Gradient scaled to the bit depth, shifted by `shift` pixels. */
 static void fill_gradient_depth(uint16_t *r, uint16_t *g, uint16_t *b,
@@ -3137,6 +3256,386 @@ static void test_codec11_beats_v10(void)
     }
 }
 
+/* ------------------------------------------------------------------ */
+/* v0.19: codec12 — v11 with interleaved 4-state rANS tile streams.  */
+/* ------------------------------------------------------------------ */
+
+/* Encode one packed frame with codec12, decode it back, compare
+ * every byte. Returns the coded length, or 0 on failure. */
+static size_t codec12_roundtrip(const uint8_t *packed,
+                                const uint8_t *ref,
+                                int keyframe, uint32_t w, uint32_t h,
+                                uint8_t *decoded, const char *name)
+{
+    size_t max_coded = zvx_codec12_max_size(w, h);
+    uint8_t *coded = (uint8_t *)malloc(max_coded);
+    size_t len = 0;
+    int rc;
+    char buf[128];
+
+    if (coded == NULL) {
+        CHECK(0, name);
+        return 0;
+    }
+    len = zvx_codec12_encode_frame(packed, ref, keyframe, w, h, coded,
+                                   max_coded);
+    snprintf(buf, sizeof(buf), "%s: v12 encode ok", name);
+    CHECK(len > 0, buf);
+    if (len == 0) {
+        free(coded);
+        return 0;
+    }
+    rc = zvx_codec12_decode_frame(coded, len, ref, decoded, w, h);
+    snprintf(buf, sizeof(buf), "%s: v12 decode ok", name);
+    CHECK(rc == 0, buf);
+    snprintf(buf, sizeof(buf), "%s: v12 bit-exact", name);
+    CHECK(rc == 0 &&
+              memcmp(packed, decoded, (size_t)w * h * 3) == 0,
+          buf);
+    free(coded);
+    return len;
+}
+
+static void test_codec12_frames(void)
+{
+    const uint32_t w = 64, h = 48;
+    size_t n = (size_t)w * h, raw = n * 3;
+    uint16_t *r, *g, *b;
+    uint8_t *packed, *decoded, *prev;
+    size_t len;
+
+    r = (uint16_t *)malloc(n * sizeof(uint16_t));
+    g = (uint16_t *)malloc(n * sizeof(uint16_t));
+    b = (uint16_t *)malloc(n * sizeof(uint16_t));
+    packed = (uint8_t *)malloc(raw);
+    decoded = (uint8_t *)malloc(raw);
+    prev = (uint8_t *)malloc(raw);
+    CHECK(r != NULL && g != NULL && b != NULL && packed != NULL &&
+              decoded != NULL && prev != NULL,
+          "v12 frames setup");
+    if (r == NULL || g == NULL || b == NULL || packed == NULL ||
+        decoded == NULL || prev == NULL) {
+        free(r);
+        free(g);
+        free(b);
+        free(packed);
+        free(decoded);
+        free(prev);
+        return;
+    }
+
+    fill_flat(r, g, b, w, h, 128, 200, 30);
+    pack_rgb8(r, g, b, packed, n);
+    len = codec12_roundtrip(packed, NULL, 1, w, h, decoded,
+                            "v12 flat 64x48");
+    CHECK(len > 0 && len < raw, "v12 flat compresses below raw");
+
+    fill_gradient(r, g, b, w, h);
+    pack_rgb8(r, g, b, packed, n);
+    len = codec12_roundtrip(packed, NULL, 1, w, h, decoded,
+                            "v12 gradient 64x48");
+    CHECK(len > 0 && len < raw, "v12 gradient compresses below raw");
+
+    fill_textured_moving(r, g, b, w, h, 0);
+    pack_rgb8(r, g, b, packed, n);
+    len = codec12_roundtrip(packed, NULL, 1, w, h, decoded,
+                            "v12 textured 64x48");
+    CHECK(len > 0 && len < raw, "v12 textured compresses below raw");
+
+    fill_checker(r, g, b, w, h);
+    pack_rgb8(r, g, b, packed, n);
+    codec12_roundtrip(packed, NULL, 1, w, h, decoded,
+                      "v12 checker 64x48");
+
+    /* Noise: raw fallback, no pooled tables stored. */
+    fill_noise(r, g, b, w, h);
+    pack_rgb8(r, g, b, packed, n);
+    len = codec12_roundtrip(packed, NULL, 1, w, h, decoded,
+                            "v12 noise 64x48");
+    CHECK(len > 0 && len <= raw + 64,
+          "v12 noise never exceeds raw + 64 bytes");
+
+    /* Predicted frames: moving square over a gradient. */
+    {
+        int f, ok = 1;
+        for (f = 0; f < 6; f++) {
+            fill_moving(r, g, b, w, h, f);
+            pack_rgb8(r, g, b, packed, n);
+            len = codec12_roundtrip(packed, f == 0 ? NULL : prev,
+                                    f == 0, w, h, decoded,
+                                    "v12 moving sequence");
+            if (len == 0)
+                ok = 0;
+            memcpy(prev, packed, raw);
+        }
+        CHECK(ok, "v12 moving sequence frames round-trip");
+    }
+
+    /* Tiny and odd-sized frames. The 1x1 tile (3 symbols) and
+     * other near-empty tiles take the raw fallback, exactly as
+     * in v11; empty rANS lanes are covered by the packed4 unit
+     * test. */
+    {
+        uint8_t tiny[3 * 3 * 2] = { 10, 20, 30, 40, 50, 60,
+                                    70, 80, 90, 15, 25, 35,
+                                    45, 55, 65, 75, 85, 95 };
+        uint8_t tiny_dec[3 * 3 * 2];
+        codec12_roundtrip(tiny, NULL, 1, 1, 1, tiny_dec, "v12 1x1");
+        codec12_roundtrip(tiny, NULL, 1, 3, 2, tiny_dec, "v12 3x2");
+        codec12_roundtrip(tiny, tiny, 0, 3, 2, tiny_dec,
+                          "v12 3x2 predicted");
+    }
+    {
+        const uint32_t ow = 63, oh = 47;
+        size_t on = (size_t)ow * oh, oraw = on * 3;
+        uint16_t *or_ = (uint16_t *)malloc(on * sizeof(uint16_t));
+        uint16_t *og = (uint16_t *)malloc(on * sizeof(uint16_t));
+        uint16_t *ob = (uint16_t *)malloc(on * sizeof(uint16_t));
+        uint8_t *opacked = (uint8_t *)malloc(oraw);
+        uint8_t *oprev = (uint8_t *)malloc(oraw);
+        uint8_t *odecoded = (uint8_t *)malloc(oraw);
+        CHECK(or_ != NULL && og != NULL && ob != NULL &&
+                  opacked != NULL && oprev != NULL &&
+                  odecoded != NULL,
+              "v12 odd-size setup");
+        if (or_ != NULL && og != NULL && ob != NULL &&
+            opacked != NULL && oprev != NULL && odecoded != NULL) {
+            fill_textured_moving(or_, og, ob, ow, oh, 0);
+            pack_rgb8(or_, og, ob, oprev, on);
+            fill_textured_moving(or_, og, ob, ow, oh, 1);
+            pack_rgb8(or_, og, ob, opacked, on);
+            codec12_roundtrip(opacked, oprev, 0, ow, oh, odecoded,
+                              "v12 odd 63x47 predicted");
+            codec12_roundtrip(oprev, NULL, 1, ow, oh, odecoded,
+                              "v12 odd 63x47 keyframe");
+        }
+        free(or_);
+        free(og);
+        free(ob);
+        free(opacked);
+        free(oprev);
+        free(odecoded);
+    }
+
+    /* Size vs v11 on the same single-tile frame: the only
+     * format change is the 16-byte (was 4-byte) state header,
+     * so a coded tile grows by 12 bytes, give or take the few
+     * renorm bytes the four final states absorb. */
+    {
+        size_t max11 = zvx_codec11_max_size(w, h);
+        size_t max12 = zvx_codec12_max_size(w, h);
+        uint8_t *c11 = (uint8_t *)malloc(max11);
+        uint8_t *c12 = (uint8_t *)malloc(max12);
+        size_t len11, len12;
+        fill_textured_moving(r, g, b, w, h, 0);
+        pack_rgb8(r, g, b, packed, n);
+        len11 = c11 != NULL
+                    ? zvx_codec11_encode_frame(packed, NULL, 1, w, h,
+                                               c11, max11)
+                    : 0;
+        len12 = c12 != NULL
+                    ? zvx_codec12_encode_frame(packed, NULL, 1, w, h,
+                                               c12, max12)
+                    : 0;
+        CHECK(len11 > 0 && len12 >= len11 + 8 &&
+                  len12 <= len11 + 16,
+              "v12 single tile is v11 + ~12 bytes (state header)");
+
+        /* Corrupt lane states / trailing bytes: locate the
+         * single tile (u32 tile_len, then the 9-byte tile
+         * header, then the 16-byte lane state header). */
+        if (len12 > 0) {
+            size_t off, tile_off = 0;
+            int found = 0;
+            for (off = 0; off + 4 <= len12; off++) {
+                uint32_t tlen = (uint32_t)c12[off] |
+                                ((uint32_t)c12[off + 1] << 8) |
+                                ((uint32_t)c12[off + 2] << 16) |
+                                ((uint32_t)c12[off + 3] << 24);
+                uint32_t tw, th;
+                if (off + 4 + tlen != len12 || tlen < 9 + 16)
+                    continue;
+                tw = (uint32_t)c12[off + 4] |
+                     ((uint32_t)c12[off + 5] << 8) |
+                     ((uint32_t)c12[off + 6] << 16) |
+                     ((uint32_t)c12[off + 7] << 24);
+                th = (uint32_t)c12[off + 8] |
+                     ((uint32_t)c12[off + 9] << 8) |
+                     ((uint32_t)c12[off + 10] << 16) |
+                     ((uint32_t)c12[off + 11] << 24);
+                if (tw == w && th == h && !(c12[off + 12] & 0x01)) {
+                    tile_off = off;
+                    found = 1;
+                    break;
+                }
+            }
+            CHECK(found, "v12 corrupt-lane setup locates coded tile");
+            if (found) {
+                uint8_t saved[4];
+                size_t stream_off = tile_off + 4 + 9;
+                memcpy(saved, c12 + stream_off, 4);
+                memset(c12 + stream_off, 0, 4);
+                CHECK(zvx_codec12_decode_frame(c12, len12, NULL,
+                                               decoded, w, h) != 0,
+                      "v12 zero lane state rejected");
+                memset(c12 + stream_off, 0xff, 4);
+                CHECK(zvx_codec12_decode_frame(c12, len12, NULL,
+                                               decoded, w, h) != 0,
+                      "v12 oversized lane state rejected");
+                memcpy(c12 + stream_off, saved, 4);
+                CHECK(zvx_codec12_decode_frame(c12, len12 - 1, NULL,
+                                               decoded, w, h) != 0,
+                      "v12 truncated frame rejected");
+                /* One trailing byte inside the tile: every lane
+                 * ends at 2^23 but a byte is left unconsumed. */
+                {
+                    uint8_t *big = (uint8_t *)malloc(len12 + 1);
+                    uint32_t tlen;
+                    if (big != NULL) {
+                        memcpy(big, c12, len12);
+                        big[len12] = 0;
+                        tlen = (uint32_t)big[tile_off] |
+                               ((uint32_t)big[tile_off + 1] << 8) |
+                               ((uint32_t)big[tile_off + 2] << 16) |
+                               ((uint32_t)big[tile_off + 3] << 24);
+                        tlen++;
+                        big[tile_off] = (uint8_t)(tlen & 0xffu);
+                        big[tile_off + 1] =
+                            (uint8_t)((tlen >> 8) & 0xffu);
+                        big[tile_off + 2] =
+                            (uint8_t)((tlen >> 16) & 0xffu);
+                        big[tile_off + 3] =
+                            (uint8_t)((tlen >> 24) & 0xffu);
+                        CHECK(zvx_codec12_decode_frame(
+                                  big, len12 + 1, NULL, decoded, w,
+                                  h) != 0,
+                              "v12 trailing tile byte rejected");
+                        free(big);
+                    } else {
+                        CHECK(0, "v12 trailing tile byte rejected");
+                    }
+                }
+                CHECK(zvx_codec12_decode_frame(c12, len12, NULL,
+                                               decoded, w, h) == 0 &&
+                          memcmp(packed, decoded, raw) == 0,
+                      "v12 restored frame still bit-exact");
+            }
+        }
+        free(c11);
+        free(c12);
+    }
+
+    /* Multi-tile predicted frame (600x520 crosses the 512 tile
+     * grid in both axes; pooled tables shared by 4 tiles). */
+    {
+        const uint32_t mw = 600, mh = 520;
+        size_t mn = (size_t)mw * mh, mraw = mn * 3;
+        uint16_t *mr = (uint16_t *)malloc(mn * sizeof(uint16_t));
+        uint16_t *mg = (uint16_t *)malloc(mn * sizeof(uint16_t));
+        uint16_t *mb = (uint16_t *)malloc(mn * sizeof(uint16_t));
+        uint8_t *mpacked = (uint8_t *)malloc(mraw);
+        uint8_t *mprev = (uint8_t *)malloc(mraw);
+        uint8_t *mdecoded = (uint8_t *)malloc(mraw);
+        CHECK(mr != NULL && mg != NULL && mb != NULL &&
+                  mpacked != NULL && mprev != NULL &&
+                  mdecoded != NULL,
+              "v12 multi-tile setup");
+        if (mr != NULL && mg != NULL && mb != NULL &&
+            mpacked != NULL && mprev != NULL && mdecoded != NULL) {
+            fill_noisy_moving(mr, mg, mb, mw, mh, 3);
+            pack_rgb8(mr, mg, mb, mprev, mn);
+            fill_noisy_moving(mr, mg, mb, mw, mh, 4);
+            pack_rgb8(mr, mg, mb, mpacked, mn);
+            codec12_roundtrip(mpacked, mprev, 0, mw, mh, mdecoded,
+                              "v12 multi-tile 600x520 predicted");
+            codec12_roundtrip(mprev, NULL, 1, mw, mh, mdecoded,
+                              "v12 multi-tile 600x520 keyframe");
+        }
+        free(mr);
+        free(mg);
+        free(mb);
+        free(mpacked);
+        free(mprev);
+        free(mdecoded);
+    }
+
+    free(r);
+    free(g);
+    free(b);
+    free(packed);
+    free(decoded);
+    free(prev);
+}
+
+/* Backward compatibility: v0.18 (container v11) payloads still
+ * decode through the public decoder. */
+static void test_v11_backward_compat(void)
+{
+    const uint32_t w = 64, h = 48;
+    size_t n = (size_t)w * h, raw = n * 3;
+    uint16_t *r, *g, *b, *dr, *dg, *db;
+    uint8_t *packed, *prev, *coded;
+    size_t max_coded = zvx_codec11_max_size(w, h);
+    zvx_decoder *dec;
+    int f, ok = 1;
+
+    r = (uint16_t *)malloc(n * sizeof(uint16_t));
+    g = (uint16_t *)malloc(n * sizeof(uint16_t));
+    b = (uint16_t *)malloc(n * sizeof(uint16_t));
+    dr = (uint16_t *)malloc(n * sizeof(uint16_t));
+    dg = (uint16_t *)malloc(n * sizeof(uint16_t));
+    db = (uint16_t *)malloc(n * sizeof(uint16_t));
+    packed = (uint8_t *)malloc(raw);
+    prev = (uint8_t *)malloc(raw);
+    coded = (uint8_t *)malloc(max_coded);
+    dec = zvx_decoder_create();
+    CHECK(r != NULL && g != NULL && b != NULL && dr != NULL &&
+              dg != NULL && db != NULL && packed != NULL &&
+              prev != NULL && coded != NULL && dec != NULL,
+          "v11 compat setup");
+    if (r == NULL || g == NULL || b == NULL || dr == NULL ||
+        dg == NULL || db == NULL || packed == NULL || prev == NULL ||
+        coded == NULL || dec == NULL) {
+        ok = 0;
+    } else {
+        zvx_decoder_set_container_version(dec, 11);
+        for (f = 0; f < 4 && ok; f++) {
+            zvx_frame frame;
+            size_t len;
+            fill_moving(r, g, b, w, h, f);
+            pack_rgb8(r, g, b, packed, n);
+            len = zvx_codec11_encode_frame(
+                packed, f == 0 ? NULL : prev, f == 0, w, h, coded,
+                max_coded);
+            memset(&frame, 0, sizeof(frame));
+            frame.width = w;
+            frame.height = h;
+            frame.planes[0] = dr;
+            frame.planes[1] = dg;
+            frame.planes[2] = db;
+            frame.stride[0] = frame.stride[1] = frame.stride[2] = w;
+            if (len == 0 ||
+                zvx_decode_frame(dec, coded, len, &frame) != ZVX_OK ||
+                memcmp(r, dr, n * sizeof(uint16_t)) != 0 ||
+                memcmp(g, dg, n * sizeof(uint16_t)) != 0 ||
+                memcmp(b, db, n * sizeof(uint16_t)) != 0)
+                ok = 0;
+            memcpy(prev, packed, raw);
+        }
+    }
+    CHECK(ok, "v11 payloads decode bit-exact via public decoder");
+    zvx_decoder_destroy(dec);
+    free(r);
+    free(g);
+    free(b);
+    free(dr);
+    free(dg);
+    free(db);
+    free(packed);
+    free(prev);
+    free(coded);
+}
+
 /* Backward compatibility: v0.16/v0.17 (container v10) payloads
  * still decode through the public decoder. */
 static void test_v10_backward_compat(void)
@@ -3552,7 +4051,7 @@ static void test_v7_backward_compat(void)
 }
 
 /* Container round-trip: a 10-bit file is written as version 3, an
- * 8-bit file as version 11; both read back and decode. */
+ * 8-bit file as version 12; both read back and decode. */
 static void test_container_io(void)
 {
     const uint32_t w = 64, h = 48;
@@ -3657,7 +4156,7 @@ static void test_container_io(void)
     free(coded);
     zvx_encoder_destroy(enc);
 
-    /* 8-bit -> container v11. */
+    /* 8-bit -> container v12. */
     vi.bit_depth = 8;
     enc = zvx_encoder_create(&vi, NULL);
     max_coded = zvx_encode_frame_max_size(&vi);
@@ -3680,21 +4179,21 @@ static void test_container_io(void)
         goto out;
     }
     CHECK(zvx_write_header(f, &vi, NULL) == ZVX_OK,
-          "container io: v11 header written");
+          "container io: v12 header written");
     CHECK(zvx_write_frame_header(f, 'V', 0, (uint32_t)out_len) ==
               ZVX_OK,
-          "container io: v11 frame header written");
+          "container io: v12 frame header written");
     CHECK(fwrite(coded, 1, out_len, f) == out_len,
-          "container io: v11 payload written");
+          "container io: v12 payload written");
     rewind(f);
     rc = zvx_read_header_ex(f, &vi2, NULL, &has_audio, &version);
-    CHECK(rc == ZVX_OK && version == 11,
-          "container io: 8-bit file reads back as version 11");
+    CHECK(rc == ZVX_OK && version == 12,
+          "container io: 8-bit file reads back as version 12");
     rc = zvx_read_frame(f, &type, &frame_no, &payload, &payload_len);
     CHECK(rc == ZVX_OK && type == 'V',
-          "container io: v11 frame read back");
+          "container io: v12 frame read back");
     dec = zvx_decoder_create();
-    zvx_decoder_set_container_version(dec, 11);
+    zvx_decoder_set_container_version(dec, 12);
     memset(&frame, 0, sizeof(frame));
     frame.width = w;
     frame.height = h;
@@ -3707,7 +4206,7 @@ static void test_container_io(void)
               memcmp(r, dr, n * sizeof(uint16_t)) == 0 &&
               memcmp(g, dg, n * sizeof(uint16_t)) == 0 &&
               memcmp(b, db, n * sizeof(uint16_t)) == 0,
-          "container io: v11 frame bit-exact");
+          "container io: v12 frame bit-exact");
     zvx_decoder_destroy(dec);
     free(payload);
     fclose(f);
@@ -3762,9 +4261,9 @@ int main(void)
     vi.transfer = ZVX_TRANSFER_SDR;
     enc = zvx_encoder_create(&vi, NULL);
     dec = zvx_decoder_create();
-    /* The 8-bit frames below are v11 payloads; the decoder must be
+    /* The 8-bit frames below are v12 payloads; the decoder must be
      * told (in real use the version comes from the file header). */
-    zvx_decoder_set_container_version(dec, 11);
+    zvx_decoder_set_container_version(dec, 12);
     CHECK(enc != NULL, "encoder context created");
     CHECK(dec != NULL, "decoder context created");
     if (enc == NULL || dec == NULL)
@@ -3898,6 +4397,8 @@ int main(void)
     test_codec10_beats_v9();
     test_codec11_frames();
     test_codec11_beats_v10();
+    test_codec12_frames();
+    test_v11_backward_compat();
     test_v10_backward_compat();
     test_v9_backward_compat();
     test_v8_backward_compat();

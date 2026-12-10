@@ -65,6 +65,29 @@ size_t zvx_rans_encode_ctx_packed(const uint32_t *packed_syms,
                                   size_t n, const uint32_t *fc,
                                   uint8_t *out, size_t out_cap);
 
+/* Interleaved 4-state packed context-adaptive encode (v0.19,
+ * codec12): same packed symbols and fc tables as
+ * zvx_rans_encode_ctx_packed, but symbol i (0-based) is coded
+ * with lane i & 3, each lane an independent rANS state starting
+ * at ZVX_RANS_L. Symbols are still processed in reverse global
+ * order and renorm bytes go into one shared backward buffer, so
+ * the reversed byte stream hands each symbol's renorm bytes to
+ * the forward decoder right after that symbol -- the four
+ * decode chains are independent and can overlap (ILP). Stream
+ * layout: 16-byte header of the four final lane states (4-byte
+ * LE each, lane 0..3), then the renorm bytes in stream order.
+ * A lane with no symbols (n < 4) keeps state ZVX_RANS_L. out
+ * must hold 2*n + 32 bytes. Returns bytes written (including
+ * the 16-byte header), 0 on failure (bad parameters, n == 0, a
+ * zero frequency for an emitted symbol, or out_cap too small).
+ * There is no matching decoder here: codec12 decodes inline in
+ * its reconstruction loop (four states, shared forward byte
+ * pointer, finish = all states back at ZVX_RANS_L and every
+ * byte consumed). */
+size_t zvx_rans_encode_ctx_packed4(const uint32_t *packed_syms,
+                                   size_t n, const uint32_t *fc,
+                                   uint8_t *out, size_t out_cap);
+
 /* Streaming decoder: one rANS step at a time, so the caller can pick
  * a different frequency table per symbol (context-adaptive decode).
  * init reads the 4-byte LE state; the state must be in

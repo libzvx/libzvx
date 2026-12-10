@@ -9,7 +9,8 @@ encode and decode, and a complete container (video + audio + chapters
 - **Magic bytes:** `ZVX1`
 - **License:** MIT (see [LICENSE](LICENSE))
 - **Language:** C11, no dependencies
-- **Status:** v0.18 — working codec with inter prediction,
+- **Status:** v0.19 — working codec with interleaved 4-state
+  rANS (faster decode), inter prediction,
   frame-pooled rANS frequency tables with a per-frame
   60/234-context scheme choice, per-tile colour-transform
   selection (RGB / YCoCg-R / Gdiff / Rdiff), entropy-based
@@ -22,7 +23,7 @@ encode and decode, and a complete container (video + audio + chapters
   decode round-trips are bit-exact, verified by tests.
   Honest headline: ZVX wins big on smooth synthetic content
   and beats both lossless x264rgb and FFV1 on real camera
-  footage (32.98% vs FFV1's 35.23% of raw) — see v0.18
+  footage (32.98% vs FFV1's 35.23% of raw) — see v0.19
   results below. FFV1 still encodes and decodes faster.
 
 ## What is ZVX?
@@ -52,7 +53,10 @@ formats (FFV1, HuffYUV, H.264/AV1 lossless) by combining:
    per frame instead of per tile (one set per colour
    transform present), which pays for a richer 234-context
    scheme (branch x gradient-sign x gradient-size) chosen
-   per frame by exact costing when it wins.
+   per frame by exact costing when it wins. Since v0.19
+   each tile's rANS stream runs four interleaved states
+   (symbol i on lane i mod 4), so the decoder's serial
+   state chain no longer stalls on one dependency.
 3. **Tiles** — frames split into independent 512x512 tiles for real
    multithreaded encode and decode, smooth even at 4K (decode
    since v0.3, encode since v0.6).
@@ -560,6 +564,40 @@ re-encoded with 0.18.0: 27,216 bytes (0.4% of raw; the demo
 is a single tile, so pooling cannot help it). Container
 v1-v10 files still decode.
 
+## v0.19 results
+
+Container v12: speed, at a tiny size cost. The rANS decoder
+is a serial dependency chain — each symbol's state update
+must finish before the next symbol can start — and profiling
+put that chain at ~38% of decode time. Each tile now runs
+**four interleaved rANS states**: symbol i (tile raster
+order) is coded on lane i mod 4, each lane with its own
+state, all four sharing one renorm byte stream (encode
+processes symbols in global reverse order, so the decoder
+reading forward gets each symbol's renorm bytes right after
+decoding it). Contexts, tables, prediction and mode
+decisions are unchanged from v0.18; the only size cost is
+three extra 4-byte lane states per tile, partly absorbed by
+renorm bytes the extra final states hold (~+10.5
+bytes/tile measured). A microbenchmark of the isolated chain
+showed -36% at 4 lanes; end-to-end decode gains are smaller
+because prediction/context work is the rest of the loop.
+
+| Clip | ZVX v0.18 → v0.19 | FFV1 | x264rgb | enc / dec v0.19 |
+|------|-------------------|------|---------|-----------------|
+| footage 1280x720x30 | 32.98% → **32.98%** of raw (+1,888 B) | 35.23% | 56.59% | 5.17 s / 3.05 s |
+| pan 1280x720x30 | 0.08% → **0.08%** of raw (+1,907 B) | 7.60% | 4.57% | 1.99 s / 1.23 s |
+| ball 320x240x60 | 0.40% → **0.40%** of raw (+630 B) | 15.13% | 1.04% | 0.63 s / 0.30 s |
+| noise 320x240x30 | 100.34% → **100.34%** | 110.96% | 100.29% | 0.55 s / 0.07 s |
+
+Official bench, median of 3, all decodes bit-exact (full
+numbers in [BENCHMARKS.md](BENCHMARKS.md)). Footage decode
+3.33 s → 3.05 s (-8%), encode 5.26 s → 5.17 s (within noise
+on this shared-CPU VM; FFV1 2.12 s / 2.08 s in the same
+run). Size is still 0.94x FFV1 and 0.58x lossless x264rgb
+on real footage. Demo clip re-encoded with 0.19.0: 27,528
+bytes (0.4% of raw). Container v1-v11 files still decode.
+
 ## Benchmarks
 
 Measured against FFV1 and lossless x264rgb (via ffmpeg) on
@@ -675,7 +713,11 @@ zvxdec --seek 7 -o frame7.raw clip.zvx
     (RGB/YCoCg-R/Gdiff/Rdiff), container v11 (footage
     34.24% -> 32.98% of raw, 0.94x FFV1; pan -15%; see
     v0.18 results above) (done)
-19. **v0.19** — next incremental release (scope set by the next
+19. **v0.19** — interleaved 4-state rANS per tile (symbol i
+    on lane i mod 4, one shared renorm byte stream),
+    container v12 (footage decode 3.33 s -> 3.05 s, size
+    +~10.5 bytes/tile; see v0.19 results above) (done)
+20. **v0.20** — next incremental release (scope set by the next
     cycle run; candidates in SPEC §9)
 
 ## Contributing

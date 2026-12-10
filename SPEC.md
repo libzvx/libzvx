@@ -1,17 +1,22 @@
 # ZVX — Zero-loss Video eXtended
 
-## Specification v0.18 (DRAFT)
+## Specification v0.19 (DRAFT)
 
 - **Format name:** ZVX — *Zero-loss Video eXtended*
 - **File extension:** `.zvx`
 - **MIME type:** `video/x-zvx` (proposed)
 - **Magic bytes:** `ZVX1` (`0x5A 0x56 0x58 0x31`) at offset 0
 - **License:** MIT (see LICENSE)
-- **Status:** DRAFT — open questions marked with [?]. Container v11
-  is implemented in libzvx 0.18.0 (frame-pooled frequency
-  tables, per-frame 60/234-context scheme, four per-tile
-  colour transforms; footage 34.24% -> 32.98% of raw, 0.94x
-  FFV1; frame format documented in src/codec11.h). Container
+- **Status:** DRAFT — open questions marked with [?]. Container v12
+  is implemented in libzvx 0.19.0 (interleaved 4-state rANS
+  per tile — symbol i on lane i mod 4, one shared renorm
+  byte stream, 16-byte lane-state header; footage decode
+  3.33 s -> 3.05 s at +~10.5 bytes/tile, size still 32.98%
+  of raw, 0.94x FFV1; frame format documented in
+  src/codec12.h). Container v11 was implemented in libzvx
+  0.18.0 (frame-pooled frequency tables, per-frame
+  60/234-context scheme, four per-tile colour transforms;
+  footage 34.24% -> 32.98% of raw; src/codec11.h). Container
   v10 and the v0.16 codec below were implemented in libzvx
   0.16.0/0.17.0 (MED-branch contexts + mode-shift bias,
   §4.1/§4.2; footage 35.13% -> 34.24% of raw, 0.97x FFV1).
@@ -25,8 +30,8 @@
   8.50 s -> 5.71 s, decode 4.70 s -> 2.70 s on the bench VM).
   Container v1 (v0.2), v2 (v0.3), v3 (v0.4+), v4
   (v0.8/v0.9), v5 (v0.10), v6 (v0.11), v7 (v0.12), v8
-  (v0.13/v0.14), v9 (v0.15) and v10 (v0.16/v0.17) files
-  still decode; the v1 payload format is documented in the v0.2 spec
+  (v0.13/v0.14), v9 (v0.15), v10 (v0.16/v0.17) and v11
+  (v0.18) files still decode; the v1 payload format is documented in the v0.2 spec
   for reference, the v2 payload in §3.3/§4.4 below. v0.5 adds
   benchmarks vs FFV1, a demo clip, release polish and the MIT
   license file (see BENCHMARKS.md). v0.6 adds multithreaded
@@ -613,9 +618,16 @@ u32 tile_w, u32 tile_h, u8 tile_flags, then pixel data
     v11 (frame format in src/codec11.h). Footage 34.24% ->
     32.98% of raw (-3.7%; 0.94x FFV1), pan -15%, ball/noise
     ~unchanged. Done (libzvx 0.18.0).
-19. **v0.19** — Next incremental release; scope set by the next
-    cycle run (candidates: interleaved rANS for decode speed,
-    further size, §9 open questions).
+19. **v0.19** — Interleaved 4-state rANS per tile (symbol i
+    on lane i mod 4, shared renorm byte stream, 16-byte
+    lane-state header), container v12 (frame format in
+    src/codec12.h); contexts/tables/prediction unchanged
+    from v0.18. Footage decode 3.33 s -> 3.05 s (-8%),
+    encode ~unchanged, size +~10.5 bytes/tile (32.98% of
+    raw, 0.94x FFV1). Done (libzvx 0.19.0).
+20. **v0.20** — Next incremental release; scope set by the next
+    cycle run (candidates: encode speed — scratch reuse,
+    planar residuals; further size; §9 open questions).
 
 ## 9. Open questions [?]
 
