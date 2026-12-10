@@ -13,6 +13,7 @@
 
 #include <pthread.h>
 #include <stdlib.h>
+#include <string.h>
 
 /* Reciprocals for the exact fast division in rans_divmod:
  * inv[f] = ceil(2^32 / f) for f in 1..4096, built once.
@@ -58,6 +59,13 @@ int zvx_rans_normalize_freq(const uint32_t *counts, int nsyms,
     uint64_t total = 0;
     uint32_t sum = 0;
     int i, present = 0;
+    /* Present-symbol indices in increasing order (v0.17): the
+     * adjustment scan below only walks these instead of the
+     * whole alphabet. The 8-bit codecs use at most 1021
+     * symbols; the HDR codec's alphabet is larger and falls
+     * back to a full scan. */
+    int present_idx[1024];
+    int use_list = nsyms <= 1024;
 
     for (i = 0; i < nsyms; i++)
         total += counts[i];
@@ -70,6 +78,8 @@ int zvx_rans_normalize_freq(const uint32_t *counts, int nsyms,
             freq[i] = 0;
             continue;
         }
+        if (use_list)
+            present_idx[present] = i;
         present++;
         f = (uint32_t)((counts[i] * (uint64_t)ZVX_RANS_PROB_SIZE +
                         total / 2) / total);
@@ -80,10 +90,15 @@ int zvx_rans_normalize_freq(const uint32_t *counts, int nsyms,
         return -1;
 
     /* Adjust the sum to exactly 4096. Rounding can only miss by
-     * less than the symbol count, so these loops are short. */
+     * less than the symbol count, so these loops are short.
+     * Decrement: repeatedly take from the largest freq > 1,
+     * ties to the lowest index (the present list is in index
+     * order, so the strict > comparison keeps that). */
     while (sum > ZVX_RANS_PROB_SIZE) {
         int best = -1;
-        for (i = 0; i < nsyms; i++) {
+        int j, lim = use_list ? present : nsyms;
+        for (j = 0; j < lim; j++) {
+            i = use_list ? present_idx[j] : j;
             if (freq[i] > 1 && (best < 0 || freq[i] > freq[best]))
                 best = i;
         }
@@ -92,16 +107,23 @@ int zvx_rans_normalize_freq(const uint32_t *counts, int nsyms,
         freq[best]--;
         sum--;
     }
-    while (sum < ZVX_RANS_PROB_SIZE) {
+    if (sum < ZVX_RANS_PROB_SIZE) {
+        /* Increment: the old loop added 1 to the largest freq
+         * (ties to the lowest index) repeatedly -- but after
+         * the first increment that symbol is strictly the
+         * largest, so every increment lands on it. One step
+         * is exact (v0.17). */
         int best = -1;
-        for (i = 0; i < nsyms; i++) {
+        int j, lim = use_list ? present : nsyms;
+        for (j = 0; j < lim; j++) {
+            i = use_list ? present_idx[j] : j;
             if (freq[i] > 0 && (best < 0 || freq[i] > freq[best]))
                 best = i;
         }
         if (best < 0)
             return -1;
-        freq[best]++;
-        sum++;
+        freq[best] =
+            (uint16_t)(freq[best] + (ZVX_RANS_PROB_SIZE - sum));
     }
     return 0;
 }
@@ -141,7 +163,7 @@ size_t zvx_rans_encode(const uint32_t *syms, size_t n,
                        uint8_t *out, size_t out_cap)
 {
     uint8_t *tmp;
-    size_t tpos = 0, i;
+    size_t tcap = 2 * n + 8, tpos = tcap, i;
     uint32_t x = ZVX_RANS_L;
 
     if (syms == NULL || freq == NULL || cum == NULL || out == NULL)
@@ -149,10 +171,14 @@ size_t zvx_rans_encode(const uint32_t *syms, size_t n,
     if (n == 0)
         return 0;
     pthread_once(&rans_inv_once, rans_inv_init);
-    tmp = (uint8_t *)malloc(2 * n + 8);
+    tmp = (uint8_t *)malloc(tcap);
     if (tmp == NULL)
         return 0;
 
+    /* Renorm bytes are emitted backward from the end of tmp
+     * (v0.17): the stream stores them reversed, so the segment
+     * tmp[tpos..tcap) is already in stream order and the final
+     * copy is a forward memcpy instead of a scalar reversal. */
     for (i = n; i-- > 0;) {
         uint32_t f = freq[syms[i]];
         uint32_t c = cum[syms[i]];
@@ -163,22 +189,21 @@ size_t zvx_rans_encode(const uint32_t *syms, size_t n,
             return 0;
         }
         while (x >= x_max) {
-            tmp[tpos++] = (uint8_t)(x & 0xffu);
+            tmp[--tpos] = (uint8_t)(x & 0xffu);
             x >>= 8;
         }
         x = ((rans_divmod_fast(x, f, &rem)) << ZVX_RANS_PROB_BITS) +
             rem + c;
     }
 
-    if (out_cap < 4 + tpos) {
+    if (out_cap < 4 + (tcap - tpos)) {
         free(tmp);
         return 0;
     }
     write_u32le(out, x);
-    for (i = 0; i < tpos; i++)
-        out[4 + i] = tmp[tpos - 1 - i];
+    memcpy(out + 4, tmp + tpos, tcap - tpos);
     free(tmp);
-    return 4 + tpos;
+    return 4 + (tcap - tpos);
 }
 
 int zvx_rans_decode(const uint8_t *data, size_t len,
@@ -229,7 +254,7 @@ size_t zvx_rans_encode_ctx(const uint32_t *syms, const uint8_t *ctxs,
                            uint8_t *out, size_t out_cap)
 {
     uint8_t *tmp;
-    size_t tpos = 0, i;
+    size_t tcap = 2 * n + 8, tpos = tcap, i;
     uint32_t x = ZVX_RANS_L;
 
     if (syms == NULL || ctxs == NULL || freqs == NULL || cums == NULL ||
@@ -238,7 +263,7 @@ size_t zvx_rans_encode_ctx(const uint32_t *syms, const uint8_t *ctxs,
     if (n == 0 || nsyms <= 0 || nctx <= 0)
         return 0;
     pthread_once(&rans_inv_once, rans_inv_init);
-    tmp = (uint8_t *)malloc(2 * n + 8);
+    tmp = (uint8_t *)malloc(tcap);
     if (tmp == NULL)
         return 0;
 
@@ -258,22 +283,71 @@ size_t zvx_rans_encode_ctx(const uint32_t *syms, const uint8_t *ctxs,
             return 0;
         }
         while (x >= x_max) {
-            tmp[tpos++] = (uint8_t)(x & 0xffu);
+            tmp[--tpos] = (uint8_t)(x & 0xffu);
             x >>= 8;
         }
         x = ((rans_divmod_fast(x, f, &rem)) << ZVX_RANS_PROB_BITS) +
             rem + cc;
     }
 
-    if (out_cap < 4 + tpos) {
+    if (out_cap < 4 + (tcap - tpos)) {
         free(tmp);
         return 0;
     }
     write_u32le(out, x);
-    for (i = 0; i < tpos; i++)
-        out[4 + i] = tmp[tpos - 1 - i];
+    memcpy(out + 4, tmp + tpos, tcap - tpos);
     free(tmp);
-    return 4 + tpos;
+    return 4 + (tcap - tpos);
+}
+
+size_t zvx_rans_encode_ctx_packed(const uint32_t *packed_syms,
+                                  size_t n, const uint32_t *fc,
+                                  uint8_t *out, size_t out_cap)
+{
+    uint8_t *tmp;
+    size_t tcap = 2 * n + 8, tpos = tcap, i;
+    uint32_t x = ZVX_RANS_L;
+
+    if (packed_syms == NULL || fc == NULL || out == NULL || n == 0)
+        return 0;
+    pthread_once(&rans_inv_once, rans_inv_init);
+    tmp = (uint8_t *)malloc(tcap);
+    if (tmp == NULL)
+        return 0;
+
+    /* One packed load per symbol (freq | cum << 13 at stride
+     * 1024), no per-symbol range checks: the caller guarantees
+     * sym < 1024 and ctx in range (see rans.h). Byte stream
+     * identical to zvx_rans_encode_ctx on the same symbols. */
+    for (i = n; i-- > 0;) {
+        uint32_t pk = packed_syms[i];
+        uint32_t packed_fc =
+            fc[((pk >> 16) << 10) | (pk & 0xffffu)];
+        uint32_t f = packed_fc & 0x1fffu;
+        uint32_t cc = packed_fc >> 13;
+        uint32_t x_max =
+            ((ZVX_RANS_L >> ZVX_RANS_PROB_BITS) << 8) * f;
+        uint32_t rem;
+        if (f == 0) {
+            free(tmp);
+            return 0;
+        }
+        while (x >= x_max) {
+            tmp[--tpos] = (uint8_t)(x & 0xffu);
+            x >>= 8;
+        }
+        x = ((rans_divmod_fast(x, f, &rem)) << ZVX_RANS_PROB_BITS) +
+            rem + cc;
+    }
+
+    if (out_cap < 4 + (tcap - tpos)) {
+        free(tmp);
+        return 0;
+    }
+    write_u32le(out, x);
+    memcpy(out + 4, tmp + tpos, tcap - tpos);
+    free(tmp);
+    return 4 + (tcap - tpos);
 }
 
 int zvx_rans_decoder_init(zvx_rans_decoder *d, const uint8_t *data,

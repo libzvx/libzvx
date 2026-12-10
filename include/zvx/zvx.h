@@ -11,7 +11,7 @@ extern "C" {
 #endif
 
 #define ZVX_VERSION_MAJOR 0
-#define ZVX_VERSION_MINOR 16
+#define ZVX_VERSION_MINOR 17
 #define ZVX_VERSION_PATCH 0
 
 /* Magic bytes at the start of every .zvx file: "ZVX1" */
@@ -78,10 +78,11 @@ typedef struct {
 typedef struct zvx_encoder zvx_encoder;
 typedef struct zvx_decoder zvx_decoder;
 
-/* Library version as "0.16.0". */
+/* Library version as "0.17.0". */
 const char *zvx_version_string(void);
 
-/* --- Encoder (v0.16: 60-context rANS, mode-shift bias) --- */
+/* --- Encoder (v0.17: 60-context rANS, mode-shift bias;
+ * speed-only release, bitstream unchanged from v0.16) --- */
 zvx_encoder *zvx_encoder_create(const zvx_video_info *video,
                                 const zvx_audio_info *audio);
 void zvx_encoder_destroy(zvx_encoder *enc);

@@ -10,7 +10,7 @@
  *
  * (1) 60 rANS contexts instead of 48. Low-activity intra
  * contexts (activity bands 0-1) split by which MED branch
- * fired (see med_branch); high-band intra keeps the v8/v9
+ * fired (see intra_pred3); high-band intra keeps the v8/v9
  * band x channel x prev-symbol split; inter contexts shrink
  * to (act > 32) x channel x prev-symbol, since inter
  * residuals are rare on the content where the mode decision
@@ -28,6 +28,14 @@
  * gradients the systematic +/-1 MED residual is absorbed.
  * The decoder recomputes the same counts from decoded
  * values, so no side information is stored.
+ *
+ * v0.17 is a speed-only release over this codec: SSE2 SAD
+ * (PSADBW + exact half-pel averaging), interior neighbour
+ * fast paths with fused MED/branch/activity/context-base,
+ * split-domain entropy costing with early abort, flat
+ * mode-shift state with cached shifts, packed symbol stream
+ * and packed rANS tables. Output is byte-identical to v0.16
+ * (verified on every bench clip and the demo clip).
  */
 #include "codec10.h"
 #include "codec5.h" /* YCoCg-R */
@@ -35,6 +43,9 @@
 
 #include <math.h>
 #include <pthread.h>
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 #include <stdlib.h>
 #include <string.h>
 
@@ -119,21 +130,6 @@ static int gap_ctx(int act)
     return (act > 8) + (act > 32) + (act > 128);
 }
 
-/* Which MED branch fired for neighbours (W, N, NW) = (a, b, c):
- * 0 when c >= max(a, b) (prediction min(a, b)), 1 when
- * c <= min(a, b) (prediction max(a, b)), 2 otherwise
- * (prediction a + b - c). Must agree with med_predict. */
-static int med_branch(int a, int b, int c)
-{
-    int mn = a < b ? a : b;
-    int mx = a > b ? a : b;
-    if (c >= mx)
-        return 0;
-    if (c <= mn)
-        return 1;
-    return 2;
-}
-
 /* v10 context index. prev2 is whether the previous coded
  * symbol in tile raster order was nonzero; branch is the MED
  * branch (intra only, ignored for inter). Layout:
@@ -156,55 +152,61 @@ static int ctx_index(int inter, int act, int ch, int prev2,
     return 36 + ((band - 2) * 3 + ch) * 2 + prev2;
 }
 
-/* Mode-shift bias state for one tile: cnt[branch][sign][ch]
+/* Mode-shift bias state for one tile: counts per
+ * (branch, sign, channel) bias context
  * [r + 1] counts original intra residuals r in {-1, 0, +1},
  * where r = value - unshifted MED prediction and sign is
  * sign(NE - N) as 0 (>), 1 (<) or 2 (=). Reset per tile, so
  * tiles stay independently decodable. Encoder and decoder
  * update it identically after each intra symbol. */
 typedef struct {
-    uint32_t cnt[3][3][3][3];
+    /* Flat bias-context index k = branch*9 + sign*3 + ch
+     * (v0.17), computed once per pixel-channel by intra_pred3
+     * instead of in both the get and the update. */
+    uint32_t cnt[27][3];
+    /* Cached shift per bias context, recomputed by
+     * mode_shift_update whenever a count changes (v0.17): the
+     * per-symbol read is then one load instead of three loads
+     * and two comparisons. Identical values to recomputing
+     * from the counts on every symbol. */
+    int8_t shift[27];
 } mode_shift_state;
 
-static int mode_shift_sign(int ne, int n)
+static inline int mode_shift_get(const mode_shift_state *st, int k)
 {
-    return ne > n ? 0 : (ne < n ? 1 : 2);
+    return st->shift[k];
 }
 
-/* Shift for the next intra symbol in this bias context: +1
- * when residual +1 has been strictly more frequent than 0
- * (and at least as frequent as -1), -1 when -1 has been
- * strictly more frequent than both, else 0. */
-static int mode_shift_get(const mode_shift_state *st, int branch,
-                          int sign, int ch)
+static inline void mode_shift_update(mode_shift_state *st, int k,
+                                     int r)
 {
-    const uint32_t *c = st->cnt[branch][sign][ch];
-    if (c[2] > c[1] && c[2] >= c[0])
-        return 1;
-    if (c[0] > c[1] && c[0] > c[2])
-        return -1;
-    return 0;
+    if (r >= -1 && r <= 1) {
+        uint32_t *c = st->cnt[k];
+        c[r + 1]++;
+        /* Shift for the next symbol in this bias context: +1
+         * when residual +1 is strictly more frequent than 0
+         * (and at least as frequent as -1), -1 when -1 is
+         * strictly more frequent than both, else 0. */
+        st->shift[k] =
+            (int8_t)(c[2] > c[1] && c[2] >= c[0]
+                         ? 1
+                         : (c[0] > c[1] && c[0] > c[2] ? -1 : 0));
+    }
 }
 
-static void mode_shift_update(mode_shift_state *st, int branch,
-                              int sign, int ch, int r)
-{
-    if (r >= -1 && r <= 1)
-        st->cnt[branch][sign][ch][r + 1]++;
-}
-
-/* Shifted prediction, clamped to the channel range (0..255
- * for RGB/Y, -255..255 for Co/Cg) so the coded residual
- * stays inside the symbol alphabet. */
-static int mode_shift_pred(int pred, int shift, int ycocg, int ch)
+/* Whether shifting pred by shift would clamp to the channel
+ * range (0..255 for RGB/Y, -255..255 for Co/Cg). When it
+ * clamps, the shifted prediction equals pred itself
+ * (pred == 255 with shift +1, or pred == lo with shift -1),
+ * so the coded residual is the unshifted residual r0; when it
+ * does not, the coded residual is r0 - shift. The call sites
+ * use that algebra instead of materialising the shifted
+ * prediction (v0.17); values are identical. */
+static inline int mode_shift_clamps(int pred, int shift, int ycocg,
+                                    int ch)
 {
     int lo = (ycocg && ch > 0) ? -255 : 0;
-    int v = pred + shift;
-    if (v < lo)
-        v = lo;
-    if (v > 255)
-        v = 255;
-    return v;
+    return (shift > 0 && pred >= 255) || (shift < 0 && pred <= lo);
 }
 
 /* Neighbour offsets (W, N, NW, NE, WW, NN, NNE), shared by the
@@ -286,6 +288,116 @@ static void intra_neighbors3_t(const int16_t *t, uint32_t lx,
         }
     }
 }
+
+/* Fused per-channel intra prediction data (v0.17): MED
+ * prediction, MED branch (0 when NW >= max(W, N), prediction
+ * min(W, N); 1 when NW <= min(W, N), prediction max(W, N);
+ * 2 otherwise, prediction W + N - NW), activity (dh + dv)
+ * and mode-shift
+ * sign from the seven neighbours, in one pass. Values are
+ * identical to med_predict, the MED branch, gap_gradients and
+ * sign(NE - N) computed separately (the old code recomputed
+ * min/max for the branch and transposed nb[k][ch] into a
+ * per-channel array for the gradients). */
+static inline void intra_pred3(const int nb[7][3], int pred3[3],
+                               int act3[3], int k3[3],
+                               int ctxbase3[3], int ctxstep3[3])
+{
+    int ch;
+    for (ch = 0; ch < 3; ch++) {
+        int a = nb[0][ch], b = nb[1][ch], c = nb[2][ch];
+        int mn = a < b ? a : b;
+        int mx = a > b ? a : b;
+        int act, band, branch, sign;
+        if (c >= mx) {
+            pred3[ch] = mn;
+            branch = 0;
+        } else if (c <= mn) {
+            pred3[ch] = mx;
+            branch = 1;
+        } else {
+            pred3[ch] = a + b - c;
+            branch = 2;
+        }
+        act = abs(a - nb[4][ch]) + abs(b - c) +
+              abs(b - nb[3][ch]) + abs(a - c) +
+              abs(b - nb[5][ch]) + abs(nb[3][ch] - nb[6][ch]);
+        act3[ch] = act;
+        sign = nb[3][ch] > b ? 0 : (nb[3][ch] < b ? 1 : 2);
+        k3[ch] = branch * 9 + sign * 3 + ch;
+        /* Context index split as base + prev2 * step (v0.17),
+         * so the per-symbol loop needs no ctx_index call:
+         * low band ((band*3+ch)*2+prev2)*3+branch, high band
+         * 36+((band-2)*3+ch)*2+prev2. */
+        band = gap_ctx(act);
+        if (band < 2) {
+            ctxbase3[ch] = ((band * 3 + ch) * 2) * 3 + branch;
+            ctxstep3[ch] = 3;
+        } else {
+            ctxbase3[ch] = 36 + ((band - 2) * 3 + ch) * 2;
+            ctxstep3[ch] = 1;
+        }
+    }
+}
+
+/* Interior intra prediction (v0.17): when lx >= 2, ly >= 2
+ * and lx + 1 < tw every neighbour exists inside the tile, so
+ * the gating switch in intra_neighbors3 is dead and the seven
+ * triples sit at fixed offsets from the pixel pointer (stride
+ * = elements per row). Reading them straight into the
+ * prediction computation avoids materialising nb[7][3] on the
+ * stack per pixel. Same values as intra_pred3 on the gathered
+ * neighbours. */
+#define INTRA_PRED3_DIRECT(TYPE, NAME)                             \
+    static inline void NAME(const TYPE *p, size_t stride,          \
+                            int pred3[3], int act3[3], int k3[3],  \
+                            int ctxbase3[3], int ctxstep3[3])      \
+    {                                                              \
+        const TYPE *wp = p - 3;                                    \
+        const TYPE *np = p - stride;                               \
+        const TYPE *nwp = np - 3;                                  \
+        const TYPE *nep = np + 3;                                  \
+        const TYPE *wwp = p - 6;                                   \
+        const TYPE *nnp = p - 2 * stride;                          \
+        const TYPE *nnep = nnp + 3;                                \
+        int ch;                                                    \
+        for (ch = 0; ch < 3; ch++) {                               \
+            int a = wp[ch], b = np[ch], c = nwp[ch];               \
+            int mn = a < b ? a : b;                                \
+            int mx = a > b ? a : b;                                \
+            int act, band, branch, sign;                           \
+            if (c >= mx) {                                         \
+                pred3[ch] = mn;                                    \
+                branch = 0;                                        \
+            } else if (c <= mn) {                                  \
+                pred3[ch] = mx;                                    \
+                branch = 1;                                        \
+            } else {                                               \
+                pred3[ch] = a + b - c;                             \
+                branch = 2;                                        \
+            }                                                      \
+            act = abs(a - wwp[ch]) + abs(b - c) +                  \
+                  abs(b - nep[ch]) + abs(a - c) +                  \
+                  abs(b - nnp[ch]) + abs(nep[ch] - nnep[ch]);      \
+            act3[ch] = act;                                        \
+            sign = nep[ch] > b ? 0 : (nep[ch] < b ? 1 : 2);        \
+            k3[ch] = branch * 9 + sign * 3 + ch;                   \
+            band = gap_ctx(act);                                   \
+            if (band < 2) {                                        \
+                ctxbase3[ch] =                                     \
+                    ((band * 3 + ch) * 2) * 3 + branch;            \
+                ctxstep3[ch] = 3;                                  \
+            } else {                                               \
+                ctxbase3[ch] = 36 + ((band - 2) * 3 + ch) * 2;     \
+                ctxstep3[ch] = 1;                                  \
+            }                                                      \
+        }                                                          \
+    }
+
+INTRA_PRED3_DIRECT(uint8_t, intra_pred3_u8)
+INTRA_PRED3_DIRECT(int16_t, intra_pred3_i16)
+
+#undef INTRA_PRED3_DIRECT
 
 static uint32_t zigzag(int r)
 {
@@ -771,6 +883,33 @@ static const int16_t *mc_row_plane(mc_row_cache *cache,
     return pl;
 }
 
+#if defined(__SSE2__)
+/* Sum of |cp[i] - pred[i]| over one 48-byte block row (16 RGB
+ * pixels), pred given as three 16-byte vectors. PSADBW sums
+ * eight byte differences per 64-bit lane; the row total is
+ * the same integer the scalar loop computes. */
+static inline uint32_t sad48_vec(const uint8_t *cp, __m128i p0,
+                                 __m128i p1, __m128i p2)
+{
+    __m128i s = _mm_sad_epu8(
+        _mm_loadu_si128((const __m128i *)cp), p0);
+    s = _mm_add_epi32(s, _mm_sad_epu8(
+        _mm_loadu_si128((const __m128i *)(cp + 16)), p1));
+    s = _mm_add_epi32(s, _mm_sad_epu8(
+        _mm_loadu_si128((const __m128i *)(cp + 32)), p2));
+    return (uint32_t)_mm_extract_epi16(s, 0) +
+           (uint32_t)_mm_extract_epi16(s, 4);
+}
+
+static inline uint32_t sad48(const uint8_t *cp, const uint8_t *rp)
+{
+    return sad48_vec(
+        cp, _mm_loadu_si128((const __m128i *)rp),
+        _mm_loadu_si128((const __m128i *)(rp + 16)),
+        _mm_loadu_si128((const __m128i *)(rp + 32)));
+}
+#endif
+
 /* SAD of one block between the current frame and the reference
  * shifted by integer (dx, dy). The reference is clamped at the
  * frame edges, as before.
@@ -802,6 +941,20 @@ static uint32_t block_sad(const uint8_t *cur, const uint8_t *ref,
      * channel, redoing the index and the four bounds checks). */
     if ((int)x0 + dx >= 0 && (int)x1 + dx <= (int)w &&
         (int)y0 + dy >= 0 && (int)y1 + dy <= (int)h) {
+#if defined(__SSE2__)
+        if (x1 - x0 == BLOCK_SIZE) {
+            /* Full-width block: one PSADBW row sum per row,
+             * same row-granular abort as the scalar path. */
+            for (y = y0; y < y1; y++) {
+                sad += sad48(cur + ((size_t)y * w + x0) * 3,
+                             ref + ((size_t)((int)y + dy) * w +
+                                    (uint32_t)((int)x0 + dx)) * 3);
+                if (sad > limit)
+                    return sad;
+            }
+            return sad;
+        }
+#endif
         for (y = y0; y < y1; y++) {
             const uint8_t *cp = cur + ((size_t)y * w + x0) * 3;
             const uint8_t *rp =
@@ -857,6 +1010,68 @@ static uint32_t block_sad_hp(const uint8_t *cur, const uint8_t *ref,
      * x0+ix .. x1+ix and y0+iy .. y1+iy. */
     if ((int)x0 + ix >= 0 && (int)x1 + ix < (int)w &&
         (int)y0 + iy >= 0 && (int)y1 + iy < (int)h) {
+#if defined(__SSE2__)
+        if (x1 - x0 == BLOCK_SIZE) {
+            /* Half-pel row prediction with SSE2: _mm_avg_epu8
+             * is exactly (a + b + 1) / 2 per byte; the diagonal
+             * case widens to 16 bits so (a+b+c+d+2)/4 keeps
+             * its exact rounding (avg of avgs would not). */
+            for (y = y0; y < y1; y++) {
+                const uint8_t *cp = cur + ((size_t)y * w + x0) * 3;
+                const uint8_t *r0 =
+                    ref + ((size_t)((int)y + iy) * w +
+                           (uint32_t)((int)x0 + ix)) * 3;
+                const uint8_t *r1 = r0 + (size_t)w * 3;
+                __m128i pv[3];
+                int j;
+                for (j = 0; j < 3; j++) {
+                    __m128i a = _mm_loadu_si128(
+                        (const __m128i *)(r0 + 16 * j));
+                    if (!fx && !fy) {
+                        pv[j] = a;
+                    } else if (fx && !fy) {
+                        pv[j] = _mm_avg_epu8(a, _mm_loadu_si128(
+                            (const __m128i *)(r0 + 16 * j + 3)));
+                    } else if (!fx && fy) {
+                        pv[j] = _mm_avg_epu8(a, _mm_loadu_si128(
+                            (const __m128i *)(r1 + 16 * j)));
+                    } else {
+                        __m128i b = _mm_loadu_si128(
+                            (const __m128i *)(r0 + 16 * j + 3));
+                        __m128i c = _mm_loadu_si128(
+                            (const __m128i *)(r1 + 16 * j));
+                        __m128i d = _mm_loadu_si128(
+                            (const __m128i *)(r1 + 16 * j + 3));
+                        __m128i zero = _mm_setzero_si128();
+                        __m128i two = _mm_set1_epi16(2);
+                        __m128i lo = _mm_add_epi16(
+                            _mm_add_epi16(
+                                _mm_unpacklo_epi8(a, zero),
+                                _mm_unpacklo_epi8(b, zero)),
+                            _mm_add_epi16(
+                                _mm_unpacklo_epi8(c, zero),
+                                _mm_unpacklo_epi8(d, zero)));
+                        __m128i hi = _mm_add_epi16(
+                            _mm_add_epi16(
+                                _mm_unpackhi_epi8(a, zero),
+                                _mm_unpackhi_epi8(b, zero)),
+                            _mm_add_epi16(
+                                _mm_unpackhi_epi8(c, zero),
+                                _mm_unpackhi_epi8(d, zero)));
+                        pv[j] = _mm_packus_epi16(
+                            _mm_srli_epi16(_mm_add_epi16(lo, two),
+                                           2),
+                            _mm_srli_epi16(_mm_add_epi16(hi, two),
+                                           2));
+                    }
+                }
+                sad += sad48_vec(cp, pv[0], pv[1], pv[2]);
+                if (sad > limit)
+                    return sad;
+            }
+            return sad;
+        }
+#endif
         for (y = y0; y < y1; y++) {
             const uint8_t *cp = cur + ((size_t)y * w + x0) * 3;
             const uint8_t *r0 =
@@ -1009,11 +1224,81 @@ static const uint16_t ent_cost[511] = {
 /* Inter pays mode/MV bits intra does not; charge it ~2 bits. */
 #define ENT_INTER_LAMBDA 512u
 
-/* Intra cost of one block: MED residuals in both domains, min
- * wins. tframe is the whole current frame in YCoCg (int16,
- * stride w), read-only and shared by the mode threads.
+/* Intra cost of one block in one domain: MED residuals,
+ * summed ent_cost. Aborts per row and returns a partial sum
+ * >= limit as soon as it reaches limit (terms are
+ * non-negative, so the exact cost is then >= limit too).
  * Neighbours stop at tile edges exactly as in tile_residuals
- * (missing neighbour = 0 in both domains). */
+ * (missing neighbour = 0). */
+#define BLOCK_COST_INTRA_DOMAIN(TYPE, NAME)                        \
+    static uint32_t NAME(const TYPE *frame, uint32_t w,            \
+                         uint32_t x0, uint32_t x1, uint32_t y0,    \
+                         uint32_t y1, uint32_t tx0, uint32_t ty0,  \
+                         uint32_t limit)                           \
+    {                                                              \
+        uint32_t x, y, cost = 0;                                   \
+        int ch;                                                    \
+        if (x0 > tx0 && y0 > ty0) {                                \
+            /* Interior block: W/N/NW exist for every pixel     \
+             * (blocks never cross tile edges). */              \
+            for (y = y0; y < y1; y++) {                            \
+                const TYPE *cp = frame + ((size_t)y * w + x0) * 3; \
+                const TYPE *wp = cp - 3;                           \
+                const TYPE *np = cp - (size_t)w * 3;               \
+                const TYPE *nwp = np - 3;                          \
+                for (x = x0; x < x1; x++) {                        \
+                    for (ch = 0; ch < 3; ch++)                     \
+                        cost += ent_cost[abs(                      \
+                            cp[ch] -                               \
+                            med_predict(wp[ch], np[ch],            \
+                                        nwp[ch]))];                \
+                    cp += 3;                                       \
+                    wp += 3;                                       \
+                    np += 3;                                       \
+                    nwp += 3;                                      \
+                }                                                  \
+                if (cost >= limit)                                 \
+                    return cost;                                   \
+            }                                                      \
+            return cost;                                           \
+        }                                                          \
+        for (y = y0; y < y1; y++) {                                \
+            uint32_t ly = y - ty0;                                 \
+            for (x = x0; x < x1; x++) {                            \
+                uint32_t lx = x - tx0;                             \
+                const TYPE *cp = frame + ((size_t)y * w + x) * 3;  \
+                const TYPE *wp = lx > 0 ? cp - 3 : NULL;           \
+                const TYPE *np =                                   \
+                    ly > 0 ? cp - (size_t)w * 3 : NULL;            \
+                const TYPE *nwp = (lx > 0 && ly > 0)               \
+                                      ? cp - (size_t)w * 3 - 3     \
+                                      : NULL;                      \
+                for (ch = 0; ch < 3; ch++)                         \
+                    cost += ent_cost[abs(                          \
+                        cp[ch] -                                   \
+                        med_predict(wp ? wp[ch] : 0,               \
+                                    np ? np[ch] : 0,               \
+                                    nwp ? nwp[ch] : 0))];          \
+            }                                                      \
+            if (cost >= limit)                                     \
+                return cost;                                       \
+        }                                                          \
+        return cost;                                               \
+    }
+
+BLOCK_COST_INTRA_DOMAIN(uint8_t, block_cost_intra_rgb)
+BLOCK_COST_INTRA_DOMAIN(int16_t, block_cost_intra_y)
+
+#undef BLOCK_COST_INTRA_DOMAIN
+
+/* Intra cost of one block: MED residuals in both domains, min
+ * wins (exact). tframe is the whole current frame in YCoCg
+ * (int16, stride w), read-only and shared by the mode
+ * threads. v0.17: the domains are costed one at a time, the
+ * second aborting as soon as it cannot beat the first -- the
+ * old code always paid for both. A thread-local hint (last
+ * winning domain) picks the order; order cannot change the
+ * exact min, so threaded output stays byte-identical. */
 static uint32_t block_cost_intra(const uint8_t *cur,
                                  const int16_t *tframe, uint32_t w,
                                  uint32_t bx, uint32_t by,
@@ -1024,47 +1309,151 @@ static uint32_t block_cost_intra(const uint8_t *cur,
     uint32_t x1 = x0 + BLOCK_SIZE < w ? x0 + BLOCK_SIZE : w;
     uint32_t y1 = y0 + BLOCK_SIZE < ty0 + th ? y0 + BLOCK_SIZE
                                              : ty0 + th;
-    uint32_t x, y, cost_rgb = 0, cost_y = 0;
-    int ch;
+    static _Thread_local int y_first = 1;
+    uint32_t first, second;
+    (void)tw;
 
-    for (y = y0; y < y1; y++) {
-        uint32_t ly = y - ty0;
+    if (y_first) {
+        first = block_cost_intra_y(tframe, w, x0, x1, y0, y1, tx0,
+                                   ty0, UINT32_MAX);
+        second = block_cost_intra_rgb(cur, w, x0, x1, y0, y1, tx0,
+                                      ty0, first);
+        if (second < first) {
+            y_first = 0;
+            return second;
+        }
+        return first;
+    }
+    first = block_cost_intra_rgb(cur, w, x0, x1, y0, y1, tx0, ty0,
+                                 UINT32_MAX);
+    second = block_cost_intra_y(tframe, w, x0, x1, y0, y1, tx0,
+                                ty0, first);
+    if (second < first) {
+        y_first = 1;
+        return second;
+    }
+    return first;
+}
+
+/* Fill one block row of motion-compensated RGB pixels
+ * (prow, (x1-x0)*3 bytes) at motion vector (mx, my). Same
+ * arithmetic as mc_pixel; the fast path has every half-pel
+ * tap in-frame. */
+static void fill_mc_row(const uint8_t *ref, uint32_t w, uint32_t h,
+                        uint32_t x0, uint32_t x1, uint32_t y,
+                        int mx, int my, int fast, int ix, int iy,
+                        int fx, int fy, uint8_t *prow)
+{
+    uint32_t x;
+    if (!fast) {
         for (x = x0; x < x1; x++) {
-            uint32_t lx = x - tx0;
-            const uint8_t *cp = cur + ((size_t)y * w + x) * 3;
-            const int16_t *tp = tframe + ((size_t)y * w + x) * 3;
-            /* W, N, NW neighbours, tile-gated, missing = 0. */
-            const uint8_t *wp = lx > 0 ? cp - 3 : NULL;
-            const uint8_t *np = ly > 0 ? cp - (size_t)w * 3 : NULL;
-            const uint8_t *nwp = (lx > 0 && ly > 0)
-                                     ? cp - (size_t)w * 3 - 3
-                                     : NULL;
-            const int16_t *twp = lx > 0 ? tp - 3 : NULL;
-            const int16_t *tnp = ly > 0 ? tp - (size_t)w * 3 : NULL;
-            const int16_t *tnwp = (lx > 0 && ly > 0)
-                                      ? tp - (size_t)w * 3 - 3
-                                      : NULL;
-            (void)tw;
-            for (ch = 0; ch < 3; ch++) {
-                int pred = med_predict(wp ? wp[ch] : 0,
-                                       np ? np[ch] : 0,
-                                       nwp ? nwp[ch] : 0);
-                cost_rgb += ent_cost[abs(cp[ch] - pred)];
-                pred = med_predict(twp ? twp[ch] : 0,
-                                   tnp ? tnp[ch] : 0,
-                                   tnwp ? tnwp[ch] : 0);
-                cost_y += ent_cost[abs(tp[ch] - pred)];
+            int t[3];
+            mc_pixel(ref, w, h, (int)x, (int)y, mx, my, t);
+            prow[0] = (uint8_t)t[0];
+            prow[1] = (uint8_t)t[1];
+            prow[2] = (uint8_t)t[2];
+            prow += 3;
+        }
+        return;
+    }
+    {
+        const uint8_t *r0 =
+            ref + ((size_t)((int)y + iy) * w +
+                   (uint32_t)((int)x0 + ix)) * 3;
+        const uint8_t *r1 = r0 + (size_t)w * 3;
+#if defined(__SSE2__)
+        if (x1 - x0 == BLOCK_SIZE && !(fx && fy)) {
+            /* _mm_avg_epu8 is exactly (a + b + 1) / 2. */
+            int j;
+            for (j = 0; j < 3; j++) {
+                __m128i a = _mm_loadu_si128(
+                    (const __m128i *)(r0 + 16 * j));
+                if (fx)
+                    a = _mm_avg_epu8(a, _mm_loadu_si128(
+                        (const __m128i *)(r0 + 16 * j + 3)));
+                else if (fy)
+                    a = _mm_avg_epu8(a, _mm_loadu_si128(
+                        (const __m128i *)(r1 + 16 * j)));
+                _mm_storeu_si128((__m128i *)(prow + 16 * j), a);
             }
+            return;
+        }
+#endif
+        for (x = x0; x < x1; x++) {
+            if (!fx && !fy) {
+                prow[0] = r0[0];
+                prow[1] = r0[1];
+                prow[2] = r0[2];
+            } else if (fx && !fy) {
+                prow[0] = (uint8_t)((r0[0] + r0[3] + 1) / 2);
+                prow[1] = (uint8_t)((r0[1] + r0[4] + 1) / 2);
+                prow[2] = (uint8_t)((r0[2] + r0[5] + 1) / 2);
+            } else if (!fx && fy) {
+                prow[0] = (uint8_t)((r0[0] + r1[0] + 1) / 2);
+                prow[1] = (uint8_t)((r0[1] + r1[1] + 1) / 2);
+                prow[2] = (uint8_t)((r0[2] + r1[2] + 1) / 2);
+            } else {
+                prow[0] = (uint8_t)(
+                    (r0[0] + r0[3] + r1[0] + r1[3] + 2) / 4);
+                prow[1] = (uint8_t)(
+                    (r0[1] + r0[4] + r1[1] + r1[4] + 2) / 4);
+                prow[2] = (uint8_t)(
+                    (r0[2] + r0[5] + r1[2] + r1[5] + 2) / 4);
+            }
+            prow += 3;
+            r0 += 3;
+            r1 += 3;
         }
     }
-    return cost_rgb < cost_y ? cost_rgb : cost_y;
+}
+
+/* Inter cost of one block in one domain, aborting per row at
+ * limit (partial sum >= limit returned). */
+static uint32_t block_cost_inter_domain(
+    const uint8_t *cur, const int16_t *tframe, const uint8_t *ref,
+    uint32_t w, uint32_t h, uint32_t x0, uint32_t x1, uint32_t y0,
+    uint32_t y1, int mx, int my, int ycocg, uint32_t limit)
+{
+    int ix = mx >> 1, iy = my >> 1;
+    int fx = mx & 1, fy = my & 1;
+    int fast = ((int)x0 + ix >= 0 && (int)x1 + ix < (int)w &&
+                (int)y0 + iy >= 0 && (int)y1 + iy < (int)h);
+    uint32_t y, cost = 0;
+
+    for (y = y0; y < y1; y++) {
+        uint8_t prow[BLOCK_SIZE * 3];
+        uint32_t i, nbytes = (x1 - x0) * 3;
+        fill_mc_row(ref, w, h, x0, x1, y, mx, my, fast, ix, iy,
+                    fx, fy, prow);
+        if (!ycocg) {
+            const uint8_t *cp = cur + ((size_t)y * w + x0) * 3;
+            for (i = 0; i < nbytes; i++)
+                cost += ent_cost[abs(cp[i] - prow[i])];
+        } else {
+            const int16_t *tp = tframe + ((size_t)y * w + x0) * 3;
+            for (i = 0; i < nbytes; i += 3) {
+                int ty[3], ch;
+                ycocg_forward_i(prow[i], prow[i + 1], prow[i + 2],
+                                &ty[0], &ty[1], &ty[2]);
+                for (ch = 0; ch < 3; ch++)
+                    cost += ent_cost[abs(tp[i + ch] - ty[ch])];
+            }
+        }
+        if (cost >= limit)
+            return cost;
+    }
+    return cost;
 }
 
 /* Inter cost of one block at motion vector (mx, my), both
- * domains, min wins. Aborts and returns a value >= limit as
- * soon as both domain partial sums reach limit (the min can
- * then no longer come in under limit), the same early-abort
- * contract as block_sad. */
+ * domains, min wins. The caller only compares the result
+ * against limit (inter wins iff cost < limit), so v0.17
+ * costs one domain first (thread-local winner hint): if it
+ * finishes under limit the min is under limit and the other
+ * domain -- and its per-pixel YCoCg transform -- is skipped;
+ * if it aborts, the other domain decides. The returned value
+ * is < limit exactly when the true min is, which is all the
+ * mode decision reads. */
 static uint32_t block_cost_inter(const uint8_t *cur,
                                  const int16_t *tframe,
                                  const uint8_t *ref,
@@ -1075,61 +1464,18 @@ static uint32_t block_cost_inter(const uint8_t *cur,
     uint32_t x0 = bx * BLOCK_SIZE, y0 = by * BLOCK_SIZE;
     uint32_t x1 = x0 + BLOCK_SIZE < w ? x0 + BLOCK_SIZE : w;
     uint32_t y1 = y0 + BLOCK_SIZE < h ? y0 + BLOCK_SIZE : h;
-    uint32_t x, y, cost_rgb = 0, cost_y = 0;
-    int ch;
-    int ix = mx >> 1, iy = my >> 1;
-    int fx = mx & 1, fy = my & 1;
-    /* Fast path when every half-pel tap is in-frame (same
-     * arithmetic as mc_pixel, no per-pixel clamps). */
-    int fast = ((int)x0 + ix >= 0 && (int)x1 + ix < (int)w &&
-                (int)y0 + iy >= 0 && (int)y1 + iy < (int)h);
+    static _Thread_local int y_first = 1;
+    uint32_t cost;
 
-    for (y = y0; y < y1; y++) {
-        const uint8_t *cp = cur + ((size_t)y * w + x0) * 3;
-        const int16_t *tp = tframe + ((size_t)y * w + x0) * 3;
-        const uint8_t *r0 = fast
-            ? ref + ((size_t)((int)y + iy) * w +
-                     (uint32_t)((int)x0 + ix)) * 3
-            : NULL;
-        const uint8_t *r1 = fast ? r0 + (size_t)w * 3 : NULL;
-        for (x = x0; x < x1; x++) {
-            int t[3], ty[3];
-            if (fast) {
-                if (!fx && !fy) {
-                    t[0] = r0[0];
-                    t[1] = r0[1];
-                    t[2] = r0[2];
-                } else if (fx && !fy) {
-                    t[0] = (r0[0] + r0[3] + 1) / 2;
-                    t[1] = (r0[1] + r0[4] + 1) / 2;
-                    t[2] = (r0[2] + r0[5] + 1) / 2;
-                } else if (!fx && fy) {
-                    t[0] = (r0[0] + r1[0] + 1) / 2;
-                    t[1] = (r0[1] + r1[1] + 1) / 2;
-                    t[2] = (r0[2] + r1[2] + 1) / 2;
-                } else {
-                    t[0] = (r0[0] + r0[3] + r1[0] + r1[3] + 2) / 4;
-                    t[1] = (r0[1] + r0[4] + r1[1] + r1[4] + 2) / 4;
-                    t[2] = (r0[2] + r0[5] + r1[2] + r1[5] + 2) / 4;
-                }
-                r0 += 3;
-                r1 += 3;
-            } else {
-                mc_pixel(ref, w, h, (int)x, (int)y, mx, my, t);
-            }
-            ycocg_forward_i(t[0], t[1], t[2], &ty[0], &ty[1],
-                            &ty[2]);
-            for (ch = 0; ch < 3; ch++) {
-                cost_rgb += ent_cost[abs(cp[ch] - t[ch])];
-                cost_y += ent_cost[abs(tp[ch] - ty[ch])];
-            }
-            cp += 3;
-            tp += 3;
-        }
-        if (cost_rgb >= limit && cost_y >= limit)
-            return cost_rgb < cost_y ? cost_rgb : cost_y;
-    }
-    return cost_rgb < cost_y ? cost_rgb : cost_y;
+    cost = block_cost_inter_domain(cur, tframe, ref, w, h, x0, x1,
+                                   y0, y1, mx, my, y_first, limit);
+    if (cost < limit)
+        return cost;
+    cost = block_cost_inter_domain(cur, tframe, ref, w, h, x0, x1,
+                                   y0, y1, mx, my, !y_first, limit);
+    if (cost < limit)
+        y_first = !y_first;
+    return cost;
 }
 
 /* Motion-vector predictor: per-component median of the left,
@@ -1189,11 +1535,20 @@ static uint32_t motion_search(const uint8_t *cur, const uint8_t *ref,
      * repeat cannot change the outcome — best only decreases,
      * so a candidate that lost (s >= best then) or aborted
      * (partial sum > best then) still cannot win now, where
-     * winning needs s < best. Bit dx+32 of row dy+32. */
-    uint64_t visited[2 * MV_RANGE + 1][2];
-    memset(visited, 0, sizeof(visited));
-    visited[MV_RANGE][MV_RANGE >> 6] |=
-        1ull << (MV_RANGE & 63);
+     * winning needs s < best. */
+    /* Thread-local stamp array instead of a 1 KiB memset per
+     * block (v0.17): a candidate counts as visited when its
+     * stamp equals this search's generation. Same skip
+     * semantics as the bitset it replaces. */
+    static _Thread_local uint32_t
+        visited_stamp[2 * MV_RANGE + 1][2 * MV_RANGE + 1];
+    static _Thread_local uint32_t visited_gen = 0;
+    uint32_t gen = ++visited_gen;
+    if (gen == 0) {
+        memset(visited_stamp, 0, sizeof(visited_stamp));
+        gen = ++visited_gen;
+    }
+    visited_stamp[MV_RANGE][MV_RANGE] = gen;
     static const int nb[8][2] = { { -1, -1 }, { 0, -1 }, { 1, -1 },
                                   { -1, 0 },  { 1, 0 },
                                   { -1, 1 },  { 0, 1 },  { 1, 1 } };
@@ -1208,11 +1563,10 @@ static uint32_t motion_search(const uint8_t *cur, const uint8_t *ref,
             if (ndx < -MV_RANGE || ndx > MV_RANGE ||
                 ndy < -MV_RANGE || ndy > MV_RANGE)
                 continue;
-            if (visited[ndy + MV_RANGE][(ndx + MV_RANGE) >> 6] &
-                (1ull << ((ndx + MV_RANGE) & 63)))
+            if (visited_stamp[ndy + MV_RANGE][ndx + MV_RANGE] ==
+                gen)
                 continue;
-            visited[ndy + MV_RANGE][(ndx + MV_RANGE) >> 6] |=
-                1ull << ((ndx + MV_RANGE) & 63);
+            visited_stamp[ndy + MV_RANGE][ndx + MV_RANGE] = gen;
             s = block_sad(cur, ref, w, h, bx, by, ndx, ndy, best);
             if (s < best) {
                 best = s;
@@ -1250,7 +1604,8 @@ static uint32_t motion_search(const uint8_t *cur, const uint8_t *ref,
 /* ------------------------------------------------------------------ */
 
 /* Compute the residual symbols of one tile, plus each symbol's
- * context. symbols and ctxs must hold tw*th*3 entries each.
+ * context, packed as sym | ctx << 16 (v0.17). packed must
+ * hold tw*th*3 entries.
  * modes/mvs cover the whole frame; ref is NULL for keyframes
  * (all intra). Intra pixels use the MED predictor; the context
  * comes from the activity dh + dv of the seven neighbours
@@ -1291,8 +1646,8 @@ static void tile_residuals(const uint8_t *rgb, const uint8_t *ref,
                            const uint8_t *modes, const int16_t *mvs,
                            uint32_t w, uint32_t h,
                            uint32_t tx0, uint32_t ty0,
-                           uint32_t tw, uint32_t th, uint32_t *symbols,
-                           uint8_t *ctxs)
+                           uint32_t tw, uint32_t th,
+                           uint32_t *packed)
 {
     uint32_t bw = (w + BLOCK_SIZE - 1) / BLOCK_SIZE;
     uint32_t lx, ly;
@@ -1347,43 +1702,64 @@ static void tile_residuals(const uint8_t *rgb, const uint8_t *ref,
                     act = dh + dv;
                     pred = pc[0];
                     r = cur3[ch] - pred;
-                    symbols[idx] = zigzag(r);
-                    ctxs[idx] = (uint8_t)ctx_index(
-                        1, act, ch, prev_sym != 0, 0);
-                    prev_sym = symbols[idx];
-                    idx++;
+                    {
+                        uint32_t sym = zigzag(r);
+                        /* Packed symbol stream (v0.17): symbol
+                         * in the low 16 bits, context above
+                         * it, one store per symbol instead of
+                         * two. */
+                        packed[idx++] =
+                            sym |
+                            ((uint32_t)ctx_index(
+                                 1, act, ch, prev_sym != 0, 0)
+                             << 16);
+                        prev_sym = sym;
+                    }
                 }
             } else {
-                int nb[7][3];
-                if (ycocg)
-                    intra_neighbors3_t(tcur, lx, ly, tw, th, nb);
-                else
-                    intra_neighbors3(rgb, w, x, y, lx, ly, tw, th,
-                                     nb);
+                int pred3[3], act3[3], k3[3];
+                int ctxbase3[3], ctxstep3[3];
+                if (lx >= 2 && ly >= 2 && lx + 1 < tw) {
+                    /* Interior: every neighbour exists (v0.17). */
+                    if (ycocg)
+                        intra_pred3_i16(
+                            tcur + ((size_t)ly * tw + lx) * 3,
+                            (size_t)tw * 3, pred3, act3, k3,
+                            ctxbase3, ctxstep3);
+                    else
+                        intra_pred3_u8(
+                            rgb + ((size_t)y * w + x) * 3,
+                            (size_t)w * 3, pred3, act3, k3,
+                            ctxbase3, ctxstep3);
+                } else {
+                    int nb[7][3];
+                    if (ycocg)
+                        intra_neighbors3_t(tcur, lx, ly, tw, th,
+                                           nb);
+                    else
+                        intra_neighbors3(rgb, w, x, y, lx, ly, tw,
+                                         th, nb);
+                    intra_pred3(nb, pred3, act3, k3, ctxbase3,
+                                ctxstep3);
+                }
                 for (ch = 0; ch < 3; ch++) {
-                    int nb7[7], dh, dv, act, pred, r, branch, sign;
-                    int k;
-                    for (k = 0; k < 7; k++)
-                        nb7[k] = nb[k][ch];
-                    gap_gradients(nb7, &dh, &dv);
-                    act = dh + dv;
-                    pred = med_predict(nb[0][ch], nb[1][ch],
-                                       nb[2][ch]);
-                    branch = med_branch(nb[0][ch], nb[1][ch],
-                                        nb[2][ch]);
-                    sign = mode_shift_sign(nb[3][ch], nb[1][ch]);
-                    r = cur3[ch] -
-                        mode_shift_pred(
-                            pred,
-                            mode_shift_get(&ms, branch, sign, ch),
-                            ycocg, ch);
-                    symbols[idx] = zigzag(r);
-                    ctxs[idx] = (uint8_t)ctx_index(
-                        0, act, ch, prev_sym != 0, branch);
-                    prev_sym = symbols[idx];
-                    mode_shift_update(&ms, branch, sign, ch,
-                                      cur3[ch] - pred);
-                    idx++;
+                    int r0 = cur3[ch] - pred3[ch];
+                    int shift = mode_shift_get(&ms, k3[ch]);
+                    int r = mode_shift_clamps(pred3[ch], shift,
+                                              ycocg, ch)
+                                ? r0
+                                : r0 - shift;
+                    {
+                        uint32_t sym = zigzag(r);
+                        packed[idx++] =
+                            sym |
+                            ((uint32_t)(ctxbase3[ch] +
+                                        (prev_sym != 0) *
+                                            ctxstep3[ch])
+                             << 16);
+                        prev_sym = sym;
+                    }
+                    mode_shift_update(&ms, k3[ch], r0);
                 }
             }
         }
@@ -1595,17 +1971,20 @@ static size_t tile_encode(const uint8_t *rgb, const uint8_t *ref,
 {
     size_t n = (size_t)tw * th * 3;
     size_t raw_len = 9 + n;
-    uint32_t *symbols_rgb = NULL, *symbols_y = NULL;
-    uint8_t *ctxs_rgb = NULL, *ctxs_y = NULL;
-    /* 60 contexts make these ~612 KiB together: heap, not stack. */
+    uint32_t *packed_rgb = NULL, *packed_y = NULL;
+    /* Counts at a padded stride of 1024 (v0.17) so the
+     * histogram index is (ctx << 10) | sym. 60 contexts make
+     * these ~490 KiB together: heap, not stack. */
     uint32_t *counts_rgb = NULL, *counts_y = NULL;
-    uint16_t *freq = NULL, *cum = NULL;
+    uint16_t *freq = NULL;
+    /* Packed freq | cum << 13 at stride 1024 for the rANS
+     * encode loop (v0.17), same packing as decode's fc. */
+    uint32_t *packed_fc = NULL;
     uint8_t *rans_out;
     size_t rans_len, coded_len, i;
     int c, s, nsyms, ycocg;
     uint32_t ly;
-    uint32_t *symbols;
-    uint8_t *ctxs;
+    uint32_t *packed;
     int16_t *tcur = NULL;
     int exact = ((size_t)tw * th <= 8192);
 
@@ -1616,83 +1995,75 @@ static size_t tile_encode(const uint8_t *rgb, const uint8_t *ref,
     ycocg = exact ? -1
                   : tile_gate_ycocg(rgb, ref, modes, mvs, w, h,
                                     tx0, ty0, tw, th);
-    if (ycocg != 1) {
-        symbols_rgb = (uint32_t *)malloc(n * sizeof(uint32_t));
-        ctxs_rgb = (uint8_t *)malloc(n);
-    }
+    if (ycocg != 1)
+        packed_rgb = (uint32_t *)malloc(n * sizeof(uint32_t));
     if (ycocg != 0) {
-        symbols_y = (uint32_t *)malloc(n * sizeof(uint32_t));
-        ctxs_y = (uint8_t *)malloc(n);
+        packed_y = (uint32_t *)malloc(n * sizeof(uint32_t));
         tcur = (int16_t *)malloc(n * sizeof(int16_t));
     }
     if (ycocg != 1)
         counts_rgb = (uint32_t *)malloc(
-            (size_t)ZVX_NCTX * ZVX_SYMS_RGB * sizeof(uint32_t));
+            (size_t)ZVX_NCTX * 1024 * sizeof(uint32_t));
     if (ycocg != 0)
         counts_y = (uint32_t *)malloc(
-            (size_t)ZVX_NCTX * ZVX_SYMS_YCOCG * sizeof(uint32_t));
+            (size_t)ZVX_NCTX * 1024 * sizeof(uint32_t));
     freq = (uint16_t *)malloc((size_t)ZVX_NCTX * ZVX_SYMS_YCOCG *
                               sizeof(uint16_t));
-    cum = (uint16_t *)malloc((size_t)ZVX_NCTX * ZVX_SYMS_YCOCG *
-                             sizeof(uint16_t));
-    if ((ycocg != 1 && (symbols_rgb == NULL || ctxs_rgb == NULL ||
+    packed_fc = (uint32_t *)malloc((size_t)ZVX_NCTX * 1024 *
+                                   sizeof(uint32_t));
+    if ((ycocg != 1 && (packed_rgb == NULL ||
                         counts_rgb == NULL)) ||
-        (ycocg != 0 && (symbols_y == NULL || ctxs_y == NULL ||
-                        tcur == NULL || counts_y == NULL)) ||
-        freq == NULL || cum == NULL) {
-        free(symbols_rgb);
-        free(ctxs_rgb);
-        free(symbols_y);
-        free(ctxs_y);
+        (ycocg != 0 && (packed_y == NULL || tcur == NULL ||
+                        counts_y == NULL)) ||
+        freq == NULL || packed_fc == NULL) {
+        free(packed_rgb);
+        free(packed_y);
         free(tcur);
         free(counts_rgb);
         free(counts_y);
         free(freq);
-        free(cum);
+        free(packed_fc);
         return 0;
     }
 
     if (ycocg != 1) {
         /* RGB residuals (v5 predictors, v10 contexts). */
         tile_residuals(rgb, ref, NULL, 0, modes, mvs, w, h,
-                       tx0, ty0, tw, th, symbols_rgb, ctxs_rgb);
+                       tx0, ty0, tw, th, packed_rgb);
         memset(counts_rgb, 0,
-               (size_t)ZVX_NCTX * ZVX_SYMS_RGB * sizeof(uint32_t));
-        for (i = 0; i < n; i++)
-            counts_rgb[(size_t)ctxs_rgb[i] * ZVX_SYMS_RGB +
-                       symbols_rgb[i]]++;
+               (size_t)ZVX_NCTX * 1024 * sizeof(uint32_t));
+        for (i = 0; i < n; i++) {
+            uint32_t pk = packed_rgb[i];
+            counts_rgb[((pk >> 16) << 10) | (pk & 0xffffu)]++;
+        }
     }
     if (ycocg != 0) {
         /* YCoCg residuals on the transformed tile. */
         transform_tile_ycocg(rgb, w, tx0, ty0, tw, th, tcur);
         tile_residuals(rgb, ref, tcur, 1, modes, mvs, w, h,
-                       tx0, ty0, tw, th, symbols_y, ctxs_y);
+                       tx0, ty0, tw, th, packed_y);
         memset(counts_y, 0,
-               (size_t)ZVX_NCTX * ZVX_SYMS_YCOCG * sizeof(uint32_t));
-        for (i = 0; i < n; i++)
-            counts_y[(size_t)ctxs_y[i] * ZVX_SYMS_YCOCG +
-                     symbols_y[i]]++;
+               (size_t)ZVX_NCTX * 1024 * sizeof(uint32_t));
+        for (i = 0; i < n; i++) {
+            uint32_t pk = packed_y[i];
+            counts_y[((pk >> 16) << 10) | (pk & 0xffffu)]++;
+        }
     }
     free(tcur);
 
     if (ycocg < 0) {
         /* Exact selection for small tiles: the smaller
          * estimated coded size wins; ties go to RGB. */
-        ycocg = (tile_estimate(counts_y, ZVX_SYMS_YCOCG,
-                               ZVX_SYMS_YCOCG) <
-                 tile_estimate(counts_rgb, ZVX_SYMS_RGB,
-                               ZVX_SYMS_RGB));
+        ycocg = (tile_estimate(counts_y, ZVX_SYMS_YCOCG, 1024) <
+                 tile_estimate(counts_rgb, ZVX_SYMS_RGB, 1024));
     }
     nsyms = ycocg ? ZVX_SYMS_YCOCG : ZVX_SYMS_RGB;
-    symbols = ycocg ? symbols_y : symbols_rgb;
-    ctxs = ycocg ? ctxs_y : ctxs_rgb;
-    free(ycocg ? symbols_rgb : symbols_y);
-    free(ycocg ? ctxs_rgb : ctxs_y);
+    packed = ycocg ? packed_y : packed_rgb;
+    free(ycocg ? packed_rgb : packed_y);
 
     for (c = 0; c < ZVX_NCTX; c++) {
-        const uint32_t *cc = ycocg
-                                 ? counts_y + (size_t)c * ZVX_SYMS_YCOCG
-                                 : counts_rgb + (size_t)c * ZVX_SYMS_RGB;
+        const uint32_t *cc = (ycocg ? counts_y : counts_rgb) +
+                             ((size_t)c << 10);
         uint32_t total = 0;
         for (s = 0; s < nsyms; s++)
             total += cc[s];
@@ -1700,43 +2071,47 @@ static size_t tile_encode(const uint8_t *rgb, const uint8_t *ref,
             /* Empty context: no table, never encoded from. */
             memset(freq + (size_t)c * nsyms, 0,
                    (size_t)nsyms * sizeof(uint16_t));
-            memset(cum + (size_t)c * nsyms, 0,
-                   (size_t)nsyms * sizeof(uint16_t));
+            memset(packed_fc + ((size_t)c << 10), 0,
+                   (size_t)nsyms * sizeof(uint32_t));
             continue;
         }
         if (zvx_rans_normalize_freq(cc, nsyms,
                                     freq + (size_t)c * nsyms) != 0) {
-            free(symbols);
-            free(ctxs);
+            free(packed);
             free(counts_rgb);
             free(counts_y);
             free(freq);
-            free(cum);
+            free(packed_fc);
             return 0;
         }
-        zvx_rans_build_tables(freq + (size_t)c * nsyms, nsyms,
-                              cum + (size_t)c * nsyms, NULL);
+        {
+            /* Packed freq | cum << 13 (cum = running sum). */
+            const uint16_t *frow = freq + (size_t)c * nsyms;
+            uint32_t *pfc = packed_fc + ((size_t)c << 10);
+            uint32_t run = 0;
+            for (s = 0; s < nsyms; s++) {
+                pfc[s] = (uint32_t)frow[s] | (run << 13);
+                run += frow[s];
+            }
+        }
     }
 
     free(counts_rgb);
     free(counts_y);
     rans_out = (uint8_t *)malloc(2 * n + 16);
     if (rans_out == NULL) {
-        free(symbols);
-        free(ctxs);
+        free(packed);
         free(freq);
-        free(cum);
+        free(packed_fc);
         return 0;
     }
-    rans_len = zvx_rans_encode_ctx(symbols, ctxs, n, freq, cum,
-                                   nsyms, ZVX_NCTX,
-                                   rans_out, 2 * n + 16);
-    free(symbols);
-    free(ctxs);
+    rans_len = zvx_rans_encode_ctx_packed(packed, n, packed_fc,
+                                          rans_out, 2 * n + 16);
+    free(packed);
     if (rans_len == 0) {
         free(rans_out);
         free(freq);
-        free(cum);
+        free(packed_fc);
         return 0;
     }
     coded_len = 9 + rans_len;
@@ -1756,7 +2131,7 @@ static size_t tile_encode(const uint8_t *rgb, const uint8_t *ref,
         }
         free(rans_out);
         free(freq);
-        free(cum);
+        free(packed_fc);
         return raw_len;
     }
 
@@ -1777,7 +2152,7 @@ static size_t tile_encode(const uint8_t *rgb, const uint8_t *ref,
             if (write_uvarint(out, out_cap, &pos, count) != 0) {
                 free(rans_out);
                 free(freq);
-                free(cum);
+                free(packed_fc);
                 return 0;
             }
             bw.buf = out + pos;
@@ -1799,14 +2174,14 @@ static size_t tile_encode(const uint8_t *rgb, const uint8_t *ref,
              * write past the priced length. */
             free(rans_out);
             free(freq);
-            free(cum);
+            free(packed_fc);
             return 0;
         }
         memcpy(out + pos, rans_out, rans_len);
     }
     free(rans_out);
     free(freq);
-    free(cum);
+    free(packed_fc);
     return coded_len;
 }
 
@@ -2007,8 +2382,9 @@ static void decode_tile_job(tile_job *job)
                                  job->modes[blk] != 0);
                     uint8_t *op = rowp + (size_t)lx * 3;
                     int pred3[3], act3[3];
-                    int branch3[3] = { 0, 0, 0 };
-                    int sign3[3] = { 0, 0, 0 };
+                    int k3[3] = { 0, 0, 0 };
+                    int ctxbase3[3] = { 0, 0, 0 };
+                    int ctxstep3[3] = { 1, 1, 1 };
                     if (inter) {
                         int lbx = (int)(x & (BLOCK_SIZE - 1));
                         int lby = (int)(y & (BLOCK_SIZE - 1));
@@ -2031,41 +2407,49 @@ static void decode_tile_job(tile_job *job)
                             gap_gradients(nb7, &dh, &dv);
                             act3[ch] = dh + dv;
                             pred3[ch] = pc[0];
+                            ctxbase3[ch] =
+                                48 + (((act3[ch] > 32) * 3 + ch) *
+                                      2);
+                            ctxstep3[ch] = 1;
                         }
                     } else {
-                        int nb[7][3];
-                        if (ycocg) {
-                            intra_neighbors3_t(trec, lx, ly, job->tw,
-                                               job->th, nb);
+                        if (lx >= 2 && ly >= 2 && lx + 1 < tw) {
+                            /* Interior: every neighbour exists
+                             * and is already reconstructed
+                             * (v0.17). trec is non-NULL here:
+                             * an intra pixel means need_trec. */
+                            if (ycocg)
+                                intra_pred3_i16(
+                                    trec + ((size_t)ly * tw + lx) *
+                                               3,
+                                    (size_t)tw * 3, pred3, act3, k3,
+                                    ctxbase3, ctxstep3);
+                            else
+                                intra_pred3_u8(
+                                    job->rgb +
+                                        ((size_t)y * job->w + x) * 3,
+                                    (size_t)job->w * 3, pred3, act3,
+                                    k3, ctxbase3, ctxstep3);
                         } else {
-                            intra_neighbors3(job->rgb, job->w, x, y,
-                                             lx, ly, job->tw, job->th,
-                                             nb);
-                        }
-                        for (ch = 0; ch < 3; ch++) {
-                            int nb7[7], dh, dv;
-                            int k;
-                            for (k = 0; k < 7; k++)
-                                nb7[k] = nb[k][ch];
-                            gap_gradients(nb7, &dh, &dv);
-                            act3[ch] = dh + dv;
-                            pred3[ch] = med_predict(nb[0][ch],
-                                                    nb[1][ch],
-                                                    nb[2][ch]);
-                            branch3[ch] = med_branch(nb[0][ch],
-                                                     nb[1][ch],
-                                                     nb[2][ch]);
-                            sign3[ch] =
-                                mode_shift_sign(nb[3][ch],
-                                                nb[1][ch]);
+                            int nb[7][3];
+                            if (ycocg)
+                                intra_neighbors3_t(trec, lx, ly,
+                                                   job->tw, job->th,
+                                                   nb);
+                            else
+                                intra_neighbors3(job->rgb, job->w,
+                                                 x, y, lx, ly,
+                                                 job->tw, job->th,
+                                                 nb);
+                            intra_pred3(nb, pred3, act3, k3,
+                                        ctxbase3, ctxstep3);
                         }
                     }
                     {
                         int px3[3];
                     for (ch = 0; ch < 3; ch++) {
-                        int ctx = ctx_index(inter, act3[ch], ch,
-                                            prev_sym != 0,
-                                            branch3[ch]);
+                        int ctx = ctxbase3[ch] +
+                                  (prev_sym != 0) * ctxstep3[ch];
                         uint32_t sym, slot, s, f, c;
                         int px;
                         /* One rANS step, inlined here (same
@@ -2094,18 +2478,32 @@ static void decode_tile_job(tile_job *job)
                             }
                             dec.x = (dec.x << 8) | *dec.ptr++;
                         }
-                        if (dec.x >= (1u << 31)) {
-                            goto coded_fail;
-                        }
-                        if (inter) {
-                            px = pred3[ch] + unzigzag(sym);
-                        } else {
-                            px = mode_shift_pred(
-                                     pred3[ch],
-                                     mode_shift_get(&ms, branch3[ch],
-                                                    sign3[ch], ch),
-                                     ycocg, ch) +
-                                 unzigzag(sym);
+                        /* No dec.x >= 2^31 check (v0.17): the
+                         * initial state is validated < 2^31,
+                         * every table freq is <= 4096, so
+                         * f*(x>>12)+(slot-c) < 2^31, and the
+                         * renorm shift only runs while
+                         * x < 2^23, keeping (x<<8)|byte < 2^31.
+                         * The check could never fire. */
+                        {
+                            int unz = unzigzag(sym);
+                            if (inter) {
+                                px = pred3[ch] + unz;
+                            } else {
+                                int shift =
+                                    mode_shift_get(&ms, k3[ch]);
+                                /* Coded residual is r0 or
+                                 * r0 - shift (see
+                                 * mode_shift_clamps), so
+                                 * px - pred is unz or
+                                 * unz + shift. */
+                                px = pred3[ch] + unz +
+                                     (mode_shift_clamps(
+                                          pred3[ch], shift, ycocg,
+                                          ch)
+                                          ? 0
+                                          : shift);
+                            }
                         }
                         if (ycocg) {
                             if (ch == 0) {
@@ -2126,8 +2524,7 @@ static void decode_tile_job(tile_job *job)
                             op[ch] = (uint8_t)px;
                         }
                         if (!inter)
-                            mode_shift_update(&ms, branch3[ch],
-                                              sign3[ch], ch,
+                            mode_shift_update(&ms, k3[ch],
                                               px - pred3[ch]);
                     }
                     if (ycocg) {

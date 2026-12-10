@@ -54,6 +54,17 @@ size_t zvx_rans_encode_ctx(const uint32_t *syms, const uint8_t *ctxs,
                            const uint16_t *cums, int nsyms, int nctx,
                            uint8_t *out, size_t out_cap);
 
+/* Packed context-adaptive encode (v0.17, codec10): each entry
+ * of packed_syms is sym | ctx << 16 with sym < 1024, and fc
+ * holds freq | cum << 13 at a padded stride of 1024 per
+ * context (fc[(ctx << 10) | sym]). The caller guarantees the
+ * symbol/context ranges (tile_residuals produces them); a
+ * zero frequency still fails. Same stream layout and out_cap
+ * bound as zvx_rans_encode_ctx. */
+size_t zvx_rans_encode_ctx_packed(const uint32_t *packed_syms,
+                                  size_t n, const uint32_t *fc,
+                                  uint8_t *out, size_t out_cap);
+
 /* Streaming decoder: one rANS step at a time, so the caller can pick
  * a different frequency table per symbol (context-adaptive decode).
  * init reads the 4-byte LE state; the state must be in

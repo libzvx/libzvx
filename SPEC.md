@@ -1,6 +1,6 @@
 # ZVX — Zero-loss Video eXtended
 
-## Specification v0.16 (DRAFT)
+## Specification v0.17 (DRAFT)
 
 - **Format name:** ZVX — *Zero-loss Video eXtended*
 - **File extension:** `.zvx`
@@ -8,9 +8,13 @@
 - **Magic bytes:** `ZVX1` (`0x5A 0x56 0x58 0x31`) at offset 0
 - **License:** MIT (see LICENSE)
 - **Status:** DRAFT — open questions marked with [?]. Container v10
-  and the v0.16 codec below are implemented in libzvx 0.16.0
+  and the v0.16 codec below are implemented in libzvx 0.17.0
   (MED-branch contexts + mode-shift bias, §4.1/§4.2; footage
-  35.13% -> 34.24% of raw, 0.97x FFV1). v0.14 was a speed-only release with a byte-identical
+  35.13% -> 34.24% of raw, 0.97x FFV1). v0.17 is a speed-only
+  release with a byte-identical bitstream (SSE2 SAD, interior
+  neighbour fast paths, split-domain entropy costing, packed
+  symbol/rANS tables — footage encode 7.09 s -> 4.95 s,
+  decode 4.40 s -> 3.50 s on the bench VM). v0.14 was a speed-only release with a byte-identical
   bitstream (MC plane row cache, direct decode-table build,
   motion-search visited-candidate skip — footage encode
   8.50 s -> 5.71 s, decode 4.70 s -> 2.70 s on the bench VM).
@@ -587,9 +591,17 @@ u32 tile_w, u32 tile_h, u8 tile_flags, then pixel data
     pan -54%, ball -41%, noise unchanged; speed somewhat
     slower (per-symbol mode-shift state). Done (libzvx
     0.16.0).
-17. **v0.17** — Next incremental release; scope set by the next
-    cycle run (candidates: encode/decode speed recovery vs
-    FFV1, §9 open questions).
+17. **v0.17** — Faster encode/decode, bitstream unchanged
+    (byte-identical output to v0.16). SSE2 SAD (PSADBW, exact
+    half-pel averaging), interior neighbour fast paths with
+    fused prediction/context computation, split-domain
+    entropy costing with early abort, packed symbol stream
+    and rANS tables, flat mode-shift state. Footage encode
+    7.09 s -> 4.95 s, decode 4.40 s -> 3.50 s; sizes
+    unchanged. Done (libzvx 0.17.0).
+18. **v0.18** — Next incremental release; scope set by the next
+    cycle run (candidates: further size vs FFV1, remaining
+    speed gap, §9 open questions).
 
 ## 9. Open questions [?]
 

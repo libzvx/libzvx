@@ -37,33 +37,33 @@ bit-exact (sha256 of the decoded raw matches the source).
 
 | Codec | File size | % of raw | vs FFV1 | Encode | Decode |
 |-------|----------:|---------:|--------:|-------:|-------:|
-| ZVX | 53.3 KiB | 0.39% | 0.03x | 0.59 s | 0.36 s |
-| FFV1 | 1.99 MiB | 15.13% | — | 0.36 s | 0.32 s |
-| x264rgb lossless | 140.4 KiB | 1.04% | 0.07x | 0.21 s | 0.18 s |
+| ZVX | 53.3 KiB | 0.39% | 0.03x | 0.43 s | 0.34 s |
+| FFV1 | 1.99 MiB | 15.13% | — | 0.31 s | 0.31 s |
+| x264rgb lossless | 140.4 KiB | 1.04% | 0.07x | 0.13 s | 0.15 s |
 
 ## pan — 1280x720x30 (raw 79.10 MiB)
 
 | Codec | File size | % of raw | vs FFV1 | Encode | Decode |
 |-------|----------:|---------:|--------:|-------:|-------:|
-| ZVX | 73.8 KiB | 0.09% | 0.01x | 3.22 s | 1.30 s |
-| FFV1 | 6.01 MiB | 7.60% | — | 1.15 s | 0.93 s |
-| x264rgb lossless | 3.62 MiB | 4.57% | 0.60x | 2.08 s | 0.88 s |
+| ZVX | 73.8 KiB | 0.09% | 0.01x | 1.95 s | 1.21 s |
+| FFV1 | 6.01 MiB | 7.60% | — | 1.10 s | 0.91 s |
+| x264rgb lossless | 3.62 MiB | 4.57% | 0.60x | 1.67 s | 0.82 s |
 
 ## noise — 320x240x30 (raw 6.59 MiB)
 
 | Codec | File size | % of raw | vs FFV1 | Encode | Decode |
 |-------|----------:|---------:|--------:|-------:|-------:|
-| ZVX | 6.61 MiB | 100.34% | 0.90x | 0.59 s | 0.07 s |
-| FFV1 | 7.31 MiB | 110.96% | — | 0.28 s | 0.37 s |
-| x264rgb lossless | 6.61 MiB | 100.29% | 0.90x | 0.30 s | 0.09 s |
+| ZVX | 6.61 MiB | 100.34% | 0.90x | 0.39 s | 0.05 s |
+| FFV1 | 7.31 MiB | 110.96% | — | 0.30 s | 0.30 s |
+| x264rgb lossless | 6.61 MiB | 100.29% | 0.90x | 0.28 s | 0.09 s |
 
 ## footage — 1280x720x30 (raw 79.10 MiB)
 
 | Codec | File size | % of raw | vs FFV1 | Encode | Decode |
 |-------|----------:|---------:|--------:|-------:|-------:|
-| ZVX | 27.08 MiB | 34.24% | 0.97x | 7.09 s | 4.40 s |
-| FFV1 | 27.87 MiB | 35.23% | — | 2.24 s | 2.39 s |
-| x264rgb lossless | 44.76 MiB | 56.59% | 1.61x | 12.18 s | 7.04 s |
+| ZVX | 27.08 MiB | 34.24% | 0.97x | 4.95 s | 3.50 s |
+| FFV1 | 27.87 MiB | 35.23% | — | 2.29 s | 2.13 s |
+| x264rgb lossless | 44.76 MiB | 56.59% | 1.61x | 11.03 s | 6.74 s |
 
 ## Encode speed (multithreaded, v0.6)
 

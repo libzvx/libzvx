@@ -9,7 +9,7 @@ encode and decode, and a complete container (video + audio + chapters
 - **Magic bytes:** `ZVX1`
 - **License:** MIT (see [LICENSE](LICENSE))
 - **Language:** C11, no dependencies
-- **Status:** v0.16 — working codec with inter prediction,
+- **Status:** v0.17 — working codec with inter prediction,
   60-context rANS entropy coding with compressed frequency
   tables, per-tile reversible YCoCg-R
   colour-transform selection, entropy-based intra/inter mode
@@ -23,7 +23,8 @@ encode and decode, and a complete container (video + audio + chapters
   on smooth synthetic content and beats both lossless x264rgb
   and FFV1 on real camera footage (34.24% vs FFV1's 35.23% of
   raw) — see v0.16 results below. FFV1 still encodes and
-  decodes faster.
+  decodes faster, though v0.17 (speed-only, byte-identical
+  bitstream) closes much of the gap.
 
 ## What is ZVX?
 
@@ -456,6 +457,54 @@ while shared-CPU host load makes cross-run times rough,
 speed recovery is the obvious next target. Demo clip
 re-encoded: 46,041 → 27,186 bytes (0.4% of raw).
 
+## v0.17 results
+
+Speed recovery, bitstream unchanged: output is byte-identical
+to v0.16 on every bench clip and the demo clip (same sizes,
+same sha256), so this release is purely encode/decode time.
+Profile first (gprof, single thread): motion-search SAD,
+tile residuals, the entropy mode decision and the rANS
+encode loop were the hot spots. Changes, all exact:
+
+1. **SSE2 SAD.** Integer motion search uses PSADBW row sums;
+   half-pel uses `_mm_avg_epu8` (exactly `(a+b+1)/2`) and a
+   16-bit widening for the diagonal case so `(a+b+c+d+2)/4`
+   keeps its rounding (avg-of-avgs would not). Scalar
+   fallback off x86-64.
+2. **Interior neighbour fast paths.** Away from tile edges
+   every neighbour exists, so encode/decode read them at
+   fixed offsets and compute MED prediction, MED branch,
+   activity, mode-shift index and the context base in one
+   fused pass instead of the gating switch plus separate
+   branch/sign/context computations per symbol.
+3. **Split-domain entropy costing.** The mode decision costs
+   one colour domain first (thread-local winner hint) and
+   the second only until it cannot win / cannot come under
+   the inter limit, instead of always paying for both.
+4. **Packed streams and tables.** Symbols travel as
+   `sym | ctx << 16`, counts and rANS freq/cum tables use a
+   padded 1024 stride (`freq | cum << 13`, one load per
+   symbol), renorm bytes are emitted backward so the final
+   copy is a forward memcpy, frequency normalization scans
+   only present symbols and does the increment adjustment
+   in one exact step, and the mode-shift state is flat with
+   cached shifts.
+
+| Clip | ZVX size (unchanged) | enc v0.16 → v0.17 | dec v0.16 → v0.17 |
+|------|----------------------|-------------------|-------------------|
+| footage 1280x720x30 | 34.24% of raw | 7.09 s → **4.95 s** | 4.40 s → **3.50 s** |
+| pan 1280x720x30 | 0.09% of raw | 3.22 s → **1.95 s** | 1.30 s → **1.21 s** |
+| ball 320x240x60 | 0.39% of raw | 0.59 s → **0.43 s** | 0.36 s → **0.34 s** |
+| noise 320x240x30 | 100.34% of raw | 0.59 s → **0.39 s** | 0.07 s → **0.05 s** |
+
+Official bench, median of 3, all decodes bit-exact (full
+numbers in [BENCHMARKS.md](BENCHMARKS.md)). Cross-run times
+on this shared-CPU VM are rough, but the direction is
+consistent across clips and single-thread runs (footage
+encode ~8.8 s → ~5.9 s, decode ~4.9 s → ~4.7 s). FFV1 still
+encodes/decodes footage faster (2.29 s / 2.13 s in the same
+run). Demo clip re-encodes byte-identical (27,186 bytes).
+
 ## Benchmarks
 
 Measured against FFV1 and lossless x264rgb (via ffmpeg) on
@@ -561,7 +610,12 @@ zvxdec --seek 7 -o frame7.raw clip.zvx
     mode-shift bias, container v10 (footage 35.13% -> 34.24%
     of raw, 0.97x FFV1; pan -54%, ball -41%; see v0.16
     results above) (done)
-17. **v0.17** — next incremental release (scope set by the next
+17. **v0.17** — faster encode/decode, bitstream unchanged
+    (byte-identical output to v0.16; SSE2 SAD, interior
+    neighbour fast paths, split-domain entropy costing,
+    packed symbol/rANS tables; footage enc 7.09 s -> 4.95 s,
+    dec 4.40 s -> 3.50 s; see v0.17 results above) (done)
+18. **v0.18** — next incremental release (scope set by the next
     cycle run; candidates in SPEC §9)
 
 ## Contributing
