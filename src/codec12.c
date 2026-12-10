@@ -1,4 +1,4 @@
-/* codec12.c - v12 frame codec (ZVX v0.19): the v11 codec
+/* codec12.c - v12 frame codec (ZVX v0.19, speed work in v0.20): the v11 codec
  * (frame-pooled rANS frequency tables, per-frame
  * 60/234-context scheme choice, per-tile choice among RGB /
  * YCoCg-R / Gdiff / Rdiff, MED intra prediction, mode-shift
@@ -619,13 +619,29 @@ static int read_uvarint(const uint8_t *data, size_t len, size_t *pos,
 /* third of frequencies are 1 (freq - 1 = 0).                         */
 /* ------------------------------------------------------------------ */
 
-static int eg_bits(uint32_t v)
+/* floor(log2(v + 1)) via clz (v0.20; callers pass table
+ * gaps/frequencies, always far from UINT32_MAX, but keep the
+ * old wrap-to-zero behaviour exact rather than clz(0)). */
+static inline int eg_lz(uint32_t v)
 {
     uint32_t code = v + 1;
-    int lz = 0;
-    while (code >>= 1)
-        lz++;
-    return 2 * lz + 1;
+    if (code == 0)
+        return 0;
+#if defined(__GNUC__) || defined(__clang__)
+    return 31 - __builtin_clz(code);
+#else
+    {
+        int lz = 0;
+        while (code >>= 1)
+            lz++;
+        return lz;
+    }
+#endif
+}
+
+static int eg_bits(uint32_t v)
+{
+    return 2 * eg_lz(v) + 1;
 }
 
 static size_t uvarint_len(uint32_t v)
@@ -657,6 +673,24 @@ static size_t table_coded_len(const uint16_t *freq, int nsyms)
     return uvarint_len(count) + (bits + 7) / 8;
 }
 
+/* table_coded_len over a present-symbol list (increasing
+ * symbol order, freq[s] != 0 for each): same value, no scan
+ * over absent symbols (v0.20). */
+static size_t table_coded_len_present(const uint16_t *freq,
+                                      const uint16_t *present,
+                                      int npresent)
+{
+    size_t bits = 0;
+    int prev = -1, j;
+    for (j = 0; j < npresent; j++) {
+        int s = present[j];
+        bits += (size_t)eg_bits((uint32_t)(s - prev - 1)) +
+                (size_t)eg_bits((uint32_t)freq[s] - 1u);
+        prev = s;
+    }
+    return uvarint_len((uint32_t)npresent) + (bits + 7) / 8;
+}
+
 typedef struct {
     uint8_t *buf;
     size_t byte_pos;
@@ -682,10 +716,7 @@ static void bw_put_bits(bit_writer *bw, uint32_t v, int n)
 static void bw_put_eg(bit_writer *bw, uint32_t v)
 {
     uint32_t code = v + 1;
-    int lz = 0;
-    uint32_t t = code;
-    while (t >>= 1)
-        lz++;
+    int lz = eg_lz(v);
     if (lz > 0)
         bw_put_bits(bw, 0, lz);
     bw_put_bits(bw, code, lz + 1);
@@ -1882,8 +1913,21 @@ static uint64_t exact_cost_counts(const uint32_t *counts, int nctx,
         uint64_t total = 0;
         uint16_t *frow = freq_out ? freq_out + (size_t)c * nsyms
                                   : freq_row;
-        for (s = 0; s < nsyms; s++)
+        /* One scan collects the present symbols (v0.20); the
+         * cost and table-length passes then walk only those.
+         * Normalization gives every present symbol freq >= 1
+         * and absent symbols 0, so the present list of the
+         * counts is exactly the present list of the freq row.
+         * nsyms <= 1021 in this codec. */
+        uint16_t present[ZVX_SYMS_YCOCG];
+        int npresent = 0, j;
+        for (s = 0; s < nsyms; s++) {
+            /* Branchless: present[] is overwritten until a
+             * symbol is actually present. */
+            present[npresent] = (uint16_t)s;
+            npresent += cc[s] != 0;
             total += cc[s];
+        }
         if (total == 0) {
             memset(frow, 0, (size_t)nsyms * sizeof(uint16_t));
             cost += (uint64_t)8 * COST_SCALE; /* 1 table byte */
@@ -1891,11 +1935,13 @@ static uint64_t exact_cost_counts(const uint32_t *counts, int nctx,
         }
         if (zvx_rans_normalize_freq(cc, nsyms, frow) != 0)
             return UINT64_MAX;
-        for (s = 0; s < nsyms; s++)
-            if (cc[s] != 0)
-                cost += (uint64_t)cc[s] * bits[frow[s]];
-        cost += (uint64_t)table_coded_len(frow, nsyms) * 8 *
-                COST_SCALE;
+        for (j = 0; j < npresent; j++) {
+            s = present[j];
+            cost += (uint64_t)cc[s] * bits[frow[s]];
+        }
+        cost += (uint64_t)table_coded_len_present(frow, present,
+                                                  npresent) *
+                8 * COST_SCALE;
     }
     return cost;
 }
@@ -2103,8 +2149,20 @@ static void gate_estimates(const gate_state *gs, uint32_t tw,
 
 /* One tile encode job, carried through phase A (gate +
  * residuals + histogram), pooling, and phase B (raw decision
- * + rANS encode into scratch). scratch holds 9 + tw*th*3
- * bytes, the raw tile size and the largest a tile can be. */
+ * + rANS encode into scratch). All buffers are frame-arena
+ * slots owned by the frame encoder (v0.20 scratch reuse;
+ * see the arena comment at the frame functions) -- phases
+ * never allocate or free. scratch holds 9 + 2*tw*th*3 + 32
+ * bytes: phase A overlays the transformed tile (tcur, 2
+ * bytes per symbol) on it, phase B rANS-encodes directly
+ * into scratch + 9 (the stream is at most 16 + 2*n bytes
+ * and only kept when under the raw size n, so the tile
+ * itself still never exceeds 9 + n). packed is this tile's
+ * packed-symbol slot; counts its 234-context histogram slot
+ * (phase A also overlays the small-tile second candidate's
+ * packed symbols on it -- the histogram is only built after
+ * the winner is known); counts60 is the small-tile costing
+ * histogram slot. */
 typedef struct {
     const uint8_t *rgb;
     const uint8_t *ref;
@@ -2116,8 +2174,9 @@ typedef struct {
     const uint8_t *ctxmap;  /* 234 -> 60 map, frame-shared */
     int dom;                /* winning transform (phase A) */
     int failed;
-    uint32_t *packed;       /* winner's packed symbols */
-    uint32_t *counts;       /* winner's 234-context counts */
+    uint32_t *packed;       /* packed-symbol slot (winner) */
+    uint32_t *counts;       /* 234-context counts slot */
+    uint32_t *counts60;     /* small-tile 60-context slot */
     uint8_t *scratch;
     size_t len;             /* tile length (phase B) */
     int raw;                /* stored raw (phase B) */
@@ -2153,9 +2212,13 @@ static void tile_phase_a(void *arg)
     size_t n = (size_t)job->tw * job->th * 3;
     int top[2], k, ncand, win;
     gate_state gs;
-    uint32_t *counts60 = NULL;
-    int16_t *tcur = NULL;
-    uint32_t *packed[2] = { NULL, NULL };
+    /* Arena slots (see tile_enc_job): candidate 0 packs into
+     * the packed slot, candidate 1 (small tiles only, n <=
+     * 24576 symbols) overlays the counts slot, the transformed
+     * tile overlays scratch, and the costing histogram has
+     * its own slot. Nothing here allocates. */
+    uint32_t *packed[2] = { job->packed, job->counts };
+    int16_t *tcur = (int16_t *)job->scratch;
     uint64_t cost[2] = { UINT64_MAX, UINT64_MAX };
     size_t i;
 
@@ -2169,26 +2232,12 @@ static void tile_phase_a(void *arg)
                 job->th, 5, 2, 1, 1, &gs);
     gate_estimates(&gs, job->tw, job->th, top);
     ncand = (size_t)job->tw * job->th <= 8192 ? 2 : 1;
-    if (ncand == 2) {
-        counts60 = (uint32_t *)malloc((size_t)ZVX_NCTX60 *
-                                      1024 * sizeof(uint32_t));
-        if (counts60 == NULL)
-            return;
-    }
     for (k = 0; k < ncand; k++) {
         int dom = top[k];
-        packed[k] = (uint32_t *)malloc(n * sizeof(uint32_t));
-        if (packed[k] == NULL)
-            goto done;
-        if (dom != DOM_RGB) {
-            if (tcur == NULL)
-                tcur = (int16_t *)malloc(n * sizeof(int16_t));
-            if (tcur == NULL)
-                goto done;
+        if (dom != DOM_RGB)
             transform_tile_dom(job->rgb, job->w, job->tx0,
                                job->ty0, job->tw, job->th, dom,
                                tcur);
-        }
         tile_residuals(job->rgb, job->ref,
                        dom != DOM_RGB ? tcur : NULL, dom,
                        job->modes, job->mvs, job->w, job->h,
@@ -2200,38 +2249,36 @@ static void tile_phase_a(void *arg)
              * quarter the size of the 234 table, and only the
              * winner needs its 234 histogram for pooling. The
              * counts are exactly the derived 60 counts. */
-            memset(counts60, 0,
+            memset(job->counts60, 0,
                    (size_t)ZVX_NCTX60 * 1024 * sizeof(uint32_t));
             for (i = 0; i < n; i++) {
                 uint32_t pk = packed[k][i];
-                counts60[((uint32_t)job->ctxmap[pk >> 16] << 10) |
-                         (pk & 0xffffu)]++;
+                job->counts60[((uint32_t)job->ctxmap[pk >> 16]
+                               << 10) |
+                              (pk & 0xffffu)]++;
             }
-            cost[k] = exact_cost_counts(counts60, ZVX_NCTX60,
+            cost[k] = exact_cost_counts(job->counts60,
+                                        ZVX_NCTX60,
                                         dom_nsyms(dom),
                                         job->bits, NULL);
             if (cost[k] == UINT64_MAX)
-                goto done;
+                return;
         }
     }
     win = ncand == 2 ? (cost[0] < cost[1] ? 0 : 1) : 0;
     job->dom = top[win];
-    job->packed = packed[win];
-    packed[win] = NULL;
-    job->counts = (uint32_t *)calloc((size_t)ZVX_NCTX234 * 1024,
-                                     sizeof(uint32_t));
-    if (job->counts == NULL)
-        goto done;
+    if (win == 1)
+        /* Winner was packed over the counts slot; move it to
+         * the packed slot before histogramming (small tile,
+         * at most 96 KiB). */
+        memcpy(job->packed, job->counts, n * sizeof(uint32_t));
+    memset(job->counts, 0,
+           (size_t)ZVX_NCTX234 * 1024 * sizeof(uint32_t));
     for (i = 0; i < n; i++) {
         uint32_t pk = job->packed[i];
         job->counts[((pk >> 16) << 10) | (pk & 0xffffu)]++;
     }
     job->failed = 0;
-done:
-    free(packed[0]);
-    free(packed[1]);
-    free(counts60);
-    free(tcur);
 }
 
 /* Phase B: raw-fallback decision against the tile's
@@ -2271,30 +2318,23 @@ static void tile_phase_b(void *arg)
                           (8 * COST_SCALE));
     raw = qent_bytes + 16 >= n;
     if (!raw) {
-        uint8_t *rans_out = (uint8_t *)malloc(2 * n + 32);
-        size_t rans_len;
-        if (rans_out == NULL)
+        /* Encode straight into the scratch slot (v0.20: no
+         * rans_out buffer, no copy; the slot holds 9 + 2*n +
+         * 32 bytes and the stream is at most 16 + 2*n). */
+        size_t rans_len = zvx_rans_encode_ctx_packed4(
+            job->packed, n, job->packed_fc, job->scratch + 9,
+            2 * n + 32);
+        if (rans_len == 0)
             return;
-        rans_len = zvx_rans_encode_ctx_packed4(
-            job->packed, n, job->packed_fc, rans_out, 2 * n + 32);
-        if (rans_len == 0) {
-            free(rans_out);
-            return;
-        }
         if (rans_len < n) {
             write_u32le(job->scratch, job->tw);
             write_u32le(job->scratch + 4, job->th);
             job->scratch[8] = (uint8_t)(job->dom << 1);
-            memcpy(job->scratch + 9, rans_out, rans_len);
             job->len = 9 + rans_len;
             job->raw = 0;
-            free(rans_out);
-            free(job->packed);
-            job->packed = NULL;
             job->failed = 0;
             return;
         }
-        free(rans_out);
         raw = 1;
     }
     if (raw) {
@@ -2310,8 +2350,6 @@ static void tile_phase_b(void *arg)
                    (size_t)job->tw * 3);
         job->len = 9 + n;
         job->raw = 1;
-        free(job->packed);
-        job->packed = NULL;
         job->failed = 0;
     }
 }
@@ -2332,6 +2370,9 @@ typedef struct {
     int scheme;
     const uint16_t *stab[ZVX_NDOM];
     const uint32_t *fc[ZVX_NDOM];
+    int16_t *trec; /* arena slot, tw*th*3 int16 (v0.20);
+                    * NULL over the arena cap / on arena OOM,
+                    * then the tile mallocs its own */
     int result;
 } tile_job;
 
@@ -2380,6 +2421,7 @@ static void decode_tile_job(void *arg)
         const uint16_t *stab = job->stab[dom];
         const uint32_t *fc = job->fc[dom];
         int16_t *trec = NULL;
+        int16_t *trec_owned = NULL; /* per-tile malloc fallback */
         /* Four interleaved rANS lane states (symbol i in tile
          * raster order uses lane i & 3) sharing one forward
          * renorm byte pointer. The 16-byte header holds the
@@ -2408,7 +2450,7 @@ static void decode_tile_job(void *arg)
              * inverse-transformed into the RGB output as its
              * three channels land. A predicted tile whose
              * blocks are all inter never reads it, so skip
-             * the allocation there. Keyframes are all-intra
+             * using the slot there. Keyframes are all-intra
              * and always need it. */
             int need_trec = (job->ref == NULL || job->modes == NULL);
             if (!need_trec) {
@@ -2425,9 +2467,19 @@ static void decode_tile_job(void *arg)
                             need_trec = 1;
             }
             if (need_trec) {
-                trec = (int16_t *)malloc(n * sizeof(int16_t));
-                if (trec == NULL)
-                    return;
+                trec = job->trec;
+                if (trec == NULL) {
+                    /* No arena slot: the frame is over the
+                     * arena pixel cap, or the arena trec
+                     * allocation failed. Fall back to the
+                     * pre-v0.20 per-tile allocation (at most
+                     * one 512x512 tile), freed below. */
+                    trec = (int16_t *)malloc(
+                        (size_t)n * sizeof(int16_t));
+                    if (trec == NULL)
+                        return;
+                    trec_owned = trec;
+                }
             }
         }
 
@@ -2625,11 +2677,11 @@ static void decode_tile_job(void *arg)
             st[2] != ZVX_RANS_L || st[3] != ZVX_RANS_L ||
             rptr != rend)
             goto coded_fail;
-        free(trec);
+        free(trec_owned);
         job->result = 0;
         return;
     coded_fail:
-        free(trec);
+        free(trec_owned);
         return;
     }
 }
@@ -2691,19 +2743,10 @@ static void parallel_jobs(void *jobs, size_t job_size, size_t njobs,
     }
     t = njobs < (size_t)max_threads ? njobs : (size_t)max_threads;
     {
-        pthread_t *threads =
-            (pthread_t *)malloc(t * sizeof(pthread_t));
-        parallel_arg *args =
-            (parallel_arg *)malloc(t * sizeof(parallel_arg));
-        int *alive = (int *)calloc(t, sizeof(int));
-        if (threads == NULL || args == NULL || alive == NULL) {
-            free(threads);
-            free(args);
-            free(alive);
-            for (i = 0; i < njobs; i++)
-                fn((char *)jobs + i * job_size);
-            return;
-        }
+        /* Stack arrays (v0.20): thread_count caps t at 64. */
+        pthread_t threads[64];
+        parallel_arg args[64];
+        int alive[64] = { 0 };
         for (i = 0; i < t; i++) {
             args[i].jobs = (char *)jobs;
             args[i].job_size = job_size;
@@ -2724,9 +2767,6 @@ static void parallel_jobs(void *jobs, size_t job_size, size_t njobs,
                     fn((char *)jobs + j * job_size);
             }
         }
-        free(threads);
-        free(args);
-        free(alive);
     }
 }
 
@@ -2875,19 +2915,10 @@ static void mode_decision(const uint8_t *rgb, const uint8_t *ref,
 
     t = nblocks < (size_t)max_threads ? nblocks : (size_t)max_threads;
     {
-        pthread_t *threads = (pthread_t *)malloc(t * sizeof(pthread_t));
-        mode_thread_arg *args =
-            (mode_thread_arg *)malloc(t * sizeof(mode_thread_arg));
-        int *alive = (int *)calloc(t, sizeof(int));
-        if (threads == NULL || args == NULL || alive == NULL) {
-            free(threads);
-            free(args);
-            free(alive);
-            for (i = 0; i < nblocks; i++)
-                mode_decide_block(rgb, ref, tframe, modes, mvs, w, h,
-                          bw, i);
-            return;
-        }
+        /* Stack arrays (v0.20): thread_count caps t at 64. */
+        pthread_t threads[64];
+        mode_thread_arg args[64];
+        int alive[64] = { 0 };
         for (i = 0; i < t; i++) {
             args[i].rgb = rgb;
             args[i].ref = ref;
@@ -2914,15 +2945,207 @@ static void mode_decision(const uint8_t *rgb, const uint8_t *ref,
                                   h, bw, j);
             }
         }
-        free(threads);
-        free(args);
-        free(alive);
     }
 }
 
 /* ------------------------------------------------------------------ */
 /* Frame encode / decode.                                             */
+/*                                                                    */
+/* Scratch reuse (v0.20): the big per-frame/per-tile buffers       */
+/* (packed symbols, histograms, pooled tables, tile scratch,       */
+/* decode tables, trec) used to be malloc/calloc'd and freed       */
+/* every frame -- several MB of fresh mmap pages per frame,       */
+/* paid for in minor faults and kernel zeroing. They now live      */
+/* in a frame arena: a set of grow-only buffers retained in        */
+/* thread-local storage of the calling thread and reused           */
+/* across frames. Tile workers only receive pointers into the      */
+/* arena, so no worker thread owns (or leaks) scratch.             */
+/*                                                                    */
+/* Safety rules:                                                     */
+/* - A busy flag per direction makes the arena non-reentrant:      */
+/*   a nested encode (or decode) on the same thread, and any       */
+/*   frame over ARENA_MAX_PIXELS, falls back to a stack-local      */
+/*   arena whose buffers are malloc'd and freed exactly as         */
+/*   before, bounding retained memory. Buffers only grow, so      */
+/*   the retained worst case sums per-buffer maxima that can      */
+/*   come from different at-cap geometries (e.g. the 32-tile      */
+/*   histogram slots of a 16384x128 frame): roughly 95 MB         */
+/*   encode / 25 MB decode; a 720p-only thread retains roughly    */
+/*   38/17 MB. Concurrent calls on different threads each have    */
+/*   their own arena.                                               */
+/* - Buffers only grow (free + malloc when a bigger frame          */
+/*   arrives); a failed grow leaves the slot empty and the          */
+/*   caller takes its existing OOM path. A cached arena is         */
+/*   retained for the life of its thread and freed by a            */
+/*   pthread-key destructor at thread exit -- the usual            */
+/*   scratch-cache tradeoff, bounded by the pixel cap.              */
+/* - Every buffer is fully rewritten or explicitly memset          */
+/*   where it is read, exactly where calloc/zeroing mattered        */
+/*   before, with two argued exceptions: packed_fc / fc            */
+/*   entries for absent symbols keep stale values, but encode       */
+/*   only reads entries for symbols it emitted (present by          */
+/*   construction, freq > 0) and decode only reads fc for the       */
+/*   symbol stab produced (present, or symbol 0 of an empty          */
+/*   context whose fc entry is explicitly zeroed).                  */
 /* ------------------------------------------------------------------ */
+
+#define ARENA_MAX_PIXELS 2097152u /* 2048x1024 */
+
+typedef struct {
+    void *p;
+    size_t cap;
+} scratch_buf;
+
+static void *scratch_get(scratch_buf *b, size_t need)
+{
+    if (b->cap < need) {
+        free(b->p);
+        b->p = malloc(need);
+        b->cap = b->p != NULL ? need : 0;
+    }
+    return b->p;
+}
+
+typedef struct {
+    int busy;
+    scratch_buf tframe, modes, mvs, jobs, scratch, packed,
+        counts, counts60_tile, counts60;
+    scratch_buf pool[ZVX_NDOM], freq[ZVX_NDOM],
+        freq60[ZVX_NDOM], pfc[ZVX_NDOM];
+} enc_arena;
+
+typedef struct {
+    int busy;
+    scratch_buf modes, mvs, jobs, trec;
+    scratch_buf stab[ZVX_NDOM], fc[ZVX_NDOM];
+} dec_arena;
+
+static void enc_arena_free(enc_arena *a)
+{
+    int dom;
+    free(a->tframe.p);
+    free(a->modes.p);
+    free(a->mvs.p);
+    free(a->jobs.p);
+    free(a->scratch.p);
+    free(a->packed.p);
+    free(a->counts.p);
+    free(a->counts60_tile.p);
+    free(a->counts60.p);
+    for (dom = 0; dom < ZVX_NDOM; dom++) {
+        free(a->pool[dom].p);
+        free(a->freq[dom].p);
+        free(a->freq60[dom].p);
+        free(a->pfc[dom].p);
+    }
+}
+
+static void dec_arena_free(dec_arena *a)
+{
+    int dom;
+    free(a->modes.p);
+    free(a->mvs.p);
+    free(a->jobs.p);
+    free(a->trec.p);
+    for (dom = 0; dom < ZVX_NDOM; dom++) {
+        free(a->stab[dom].p);
+        free(a->fc[dom].p);
+    }
+}
+
+/* The cached arenas live in pthread keys with destructors
+ * (not plain _Thread_local) so a thread that encoded or
+ * decoded and then exits frees its arena instead of leaking
+ * it -- thread pools that churn threads would otherwise leak
+ * one arena per thread. The destructor runs at thread exit;
+ * busy can only be set while that thread is inside a frame
+ * call, so it never fires mid-frame. */
+static pthread_key_t enc_arena_key;
+static int enc_arena_key_ok;
+static pthread_once_t enc_arena_once = PTHREAD_ONCE_INIT;
+static pthread_key_t dec_arena_key;
+static int dec_arena_key_ok;
+static pthread_once_t dec_arena_once = PTHREAD_ONCE_INIT;
+
+static void enc_arena_dtor(void *p)
+{
+    enc_arena_free((enc_arena *)p);
+    free(p);
+}
+
+static void dec_arena_dtor(void *p)
+{
+    dec_arena_free((dec_arena *)p);
+    free(p);
+}
+
+static void enc_arena_key_init(void)
+{
+    enc_arena_key_ok =
+        pthread_key_create(&enc_arena_key, enc_arena_dtor) == 0;
+}
+
+static void dec_arena_key_init(void)
+{
+    dec_arena_key_ok =
+        pthread_key_create(&dec_arena_key, dec_arena_dtor) == 0;
+}
+
+/* This thread's cached arena, created on first use; NULL on
+ * allocation failure (caller falls back to a local arena). */
+static enc_arena *enc_arena_cached(void)
+{
+    enc_arena *a;
+    pthread_once(&enc_arena_once, enc_arena_key_init);
+    if (!enc_arena_key_ok)
+        return NULL; /* caller uses a local arena */
+    a = (enc_arena *)pthread_getspecific(enc_arena_key);
+    if (a == NULL) {
+        a = (enc_arena *)calloc(1, sizeof(enc_arena));
+        if (a != NULL &&
+            pthread_setspecific(enc_arena_key, a) != 0) {
+            free(a);
+            a = NULL;
+        }
+    }
+    return a;
+}
+
+static dec_arena *dec_arena_cached(void)
+{
+    dec_arena *a;
+    pthread_once(&dec_arena_once, dec_arena_key_init);
+    if (!dec_arena_key_ok)
+        return NULL; /* caller uses a local arena */
+    a = (dec_arena *)pthread_getspecific(dec_arena_key);
+    if (a == NULL) {
+        a = (dec_arena *)calloc(1, sizeof(dec_arena));
+        if (a != NULL &&
+            pthread_setspecific(dec_arena_key, a) != 0) {
+            free(a);
+            a = NULL;
+        }
+    }
+    return a;
+}
+
+/* Cost table and context map, built once (v0.20: was 4096
+ * log2 evaluations per encoded frame). Values identical. */
+static uint32_t cost_bits[4097];
+static uint8_t ctxmap234[ZVX_NCTX234];
+static pthread_once_t tables_once = PTHREAD_ONCE_INIT;
+
+static void tables_init(void)
+{
+    int f;
+    /* bits[f] = round((12 - log2 f) * 65536). */
+    cost_bits[0] = 0;
+    for (f = 1; f <= 4096; f++)
+        cost_bits[f] =
+            (uint32_t)llround((12.0 - log2((double)f)) *
+                              (double)COST_SCALE);
+    build_ctx234_to_60(ctxmap234);
+}
 
 size_t zvx_codec12_encode_frame(const uint8_t *rgb, const uint8_t *ref,
                                int keyframe, uint32_t w, uint32_t h,
@@ -2934,16 +3157,17 @@ size_t zvx_codec12_encode_frame(const uint8_t *rgb, const uint8_t *ref,
     int16_t *mvs = NULL;
     size_t pos = 0, need, ntiles, t;
     uint32_t ty, tx;
-    uint32_t bits[4097];
-    uint8_t ctxmap[ZVX_NCTX234];
     tile_enc_job *jobs = NULL;
-    uint8_t *scratch = NULL;
     uint32_t *pool[ZVX_NDOM] = { NULL, NULL, NULL, NULL };
     uint16_t *freq[ZVX_NDOM] = { NULL, NULL, NULL, NULL };
+    uint16_t *freq60[ZVX_NDOM] = { NULL, NULL, NULL, NULL };
+    uint16_t *freq_used[ZVX_NDOM] = { NULL, NULL, NULL, NULL };
     uint32_t *packed_fc[ZVX_NDOM] = { NULL, NULL, NULL, NULL };
     int present[ZVX_NDOM] = { 0, 0, 0, 0 };
     size_t result = 0;
-    int f;
+    enc_arena local_arena;
+    enc_arena *arena;
+    int arena_cached = 0;
 
     if (rgb == NULL || out == NULL || !dims_valid(w, h))
         return 0;
@@ -2951,28 +3175,32 @@ size_t zvx_codec12_encode_frame(const uint8_t *rgb, const uint8_t *ref,
     if (need == 0 || out_cap < need)
         return 0;
 
+    memset(&local_arena, 0, sizeof(local_arena));
+    arena = &local_arena;
+    if ((size_t)w * h <= ARENA_MAX_PIXELS) {
+        enc_arena *cached = enc_arena_cached();
+        if (cached != NULL && !cached->busy) {
+            arena = cached;
+            arena->busy = 1;
+            arena_cached = 1;
+        }
+    }
+    pthread_once(&tables_once, tables_init);
+
     predicted = (!keyframe && ref != NULL);
     bw = (w + BLOCK_SIZE - 1) / BLOCK_SIZE;
     bh = (h + BLOCK_SIZE - 1) / BLOCK_SIZE;
     nblocks = bw * bh;
     ntiles = (size_t)tile_cols(w) * tile_rows(h);
 
-    /* Cost table: bits[f] = round((12 - log2 f) * 65536). */
-    bits[0] = 0;
-    for (f = 1; f <= 4096; f++)
-        bits[f] = (uint32_t)llround((12.0 - log2((double)f)) *
-                                    (double)COST_SCALE);
-    build_ctx234_to_60(ctxmap);
-
     if (predicted) {
-        int16_t *tframe = (int16_t *)malloc((size_t)w * h * 3 *
-                                            sizeof(int16_t));
-        modes = (uint8_t *)malloc(nblocks);
-        mvs = (int16_t *)malloc(nblocks * 2 * sizeof(int16_t));
-        if (modes == NULL || mvs == NULL) {
-            free(tframe);
+        int16_t *tframe = (int16_t *)scratch_get(
+            &arena->tframe, (size_t)w * h * 3 * sizeof(int16_t));
+        modes = (uint8_t *)scratch_get(&arena->modes, nblocks);
+        mvs = (int16_t *)scratch_get(
+            &arena->mvs, (size_t)nblocks * 2 * sizeof(int16_t));
+        if (modes == NULL || mvs == NULL)
             goto done;
-        }
         if (tframe != NULL) {
             /* Whole frame in YCoCg for the entropy mode
              * decision (read-only, shared by mode threads).
@@ -2990,16 +3218,52 @@ size_t zvx_codec12_encode_frame(const uint8_t *rgb, const uint8_t *ref,
         }
         mode_decision(rgb, ref, tframe, modes, mvs, w, h, bw,
                       nblocks);
-        free(tframe);
     }
 
-    /* Phase A jobs and their raw-sized scratch buffers. */
-    jobs = (tile_enc_job *)calloc(ntiles, sizeof(tile_enc_job));
-    scratch = (uint8_t *)malloc(ntiles * 9 + (size_t)w * h * 3);
-    if (jobs == NULL || scratch == NULL)
-        goto done;
+    /* Phase A jobs and their arena slots. Packed-symbol
+     * slots are sized by each tile's own n (the tiles
+     * partition the frame, so the slots sum to w*h*3 -- a
+     * largest-tile stride would nearly double this on
+     * geometries like 513x4088). Scratch slots are
+     * 48 + 2*n bytes (even, so the tcur overlay stays
+     * int16-aligned; the rANS stream needs 9 + 2*n + 32). */
     {
-        size_t off = 0;
+        uint8_t *scratch;
+        uint32_t *packed_all, *counts_all, *counts60_all;
+        size_t off = 0, poff = 0;
+
+        jobs = (tile_enc_job *)scratch_get(
+            &arena->jobs, ntiles * sizeof(tile_enc_job));
+        scratch = (uint8_t *)scratch_get(
+            &arena->scratch, ntiles * 48 + (size_t)w * h * 3 * 2);
+        packed_all = (uint32_t *)scratch_get(
+            &arena->packed,
+            (size_t)w * h * 3 * sizeof(uint32_t));
+        counts_all = (uint32_t *)scratch_get(
+            &arena->counts, ntiles * (size_t)ZVX_NCTX234 * 1024 *
+                                sizeof(uint32_t));
+        /* The small-tile costing slot is only needed when
+         * some tile is <= 8192 pixels (the corner tile has
+         * both minimum dimensions). */
+        {
+            uint32_t min_tw = w % TILE_SIZE ? w % TILE_SIZE
+                                            : TILE_SIZE;
+            uint32_t min_th = h % TILE_SIZE ? h % TILE_SIZE
+                                            : TILE_SIZE;
+            if ((size_t)min_tw * min_th <= 8192)
+                counts60_all = (uint32_t *)scratch_get(
+                    &arena->counts60_tile,
+                    ntiles * (size_t)ZVX_NCTX60 * 1024 *
+                        sizeof(uint32_t));
+            else
+                counts60_all = NULL;
+            if (jobs == NULL || scratch == NULL ||
+                packed_all == NULL || counts_all == NULL ||
+                ((size_t)min_tw * min_th <= 8192 &&
+                 counts60_all == NULL))
+                goto done;
+        }
+        memset(jobs, 0, ntiles * sizeof(tile_enc_job));
         t = 0;
         for (ty = 0; ty < tile_rows(h); ty++) {
             for (tx = 0; tx < tile_cols(w); tx++) {
@@ -3018,10 +3282,20 @@ size_t zvx_codec12_encode_frame(const uint8_t *rgb, const uint8_t *ref,
                 jobs[t].ty0 = ty0;
                 jobs[t].tw = tw;
                 jobs[t].th = th;
-                jobs[t].bits = bits;
-                jobs[t].ctxmap = ctxmap;
+                jobs[t].bits = cost_bits;
+                jobs[t].ctxmap = ctxmap234;
+                jobs[t].packed = packed_all + poff;
+                poff += (size_t)tw * th * 3;
+                jobs[t].counts =
+                    counts_all +
+                    t * ((size_t)ZVX_NCTX234 * 1024);
+                jobs[t].counts60 =
+                    counts60_all != NULL
+                        ? counts60_all +
+                              t * ((size_t)ZVX_NCTX60 * 1024)
+                        : NULL;
                 jobs[t].scratch = scratch + off;
-                off += 9 + (size_t)tw * th * 3;
+                off += 48 + (size_t)tw * th * 3 * 2;
                 t++;
             }
         }
@@ -3036,104 +3310,103 @@ size_t zvx_codec12_encode_frame(const uint8_t *rgb, const uint8_t *ref,
         int d = jobs[t].dom;
         size_t i, total = (size_t)ZVX_NCTX234 * 1024;
         if (pool[d] == NULL) {
-            pool[d] = (uint32_t *)calloc(total, sizeof(uint32_t));
+            pool[d] = (uint32_t *)scratch_get(
+                &arena->pool[d], total * sizeof(uint32_t));
             if (pool[d] == NULL)
                 goto done;
+            memset(pool[d], 0, total * sizeof(uint32_t));
             present[d] = 1;
         }
         for (i = 0; i < total; i++)
             pool[d][i] += jobs[t].counts[i];
-        free(jobs[t].counts);
-        jobs[t].counts = NULL;
     }
 
     /* Choose the context scheme by exact pooled costing:
      * quantized cross-entropy plus exact table bytes, summed
-     * over the transforms present; ties go to 60. */
+     * over the transforms present; ties go to 60. The
+     * normalized frequencies of BOTH schemes are captured
+     * during costing (v0.20), so the winner needs no second
+     * derive/normalize pass -- the values are the same ones
+     * the old normalize phase recomputed. */
     {
         uint64_t cost60 = 0, cost234 = 0;
-        uint32_t *counts60 = (uint32_t *)malloc(
+        /* The 60 scheme is optional: if its scratch cannot
+         * be allocated, cost and pick 234 only instead of
+         * failing the encode. */
+        int scheme60_ok = 1;
+        uint32_t *counts60 = (uint32_t *)scratch_get(
+            &arena->counts60,
             (size_t)ZVX_NCTX60 * 1024 * sizeof(uint32_t));
         if (counts60 == NULL)
-            goto done;
+            scheme60_ok = 0;
         for (dom = 0; dom < ZVX_NDOM; dom++) {
             uint64_t c;
             if (!present[dom])
                 continue;
-            c = exact_cost_counts(pool[dom], ZVX_NCTX234,
-                                  dom_nsyms(dom), bits, NULL);
-            if (c == UINT64_MAX) {
-                free(counts60);
+            freq[dom] = (uint16_t *)scratch_get(
+                &arena->freq[dom],
+                (size_t)ZVX_NCTX234 * dom_nsyms(dom) *
+                    sizeof(uint16_t));
+            if (freq[dom] == NULL)
                 goto done;
+            if (scheme60_ok) {
+                freq60[dom] = (uint16_t *)scratch_get(
+                    &arena->freq60[dom],
+                    (size_t)ZVX_NCTX60 * dom_nsyms(dom) *
+                        sizeof(uint16_t));
+                if (freq60[dom] == NULL)
+                    scheme60_ok = 0;
             }
+            c = exact_cost_counts(pool[dom], ZVX_NCTX234,
+                                  dom_nsyms(dom), cost_bits,
+                                  freq[dom]);
+            if (c == UINT64_MAX)
+                goto done;
             cost234 += c;
-            derive_counts60(pool[dom], dom_nsyms(dom), ctxmap,
+            if (!scheme60_ok)
+                continue;
+            derive_counts60(pool[dom], dom_nsyms(dom), ctxmap234,
                             counts60);
             c = exact_cost_counts(counts60, ZVX_NCTX60,
-                                  dom_nsyms(dom), bits, NULL);
-            if (c == UINT64_MAX) {
-                free(counts60);
+                                  dom_nsyms(dom), cost_bits,
+                                  freq60[dom]);
+            if (c == UINT64_MAX)
                 goto done;
-            }
             cost60 += c;
         }
-        free(counts60);
-        scheme = cost234 < cost60 ? 1 : 0;
+        scheme = (!scheme60_ok || cost234 < cost60) ? 1 : 0;
     }
 
-    /* Normalize the pooled frequencies of the chosen scheme
-     * and pack them for the rANS encode loop. */
+    /* Pack the chosen scheme's frequencies for the rANS
+     * encode loop. Only present symbols are written (v0.20);
+     * absent entries keep stale values and are never read
+     * (phase B only looks up symbols the tile emitted). */
     {
         int nctx = scheme ? ZVX_NCTX234 : ZVX_NCTX60;
-        uint32_t *counts60 = NULL;
-        if (scheme == 0) {
-            counts60 = (uint32_t *)malloc((size_t)ZVX_NCTX60 *
-                                          1024 *
-                                          sizeof(uint32_t));
-            if (counts60 == NULL)
-                goto done;
-        }
         for (dom = 0; dom < ZVX_NDOM; dom++) {
-            const uint32_t *counts;
             int c, s;
             if (!present[dom])
                 continue;
-            if (scheme == 0) {
-                derive_counts60(pool[dom], dom_nsyms(dom),
-                                ctxmap, counts60);
-                counts = counts60;
-            } else {
-                counts = pool[dom];
-            }
-            freq[dom] = (uint16_t *)malloc(
-                (size_t)nctx * dom_nsyms(dom) * sizeof(uint16_t));
-            packed_fc[dom] = (uint32_t *)malloc(
+            freq_used[dom] = scheme ? freq[dom] : freq60[dom];
+            packed_fc[dom] = (uint32_t *)scratch_get(
+                &arena->pfc[dom],
                 (size_t)nctx * 1024 * sizeof(uint32_t));
-            if (freq[dom] == NULL || packed_fc[dom] == NULL) {
-                free(counts60);
+            if (packed_fc[dom] == NULL)
                 goto done;
-            }
-            if (exact_cost_counts(counts, nctx, dom_nsyms(dom),
-                                  bits, freq[dom]) == UINT64_MAX) {
-                free(counts60);
-                goto done;
-            }
             for (c = 0; c < nctx; c++) {
                 const uint16_t *frow =
-                    freq[dom] + (size_t)c * dom_nsyms(dom);
+                    freq_used[dom] + (size_t)c * dom_nsyms(dom);
                 uint32_t *pfc = packed_fc[dom] + ((size_t)c << 10);
                 uint32_t run = 0;
                 for (s = 0; s < dom_nsyms(dom); s++) {
-                    pfc[s] = (uint32_t)frow[s] | (run << 13);
-                    run += frow[s];
+                    uint16_t fv = frow[s];
+                    if (fv != 0) {
+                        pfc[s] = (uint32_t)fv | (run << 13);
+                        run += fv;
+                    }
                 }
             }
         }
-        free(counts60);
-    }
-    for (dom = 0; dom < ZVX_NDOM; dom++) {
-        free(pool[dom]);
-        pool[dom] = NULL;
     }
 
     /* Phase B: raw decision + rANS encode per tile. */
@@ -3224,7 +3497,7 @@ size_t zvx_codec12_encode_frame(const uint8_t *rgb, const uint8_t *ref,
             mask |= (uint8_t)(1u << dom);
             for (c = 0; c < nctx; c++)
                 tables_len += table_coded_len(
-                    freq[dom] + (size_t)c * dom_nsyms(dom),
+                    freq_used[dom] + (size_t)c * dom_nsyms(dom),
                     dom_nsyms(dom));
         }
         if (pos + 1 + tables_len > out_cap)
@@ -3235,25 +3508,27 @@ size_t zvx_codec12_encode_frame(const uint8_t *rgb, const uint8_t *ref,
                 continue;
             for (c = 0; c < nctx; c++) {
                 const uint16_t *frow =
-                    freq[dom] + (size_t)c * dom_nsyms(dom);
-                uint32_t count = 0;
+                    freq_used[dom] + (size_t)c * dom_nsyms(dom);
+                /* Present-symbol list in one scan (v0.20):
+                 * count and entries come from the same pass. */
+                uint16_t present_syms[ZVX_SYMS_YCOCG];
+                int npresent = 0, j;
                 int prev = -1;
                 bit_writer bw2;
                 for (s = 0; s < dom_nsyms(dom); s++)
                     if (frow[s] != 0)
-                        count++;
-                if (write_uvarint(out, out_cap, &pos, count) != 0)
+                        present_syms[npresent++] = (uint16_t)s;
+                if (write_uvarint(out, out_cap, &pos,
+                                  (uint32_t)npresent) != 0)
                     goto done;
                 bw2.buf = out + pos;
                 bw2.byte_pos = 0;
                 bw2.acc = 0;
                 bw2.acc_bits = 0;
-                for (s = 0; s < dom_nsyms(dom); s++) {
-                    uint16_t fv = frow[s];
-                    if (fv == 0)
-                        continue;
+                for (j = 0; j < npresent; j++) {
+                    s = present_syms[j];
                     bw_put_eg(&bw2, (uint32_t)(s - prev - 1));
-                    bw_put_eg(&bw2, (uint32_t)fv - 1u);
+                    bw_put_eg(&bw2, (uint32_t)frow[s] - 1u);
                     prev = s;
                 }
                 pos += bw_finish(&bw2);
@@ -3271,21 +3546,10 @@ size_t zvx_codec12_encode_frame(const uint8_t *rgb, const uint8_t *ref,
     result = pos;
 
 done:
-    if (jobs != NULL) {
-        for (t = 0; t < ntiles; t++) {
-            free(jobs[t].packed);
-            free(jobs[t].counts);
-        }
-    }
-    free(jobs);
-    free(scratch);
-    for (dom = 0; dom < ZVX_NDOM; dom++) {
-        free(pool[dom]);
-        free(freq[dom]);
-        free(packed_fc[dom]);
-    }
-    free(modes);
-    free(mvs);
+    if (arena_cached)
+        arena->busy = 0;
+    else
+        enc_arena_free(arena);
     return result;
 }
 
@@ -3305,6 +3569,10 @@ int zvx_codec12_decode_frame(const uint8_t *data, size_t len,
     size_t ntiles, t = 0;
     uint32_t ty, tx;
     int rc = -1;
+    int have_trec = 0;
+    dec_arena local_arena;
+    dec_arena *arena;
+    int arena_cached = 0;
 
     if (data == NULL || rgb == NULL || !dims_valid(w, h) || len < 9)
         return -1;
@@ -3319,6 +3587,17 @@ int zvx_codec12_decode_frame(const uint8_t *data, size_t len,
     if (predicted && ref == NULL)
         return -1;
 
+    memset(&local_arena, 0, sizeof(local_arena));
+    arena = &local_arena;
+    if ((size_t)w * h <= ARENA_MAX_PIXELS) {
+        dec_arena *cached = dec_arena_cached();
+        if (cached != NULL && !cached->busy) {
+            arena = cached;
+            arena->busy = 1;
+            arena_cached = 1;
+        }
+    }
+
     bw = (w + BLOCK_SIZE - 1) / BLOCK_SIZE;
     bh = (h + BLOCK_SIZE - 1) / BLOCK_SIZE;
     nblocks = bw * bh;
@@ -3328,8 +3607,9 @@ int zvx_codec12_decode_frame(const uint8_t *data, size_t len,
         size_t blk, ninter = 0, mode_bytes, same_bytes;
         const uint8_t *mode_bits, *same_bits;
         size_t inter_idx = 0;
-        modes = (uint8_t *)malloc(nblocks);
-        mvs = (int16_t *)malloc(nblocks * 2 * sizeof(int16_t));
+        modes = (uint8_t *)scratch_get(&arena->modes, nblocks);
+        mvs = (int16_t *)scratch_get(
+            &arena->mvs, (size_t)nblocks * 2 * sizeof(int16_t));
         if (modes == NULL || mvs == NULL)
             goto done;
         mode_bytes = (nblocks + 7) / 8;
@@ -3391,7 +3671,9 @@ int zvx_codec12_decode_frame(const uint8_t *data, size_t len,
      * the Exp-Golomb entries (symbol order, so cum is the
      * running sum). An empty context gets a zeroed stab row
      * and fc[..][0] = 0, so decoding from it fails on the
-     * zero frequency. */
+     * zero frequency. fc entries for absent symbols keep
+     * stale arena values and are never read: stab only
+     * yields present symbols (or 0 in an empty context). */
     if (pos >= len)
         goto done;
     {
@@ -3400,16 +3682,19 @@ int zvx_codec12_decode_frame(const uint8_t *data, size_t len,
         int c, e;
         if (mask & (uint8_t)~0x0fu)
             goto done;
+        have_trec = (mask & 0x0eu) != 0;
         for (dom = 0; dom < ZVX_NDOM; dom++) {
             int nsyms;
             if ((mask & (1u << dom)) == 0)
                 continue;
             nsyms = dom_nsyms(dom);
-            stab[dom] = (uint16_t *)malloc(
+            stab[dom] = (uint16_t *)scratch_get(
+                &arena->stab[dom],
                 (size_t)nctx * ZVX_RANS_PROB_SIZE *
-                sizeof(uint16_t));
-            fc[dom] = (uint32_t *)malloc((size_t)nctx * 1024 *
-                                         sizeof(uint32_t));
+                    sizeof(uint16_t));
+            fc[dom] = (uint32_t *)scratch_get(
+                &arena->fc[dom],
+                (size_t)nctx * 1024 * sizeof(uint32_t));
             if (stab[dom] == NULL || fc[dom] == NULL)
                 goto done;
             for (c = 0; c < nctx; c++) {
@@ -3463,42 +3748,68 @@ int zvx_codec12_decode_frame(const uint8_t *data, size_t len,
     }
 
     ntiles = (size_t)tile_cols(w) * tile_rows(h);
-    jobs = (tile_job *)calloc(ntiles, sizeof(tile_job));
-    if (jobs == NULL)
-        goto done;
-    for (ty = 0; ty < tile_rows(h); ty++) {
-        for (tx = 0; tx < tile_cols(w); tx++) {
-            uint32_t tlen;
-            if (pos + 4 > len)
-                goto done;
-            tlen = read_u32le(data + pos);
-            pos += 4;
-            if (tlen > len - pos)
-                goto done;
-            jobs[t].data = data + pos;
-            jobs[t].len = tlen;
-            jobs[t].ref = ref;
-            jobs[t].modes = modes;
-            jobs[t].mvs = mvs;
-            jobs[t].rgb = rgb;
-            jobs[t].w = w;
-            jobs[t].h = h;
-            jobs[t].tx0 = tx * TILE_SIZE;
-            jobs[t].ty0 = ty * TILE_SIZE;
-            jobs[t].tw = w - tx * TILE_SIZE < TILE_SIZE
-                             ? w - tx * TILE_SIZE
-                             : TILE_SIZE;
-            jobs[t].th = h - ty * TILE_SIZE < TILE_SIZE
-                             ? h - ty * TILE_SIZE
-                             : TILE_SIZE;
-            jobs[t].scheme = scheme;
-            for (dom = 0; dom < ZVX_NDOM; dom++) {
-                jobs[t].stab[dom] = stab[dom];
-                jobs[t].fc[dom] = fc[dom];
+    {
+        int16_t *trec_all = NULL;
+        size_t toff = 0;
+
+        jobs = (tile_job *)scratch_get(
+            &arena->jobs, ntiles * sizeof(tile_job));
+        if (jobs == NULL)
+            goto done;
+        /* trec slots only when a coded tile can be in a
+         * non-RGB transform (RGB/raw tiles never touch it)
+         * and the frame is at or under the arena pixel cap:
+         * the mask bit alone must not trigger a frame-sized
+         * allocation for a huge frame before any tile is
+         * validated. Slots are sized by each tile's own n
+         * (summing to w*h*3). Over the cap, or if this
+         * allocation fails, trec_all stays NULL and each
+         * tile that needs trec mallocs its own (the
+         * pre-v0.20 behavior), so neither case fails the
+         * decode here. */
+        if (have_trec &&
+            (size_t)w * h <= ARENA_MAX_PIXELS)
+            trec_all = (int16_t *)scratch_get(
+                &arena->trec,
+                (size_t)w * h * 3 * sizeof(int16_t));
+        memset(jobs, 0, ntiles * sizeof(tile_job));
+        for (ty = 0; ty < tile_rows(h); ty++) {
+            for (tx = 0; tx < tile_cols(w); tx++) {
+                uint32_t tlen;
+                if (pos + 4 > len)
+                    goto done;
+                tlen = read_u32le(data + pos);
+                pos += 4;
+                if (tlen > len - pos)
+                    goto done;
+                jobs[t].data = data + pos;
+                jobs[t].len = tlen;
+                jobs[t].ref = ref;
+                jobs[t].modes = modes;
+                jobs[t].mvs = mvs;
+                jobs[t].rgb = rgb;
+                jobs[t].w = w;
+                jobs[t].h = h;
+                jobs[t].tx0 = tx * TILE_SIZE;
+                jobs[t].ty0 = ty * TILE_SIZE;
+                jobs[t].tw = w - tx * TILE_SIZE < TILE_SIZE
+                                 ? w - tx * TILE_SIZE
+                                 : TILE_SIZE;
+                jobs[t].th = h - ty * TILE_SIZE < TILE_SIZE
+                                 ? h - ty * TILE_SIZE
+                                 : TILE_SIZE;
+                jobs[t].scheme = scheme;
+                jobs[t].trec =
+                    trec_all != NULL ? trec_all + toff : NULL;
+                toff += (size_t)jobs[t].tw * jobs[t].th * 3;
+                for (dom = 0; dom < ZVX_NDOM; dom++) {
+                    jobs[t].stab[dom] = stab[dom];
+                    jobs[t].fc[dom] = fc[dom];
+                }
+                jobs[t].result = -1;
+                pos += tlen;
+                t++;
             }
-            jobs[t].result = -1;
-            pos += tlen;
-            t++;
         }
     }
     if (pos != len)
@@ -3511,12 +3822,9 @@ int zvx_codec12_decode_frame(const uint8_t *data, size_t len,
             rc = -1;
 
 done:
-    free(jobs);
-    for (dom = 0; dom < ZVX_NDOM; dom++) {
-        free(stab[dom]);
-        free(fc[dom]);
-    }
-    free(modes);
-    free(mvs);
+    if (arena_cached)
+        arena->busy = 0;
+    else
+        dec_arena_free(arena);
     return rc;
 }

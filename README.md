@@ -9,7 +9,7 @@ encode and decode, and a complete container (video + audio + chapters
 - **Magic bytes:** `ZVX1`
 - **License:** MIT (see [LICENSE](LICENSE))
 - **Language:** C11, no dependencies
-- **Status:** v0.19 — working codec with interleaved 4-state
+- **Status:** v0.20 — working codec with interleaved 4-state
   rANS (faster decode), inter prediction,
   frame-pooled rANS frequency tables with a per-frame
   60/234-context scheme choice, per-tile colour-transform
@@ -23,7 +23,7 @@ encode and decode, and a complete container (video + audio + chapters
   decode round-trips are bit-exact, verified by tests.
   Honest headline: ZVX wins big on smooth synthetic content
   and beats both lossless x264rgb and FFV1 on real camera
-  footage (32.98% vs FFV1's 35.23% of raw) — see v0.19
+  footage (32.98% vs FFV1's 35.23% of raw) — see v0.20
   results below. FFV1 still encodes and decodes faster.
 
 ## What is ZVX?
@@ -598,6 +598,47 @@ run). Size is still 0.94x FFV1 and 0.58x lossless x264rgb
 on real footage. Demo clip re-encoded with 0.19.0: 27,528
 bytes (0.4% of raw). Container v1-v11 files still decode.
 
+## v0.20 results
+
+Speed only, bitstream unchanged: output is **byte-identical
+to v0.19** on every bench clip and the demo clip, at any
+thread count (container stays v12). Profiling showed the
+encoder/decoder spending real time allocating and
+page-faulting the same large scratch buffers every frame
+(packed symbols, context counts, tile scratch, decode
+tables — tens of MB per frame, ~58k minor faults encoding
+the footage clip). Those buffers now live in a grow-only
+per-thread scratch arena reused across frames (freed at
+thread exit; nested calls and frames over ~2 Mpx fall back
+to plain allocation, and large-frame decode keeps the old
+per-tile allocation so memory limits behave as before).
+Table passes walk only symbols that are actually present,
+the 60/234 scheme costing keeps both normalized frequency
+sets instead of recomputing the winner, and the rANS
+encoder emits renorm bytes in place instead of through a
+temporary buffer.
+
+| Clip | ZVX size (unchanged) | FFV1 | x264rgb | enc / dec v0.20 bench |
+|------|----------------------|------|---------|-----------------------|
+| footage 1280x720x30 | **32.98%** of raw | 35.23% | 56.59% | 5.53 s / 3.81 s |
+| pan 1280x720x30 | **0.08%** of raw | 7.60% | 4.57% | 2.75 s / 1.85 s |
+| ball 320x240x60 | **0.40%** of raw | 15.13% | 1.04% | 0.59 s / 0.39 s |
+| noise 320x240x30 | **100.34%** | 110.96% | 100.29% | 0.48 s / 0.08 s |
+
+Official bench, median of 3, all decodes bit-exact (full
+numbers in [BENCHMARKS.md](BENCHMARKS.md)); this run's
+absolute times are inflated by host load (FFV1 also slowed
+to 2.52 s / 2.71 s from 2.12 s / 2.08 s), so the speed
+evidence is interleaved A/B against the v0.19 binaries:
+footage single-thread encode -10%, decode -4%; ball
+encode -29%, pan encode -10%, noise encode -18%
+(default-thread footage was neutral within noise — tile
+parallelism already hid much of the allocation cost on
+this VM). Size is still 0.94x FFV1 and 0.58x lossless
+x264rgb on real footage. Demo clip is unchanged (27,528
+bytes, byte-identical re-encode). Container v1-v12 files
+decode.
+
 ## Benchmarks
 
 Measured against FFV1 and lossless x264rgb (via ffmpeg) on
@@ -717,7 +758,12 @@ zvxdec --seek 7 -o frame7.raw clip.zvx
     on lane i mod 4, one shared renorm byte stream),
     container v12 (footage decode 3.33 s -> 3.05 s, size
     +~10.5 bytes/tile; see v0.19 results above) (done)
-20. **v0.20** — next incremental release (scope set by the next
+20. **v0.20** — faster encode/decode, bitstream unchanged
+    (byte-identical output to v0.19; per-thread scratch-arena
+    reuse, present-symbol table passes, in-place rANS renorm
+    emit; footage 1-thread enc -10% dec -4%, ball enc -29%;
+    see v0.20 results above) (done)
+21. **v0.21** — next incremental release (scope set by the next
     cycle run; candidates in SPEC §9)
 
 ## Contributing

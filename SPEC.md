@@ -1,6 +1,6 @@
 # ZVX — Zero-loss Video eXtended
 
-## Specification v0.19 (DRAFT)
+## Specification v0.20 (DRAFT)
 
 - **Format name:** ZVX — *Zero-loss Video eXtended*
 - **File extension:** `.zvx`
@@ -8,7 +8,9 @@
 - **Magic bytes:** `ZVX1` (`0x5A 0x56 0x58 0x31`) at offset 0
 - **License:** MIT (see LICENSE)
 - **Status:** DRAFT — open questions marked with [?]. Container v12
-  is implemented in libzvx 0.19.0 (interleaved 4-state rANS
+  is implemented in libzvx 0.19.0/0.20.0 (v0.20 is speed-only,
+  byte-identical bitstream: per-thread scratch-arena reuse,
+  present-symbol table passes, in-place rANS renorm emit) (interleaved 4-state rANS
   per tile — symbol i on lane i mod 4, one shared renorm
   byte stream, 16-byte lane-state header; footage decode
   3.33 s -> 3.05 s at +~10.5 bytes/tile, size still 32.98%
@@ -625,9 +627,21 @@ u32 tile_w, u32 tile_h, u8 tile_flags, then pixel data
     from v0.18. Footage decode 3.33 s -> 3.05 s (-8%),
     encode ~unchanged, size +~10.5 bytes/tile (32.98% of
     raw, 0.94x FFV1). Done (libzvx 0.19.0).
-20. **v0.20** — Next incremental release; scope set by the next
-    cycle run (candidates: encode speed — scratch reuse,
-    planar residuals; further size; §9 open questions).
+20. **v0.20** — Faster encode/decode, bitstream unchanged
+    (byte-identical output to v0.19, container stays v12).
+    Per-thread grow-only scratch arena for the large
+    per-frame buffers (nested/large frames fall back to
+    plain allocation; large-frame decode keeps per-tile
+    allocation), present-symbol table passes, both scheme
+    frequency sets kept from costing, in-place rANS renorm
+    emit. Interleaved A/B vs v0.19: footage 1-thread enc
+    -10% dec -4%, ball enc -29%, pan enc -10%, noise enc
+    -18%; sizes unchanged (32.98% of raw, 0.94x FFV1).
+    Done (libzvx 0.20.0).
+21. **v0.21** — Next incremental release; scope set by the next
+    cycle run (candidates: serial pooling/scheme-costing
+    speed, planar residuals; further size; §9 open
+    questions).
 
 ## 9. Open questions [?]
 

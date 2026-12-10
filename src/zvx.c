@@ -1,4 +1,5 @@
-/* zvx.c - libzvx implementation (v0.19: interleaved 4-state
+/* zvx.c - libzvx implementation (v0.20: v12 bitstream unchanged from
+ * v0.19, faster encode/decode; interleaved 4-state
  * rANS tile streams on top of frame-pooled tables, 60/234-
  * context scheme choice and four per-tile colour transforms,
  * container v12).

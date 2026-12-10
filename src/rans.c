@@ -354,18 +354,28 @@ size_t zvx_rans_encode_ctx_packed4(const uint32_t *packed_syms,
                                    size_t n, const uint32_t *fc,
                                    uint8_t *out, size_t out_cap)
 {
-    uint8_t *tmp;
-    size_t tcap = 2 * n + 8, tpos = tcap, i;
+    size_t tpos, i;
     uint32_t x[4] = { ZVX_RANS_L, ZVX_RANS_L, ZVX_RANS_L,
                       ZVX_RANS_L };
     int lane;
 
     if (packed_syms == NULL || fc == NULL || out == NULL || n == 0)
         return 0;
-    pthread_once(&rans_inv_once, rans_inv_init);
-    tmp = (uint8_t *)malloc(tcap);
-    if (tmp == NULL)
+    /* The documented contract (rans.h) is that out holds
+     * 2*n + 32 bytes; enforce enough of it up front because
+     * the renorm bytes are now emitted backward from the end
+     * of out itself (v0.20: no tmp allocation, no second
+     * buffer -- one memmove at the end instead of a malloc
+     * plus a memcpy). At most 2 renorm bytes per symbol (the
+     * state is < 2^31 and x_max >= 2^19, so two shifts always
+     * bring it under x_max), so 16 + 2*n bytes always suffice
+     * and the backward writes stay inside out. On failure
+     * (zero frequency) out may hold partial renorm bytes in
+     * its tail; callers must not read it, as before. */
+    if (out_cap < 2 * n + 16)
         return 0;
+    pthread_once(&rans_inv_once, rans_inv_init);
+    tpos = out_cap;
 
     /* Four interleaved lanes (symbol i uses lane i & 3), one
      * shared backward renorm buffer. Processing in reverse
@@ -388,13 +398,11 @@ size_t zvx_rans_encode_ctx_packed4(const uint32_t *packed_syms,
         uint32_t x_max =
             ((ZVX_RANS_L >> ZVX_RANS_PROB_BITS) << 8) * f;
         uint32_t rem, st;
-        if (f == 0) {
-            free(tmp);
+        if (f == 0)
             return 0;
-        }
         st = x[i & 3];
         while (st >= x_max) {
-            tmp[--tpos] = (uint8_t)(st & 0xffu);
+            out[--tpos] = (uint8_t)(st & 0xffu);
             st >>= 8;
         }
         x[i & 3] =
@@ -402,15 +410,10 @@ size_t zvx_rans_encode_ctx_packed4(const uint32_t *packed_syms,
             rem + cc;
     }
 
-    if (out_cap < 16 + (tcap - tpos)) {
-        free(tmp);
-        return 0;
-    }
+    memmove(out + 16, out + tpos, out_cap - tpos);
     for (lane = 0; lane < 4; lane++)
         write_u32le(out + 4 * lane, x[lane]);
-    memcpy(out + 16, tmp + tpos, tcap - tpos);
-    free(tmp);
-    return 16 + (tcap - tpos);
+    return 16 + (out_cap - tpos);
 }
 
 int zvx_rans_decoder_init(zvx_rans_decoder *d, const uint8_t *data,
