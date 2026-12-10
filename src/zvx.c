@@ -1,5 +1,6 @@
-/* zvx.c - libzvx implementation (v0.16: 60-context rANS +
- * mode-shift intra bias, container v10).
+/* zvx.c - libzvx implementation (v0.18: frame-pooled tables,
+ * 60/234-context scheme choice, four per-tile colour
+ * transforms, container v11).
  *
  * The v1 tile codec (MED + Rice) lives in codec.c and is kept for
  * reading v0.2 files. The v2 frame codec (tiles, inter prediction,
@@ -19,7 +20,11 @@
  * bit-packed mode/MV section) lives in codec9.c and is kept
  * for v0.15 files. The v10 frame codec (60-context rANS:
  * MED-branch split on low-band intra, shrunk inter contexts,
- * plus a mode-shift intra bias) lives in codec10.c. This file
+ * plus a mode-shift intra bias) lives in codec10.c and is
+ * kept for v0.16/v0.17 files. The v11 frame codec
+ * (frame-pooled frequency tables, per-frame 60/234-context
+ * scheme choice, per-tile RGB/YCoCg-R/Gdiff/Rdiff transform
+ * choice) lives in codec11.c. This file
  * holds the public API: version, magic
  * check, encoder / decoder contexts, frame encode / decode, and
  * container I/O.
@@ -35,6 +40,7 @@
 #include "codec8.h"
 #include "codec9.h"
 #include "codec10.h"
+#include "codec11.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -143,17 +149,18 @@ struct zvx_decoder {
     uint16_t *ref_planes[4]; /* last decoded frame, planar (v3) */
     uint32_t ref_planes_w, ref_planes_h;
     int have_ref_planes;
-    int container_version; /* 1..10, default 10 */
+    int container_version; /* 1..11, default 11 */
 };
 
-/* Container version for a stream: v10 for 8-bit RGB without
- * alpha (per-tile YCoCg-R transform + 60-context rANS +
- * compressed frequency tables + bit-packed mode/MV section +
- * mode-shift intra bias), v3 when it needs HDR or alpha;
- * older versions are only ever read, never written. */
+/* Container version for a stream: v11 for 8-bit RGB without
+ * alpha (per-tile four-transform choice + frame-pooled
+ * frequency tables + 60/234-context rANS + bit-packed
+ * mode/MV section + mode-shift intra bias), v3 when it
+ * needs HDR or alpha; older versions are only ever read,
+ * never written. */
 static int container_version_for(const zvx_video_info *video)
 {
-    return (video->bit_depth > 8 || video->has_alpha) ? 3 : 10;
+    return (video->bit_depth > 8 || video->has_alpha) ? 3 : 11;
 }
 
 /* Free a planar reference and null the pointers. */
@@ -253,7 +260,7 @@ void zvx_decoder_set_container_version(zvx_decoder *dec, int version)
 {
     if (dec == NULL)
         return;
-    if (version >= 1 && version <= 10)
+    if (version >= 1 && version <= 11)
         dec->container_version = version;
 }
 
@@ -264,7 +271,7 @@ size_t zvx_encode_frame_max_size(const zvx_video_info *video)
     if (!video_info_valid(video))
         return 0;
     if (video->bit_depth == 8 && !video->has_alpha)
-        return zvx_codec10_max_size(video->width, video->height);
+        return zvx_codec11_max_size(video->width, video->height);
     return zvx_codec3_max_size(video->width, video->height,
                                video->has_alpha);
 }
@@ -308,7 +315,7 @@ static void unpack_frame(const uint8_t *packed, zvx_frame *frame,
     }
 }
 
-static int encode_frame_v10(zvx_encoder *enc, const zvx_frame *frame,
+static int encode_frame_v11(zvx_encoder *enc, const zvx_frame *frame,
                            int keyframe, uint8_t *out, size_t out_cap,
                            size_t *out_len);
 static int encode_frame_v3(zvx_encoder *enc, const zvx_frame *frame,
@@ -342,18 +349,19 @@ static int encode_frame_inner(zvx_encoder *enc, const zvx_frame *frame,
         return ZVX_ERR_BAD_PARAM;
 
     if (enc->video.bit_depth == 8 && !enc->video.has_alpha)
-        return encode_frame_v10(enc, frame, keyframe, out, out_cap,
+        return encode_frame_v11(enc, frame, keyframe, out, out_cap,
                                out_len);
     return encode_frame_v3(enc, frame, keyframe, out, out_cap, out_len);
 }
 
-/* 8-bit RGB, no alpha: v10 codec (per-tile YCoCg-R transform
- * selection + MED + 60-context rANS with compressed frequency
- * tables, entropy mode decision, bit-packed mode/MV section,
- * mode-shift intra bias, codec10.c). The packed-RGB24
+/* 8-bit RGB, no alpha: v11 codec (per-tile four-transform
+ * selection + MED + frame-pooled frequency tables with a
+ * per-frame 60/234-context rANS scheme, entropy mode
+ * decision, bit-packed mode/MV section, mode-shift intra
+ * bias, codec11.c). The packed-RGB24
  * reference handling is the same as the old v2 path; only the
  * frame codec changed. */
-static int encode_frame_v10(zvx_encoder *enc, const zvx_frame *frame,
+static int encode_frame_v11(zvx_encoder *enc, const zvx_frame *frame,
                            int keyframe, uint8_t *out, size_t out_cap,
                            size_t *out_len)
 {
@@ -361,14 +369,14 @@ static int encode_frame_v10(zvx_encoder *enc, const zvx_frame *frame,
     uint32_t w = enc->video.width, h = enc->video.height;
     size_t need, got;
 
-    need = zvx_codec10_max_size(w, h);
+    need = zvx_codec11_max_size(w, h);
     if (need == 0 || out_cap < need)
         return ZVX_ERR_BUFFER;
 
     packed = pack_frame(frame, w, h);
     if (packed == NULL)
         return ZVX_ERR_IO;
-    got = zvx_codec10_encode_frame(packed,
+    got = zvx_codec11_encode_frame(packed,
                                   keyframe ? NULL
                                            : (enc->have_prev ? enc->prev
                                                              : NULL),
@@ -474,6 +482,8 @@ static int decode_frame_v9(zvx_decoder *dec, const uint8_t *data,
                            size_t len, zvx_frame *frame);
 static int decode_frame_v10(zvx_decoder *dec, const uint8_t *data,
                             size_t len, zvx_frame *frame);
+static int decode_frame_v11(zvx_decoder *dec, const uint8_t *data,
+                            size_t len, zvx_frame *frame);
 
 int zvx_decode_frame(zvx_decoder *dec, const uint8_t *data, size_t len,
                      zvx_frame *frame)
@@ -511,6 +521,8 @@ int zvx_decode_frame(zvx_decoder *dec, const uint8_t *data, size_t len,
         return decode_frame_v9(dec, data, len, frame);
     if (dec->container_version == 10)
         return decode_frame_v10(dec, data, len, frame);
+    if (dec->container_version == 11)
+        return decode_frame_v11(dec, data, len, frame);
     return decode_frame_v3(dec, data, len, frame);
 }
 
@@ -836,6 +848,44 @@ static int decode_frame_v10(zvx_decoder *dec, const uint8_t *data,
     return ZVX_OK;
 }
 
+/* v0.18 file: v11 codec (frame-pooled tables, 60/234-context
+ * scheme choice, four per-tile transforms, codec11.c). Same
+ * packed-RGB24 reference handling as the v6 path. */
+static int decode_frame_v11(zvx_decoder *dec, const uint8_t *data,
+                            size_t len, zvx_frame *frame)
+{
+    uint8_t *packed;
+    uint32_t w = frame->width, h = frame->height;
+    int rc;
+
+    packed = (uint8_t *)malloc((size_t)w * h * 3);
+    if (packed == NULL)
+        return ZVX_ERR_IO;
+    rc = zvx_codec11_decode_frame(data, len,
+                                  dec->have_ref ? dec->ref : NULL,
+                                  packed, w, h);
+    if (rc != 0) {
+        free(packed);
+        return ZVX_ERR_CORRUPT;
+    }
+    unpack_frame(packed, frame, w, h);
+    /* Keep this frame as the reference for the next one. */
+    if (dec->ref == NULL || dec->ref_w != w || dec->ref_h != h) {
+        free(dec->ref);
+        dec->ref = (uint8_t *)malloc((size_t)w * h * 3);
+        if (dec->ref == NULL) {
+            free(packed);
+            return ZVX_ERR_IO;
+        }
+        dec->ref_w = w;
+        dec->ref_h = h;
+    }
+    memcpy(dec->ref, packed, (size_t)w * h * 3);
+    dec->have_ref = 1;
+    free(packed);
+    return ZVX_OK;
+}
+
 /* v0.4 file: v3 codec (planar, HDR + alpha, codec3.c). The payload
  * header carries the bit depth and the alpha flag, so the decoder
  * needs no stream state beyond the reference frame. */
@@ -975,7 +1025,7 @@ int zvx_read_header_ex(FILE *f, zvx_video_info *video,
         return rc == ZVX_ERR_EOF ? ZVX_ERR_CORRUPT : rc;
     if (zvx_check_magic(hdr, ZVX_MAGIC_LEN) != ZVX_OK)
         return ZVX_ERR_BAD_MAGIC;
-    if (hdr[4] < 1 || hdr[4] > 10)
+    if (hdr[4] < 1 || hdr[4] > 11)
         return ZVX_ERR_CORRUPT;
     if (read_u16le(hdr + 6) != ZVX_HEADER_LEN)
         return ZVX_ERR_CORRUPT;

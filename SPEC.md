@@ -1,16 +1,21 @@
 # ZVX — Zero-loss Video eXtended
 
-## Specification v0.17 (DRAFT)
+## Specification v0.18 (DRAFT)
 
 - **Format name:** ZVX — *Zero-loss Video eXtended*
 - **File extension:** `.zvx`
 - **MIME type:** `video/x-zvx` (proposed)
 - **Magic bytes:** `ZVX1` (`0x5A 0x56 0x58 0x31`) at offset 0
 - **License:** MIT (see LICENSE)
-- **Status:** DRAFT — open questions marked with [?]. Container v10
-  and the v0.16 codec below are implemented in libzvx 0.17.0
-  (MED-branch contexts + mode-shift bias, §4.1/§4.2; footage
-  35.13% -> 34.24% of raw, 0.97x FFV1). v0.17 is a speed-only
+- **Status:** DRAFT — open questions marked with [?]. Container v11
+  is implemented in libzvx 0.18.0 (frame-pooled frequency
+  tables, per-frame 60/234-context scheme, four per-tile
+  colour transforms; footage 34.24% -> 32.98% of raw, 0.94x
+  FFV1; frame format documented in src/codec11.h). Container
+  v10 and the v0.16 codec below were implemented in libzvx
+  0.16.0/0.17.0 (MED-branch contexts + mode-shift bias,
+  §4.1/§4.2; footage 35.13% -> 34.24% of raw, 0.97x FFV1).
+  v0.17 is a speed-only
   release with a byte-identical bitstream (SSE2 SAD, interior
   neighbour fast paths, split-domain entropy costing, packed
   symbol/rANS tables — footage encode 7.09 s -> 4.95 s,
@@ -20,7 +25,8 @@
   8.50 s -> 5.71 s, decode 4.70 s -> 2.70 s on the bench VM).
   Container v1 (v0.2), v2 (v0.3), v3 (v0.4+), v4
   (v0.8/v0.9), v5 (v0.10), v6 (v0.11), v7 (v0.12), v8
-  (v0.13/v0.14) and v9 (v0.15) files still decode; the v1 payload format is documented in the v0.2 spec
+  (v0.13/v0.14), v9 (v0.15) and v10 (v0.16/v0.17) files
+  still decode; the v1 payload format is documented in the v0.2 spec
   for reference, the v2 payload in §3.3/§4.4 below. v0.5 adds
   benchmarks vs FFV1, a demo clip, release polish and the MIT
   license file (see BENCHMARKS.md). v0.6 adds multithreaded
@@ -599,9 +605,17 @@ u32 tile_w, u32 tile_h, u8 tile_flags, then pixel data
     and rANS tables, flat mode-shift state. Footage encode
     7.09 s -> 4.95 s, decode 4.40 s -> 3.50 s; sizes
     unchanged. Done (libzvx 0.17.0).
-18. **v0.18** — Next incremental release; scope set by the next
-    cycle run (candidates: further size vs FFV1, remaining
-    speed gap, §9 open questions).
+18. **v0.18** — Frame-pooled frequency tables (one set per
+    colour transform present in the frame; tiles carry no
+    tables) + per-frame 60/234-context scheme choice by exact
+    costing + four per-tile colour transforms (RGB / YCoCg-R
+    / Gdiff / Rdiff, sampled gate) for 8-bit RGB, container
+    v11 (frame format in src/codec11.h). Footage 34.24% ->
+    32.98% of raw (-3.7%; 0.94x FFV1), pan -15%, ball/noise
+    ~unchanged. Done (libzvx 0.18.0).
+19. **v0.19** — Next incremental release; scope set by the next
+    cycle run (candidates: interleaved rANS for decode speed,
+    further size, §9 open questions).
 
 ## 9. Open questions [?]
 
@@ -620,4 +634,10 @@ u32 tile_w, u32 tile_h, u8 tile_flags, then pixel data
   that overhead ~4x by bit-packing the tables; re-measured
   for v0.13, the previous-symbol-zero split (48 contexts) DO
   pay, while finer prev-magnitude classes, 8 bands,
-  same-channel prev and direction splits still do not.)
+  same-channel prev and direction splits still do not.
+  Settled further in v0.18: pooling the tables per frame
+  (instead of per tile) pays for a 234-context scheme
+  (branch x sign(N-NW) x gradient-size, chosen per frame by
+  exact costing); run-length zero coding, temporal
+  predictors/contexts, JPEG-LS gradient contexts and
+  adaptive arithmetic coding were measured and rejected.)

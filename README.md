@@ -9,22 +9,21 @@ encode and decode, and a complete container (video + audio + chapters
 - **Magic bytes:** `ZVX1`
 - **License:** MIT (see [LICENSE](LICENSE))
 - **Language:** C11, no dependencies
-- **Status:** v0.17 — working codec with inter prediction,
-  60-context rANS entropy coding with compressed frequency
-  tables, per-tile reversible YCoCg-R
-  colour-transform selection, entropy-based intra/inter mode
-  decision, bit-packed mode/MV section, MED-branch contexts
-  and a causal mode-shift bias, tiled multithreaded
-  encode and decode, seek index, chapters, HDR bit depths
-  (10/12/16-bit) and alpha, plus measured benchmarks against
-  FFV1 and lossless x264rgb on synthetic clips and real camera
-  footage, and a demo clip. Encode → decode round-trips are
-  bit-exact, verified by tests. Honest headline: ZVX wins big
-  on smooth synthetic content and beats both lossless x264rgb
-  and FFV1 on real camera footage (34.24% vs FFV1's 35.23% of
-  raw) — see v0.16 results below. FFV1 still encodes and
-  decodes faster, though v0.17 (speed-only, byte-identical
-  bitstream) closes much of the gap.
+- **Status:** v0.18 — working codec with inter prediction,
+  frame-pooled rANS frequency tables with a per-frame
+  60/234-context scheme choice, per-tile colour-transform
+  selection (RGB / YCoCg-R / Gdiff / Rdiff), entropy-based
+  intra/inter mode decision, bit-packed mode/MV section,
+  MED-branch contexts and a causal mode-shift bias, tiled
+  multithreaded encode and decode, seek index, chapters, HDR
+  bit depths (10/12/16-bit) and alpha, plus measured
+  benchmarks against FFV1 and lossless x264rgb on synthetic
+  clips and real camera footage, and a demo clip. Encode →
+  decode round-trips are bit-exact, verified by tests.
+  Honest headline: ZVX wins big on smooth synthetic content
+  and beats both lossless x264rgb and FFV1 on real camera
+  footage (32.98% vs FFV1's 35.23% of raw) — see v0.18
+  results below. FFV1 still encodes and decodes faster.
 
 ## What is ZVX?
 
@@ -49,7 +48,11 @@ formats (FFV1, HuffYUV, H.264/AV1 lossless) by combining:
    also split by whether the previous symbol was zero, and
    since v0.16 low-activity intra contexts are split by which
    MED branch fired (60 tables) with a causal mode-shift
-   bias on the prediction.
+   bias on the prediction. Since v0.18 the tables are pooled
+   per frame instead of per tile (one set per colour
+   transform present), which pays for a richer 234-context
+   scheme (branch x gradient-sign x gradient-size) chosen
+   per frame by exact costing when it wins.
 3. **Tiles** — frames split into independent 512x512 tiles for real
    multithreaded encode and decode, smooth even at 4K (decode
    since v0.3, encode since v0.6).
@@ -505,6 +508,58 @@ encode ~8.8 s → ~5.9 s, decode ~4.9 s → ~4.7 s). FFV1 still
 encodes/decodes footage faster (2.29 s / 2.13 s in the same
 run). Demo clip re-encodes byte-identical (27,186 bytes).
 
+## v0.18 results
+
+Container v11, chosen by exact costing on the real encoder's
+residuals (quantized cross-entropy + exact table bytes,
+validated to 0.0003% on footage). Three stackable wins:
+
+1. **Frame-pooled frequency tables.** Tiles no longer carry
+   their own 60 tables; one set per colour transform present
+   in the frame is shared by all tiles (tiles, parallelism
+   and prediction edges unchanged). Tables were 525 KB of
+   the footage file and 67% of pan tile payload: pooling
+   alone is -0.58% footage, -30% pan tile payload.
+2. **234-context scheme, chosen per frame.** Pooling makes
+   richer contexts affordable: low/mid bands split by MED
+   branch x sign(N-NW) x gradient size (234 contexts), exact-
+   costed against the 60-context scheme per frame (60 wins
+   on pan/ball, so they never regress). Pooling + 234 is
+   -2.64% on footage.
+3. **Four per-tile colour transforms.** RGB / YCoCg-R /
+   Gdiff (G, R-G, B-G) / Rdiff (R, G-R, B-R), picked by a
+   sampled gate (staggered stride-5 grid, histograms split
+   by channel and intra/inter — the split is essential, a
+   single histogram mispicks on channel-correlated content).
+   Rdiff beats YCoCg-R on real footage. Exact costing of the
+   top two was measured too: it cost +49% encode time for
+   less size than the final sampled gate, so it was dropped.
+
+Measured and rejected this cycle: run-length zero coding
+(an early -8.4% was a costing flaw; corrected, it loses
+everywhere), temporal predictors/contexts (noise makes the
+previous frame a worse predictor), JPEG-LS gradient
+contexts, adaptive arithmetic coding, larger tiles (pooling
+gets the same saving without losing decode parallelism),
+per-block transform choice (signaling kills it).
+
+| Clip | ZVX v0.17 → v0.18 | FFV1 | x264rgb | enc / dec v0.18 |
+|------|-------------------|------|---------|-----------------|
+| footage 1280x720x30 | 34.24% → **32.98%** of raw (-3.7%) | 35.23% | 56.59% | 5.26 s / 3.33 s |
+| pan 1280x720x30 | 0.09% → **0.08%** of raw (-15%) | 7.60% | 4.57% | 2.28 s / 1.36 s |
+| ball 320x240x60 | 0.39% → **0.40%** of raw (+33 B) | 15.13% | 1.04% | 0.58 s / 0.31 s |
+| noise 320x240x30 | 100.34% → **100.34%** | 110.96% | 100.29% | 0.50 s / 0.05 s |
+
+Official bench, median of 3, all decodes bit-exact (full
+numbers in [BENCHMARKS.md](BENCHMARKS.md)). On real footage
+ZVX is now 0.94x FFV1 and 0.58x lossless x264rgb. Speed is
+roughly held (footage enc 4.95 s → 5.26 s, dec 3.50 s →
+3.33 s on this shared-CPU VM; FFV1 2.11 s / 2.21 s in the
+same run) — the remaining gap is the next target. Demo clip
+re-encoded with 0.18.0: 27,216 bytes (0.4% of raw; the demo
+is a single tile, so pooling cannot help it). Container
+v1-v10 files still decode.
+
 ## Benchmarks
 
 Measured against FFV1 and lossless x264rgb (via ffmpeg) on
@@ -615,7 +670,12 @@ zvxdec --seek 7 -o frame7.raw clip.zvx
     neighbour fast paths, split-domain entropy costing,
     packed symbol/rANS tables; footage enc 7.09 s -> 4.95 s,
     dec 4.40 s -> 3.50 s; see v0.17 results above) (done)
-18. **v0.18** — next incremental release (scope set by the next
+18. **v0.18** — frame-pooled frequency tables + per-frame
+    60/234-context scheme + four per-tile colour transforms
+    (RGB/YCoCg-R/Gdiff/Rdiff), container v11 (footage
+    34.24% -> 32.98% of raw, 0.94x FFV1; pan -15%; see
+    v0.18 results above) (done)
+19. **v0.19** — next incremental release (scope set by the next
     cycle run; candidates in SPEC §9)
 
 ## Contributing
