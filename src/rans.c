@@ -413,9 +413,18 @@ size_t zvx_rans_encode_ctx_packed(const uint32_t *packed_syms,
  * so the identity path pays nothing for the map's existence
  * and both paths run identical per-symbol arithmetic on the
  * mapped context. */
-#define RANS4_LOOP(CTX_OF_PK)                                      \
-    for (i = n; i-- > 0;) {                                        \
-        uint32_t pk = packed_syms[i];                              \
+/* One symbol step on lane state XVAR (v0.22). The loop below
+ * unrolls four symbols at a time with the four lane states in
+ * locals: the steps still run in strict reverse symbol order
+ * (so the renorm byte emission order, and hence the stream,
+ * is unchanged), but the four independent lane chains -- fc
+ * load, reciprocal multiply, renorm test -- can overlap in
+ * the CPU instead of serialising through x[i & 3] array
+ * accesses. The tail (n % 4 symbols, processed first in
+ * reverse order) uses the array form. */
+#define RANS4_STEP(IDX, XVAR, CTX_OF_PK)                           \
+    do {                                                           \
+        uint32_t pk = packed_syms[IDX];                            \
         uint32_t packed_fc =                                       \
             fc[((CTX_OF_PK) << 10) | (pk & 0xffffu)];             \
         uint32_t f = packed_fc & 0x1fffu;                          \
@@ -425,16 +434,38 @@ size_t zvx_rans_encode_ctx_packed(const uint32_t *packed_syms,
         uint32_t rem, st;                                          \
         if (f == 0)                                                \
             return 0;                                              \
-        st = x[i & 3];                                             \
+        st = (XVAR);                                               \
         while (st >= x_max) {                                      \
             out[--tpos] = (uint8_t)(st & 0xffu);                   \
             st >>= 8;                                              \
         }                                                          \
-        x[i & 3] =                                                 \
-            ((rans_divmod_fast(st, f, &rem))                       \
-             << ZVX_RANS_PROB_BITS) +                              \
-            rem + cc;                                              \
-    }
+        (XVAR) = ((rans_divmod_fast(st, f, &rem))                  \
+                  << ZVX_RANS_PROB_BITS) +                         \
+                 rem + cc;                                         \
+    } while (0)
+
+#define RANS4_LOOP(CTX_OF_PK)                                      \
+    do {                                                           \
+        uint32_t x0, x1, x2, x3;                                   \
+        for (i = n; i > (n & ~(size_t)3);) {                       \
+            i--;                                                   \
+            RANS4_STEP(i, x[i & 3], CTX_OF_PK);                    \
+        }                                                          \
+        x0 = x[0];                                                 \
+        x1 = x[1];                                                 \
+        x2 = x[2];                                                 \
+        x3 = x[3];                                                 \
+        for (; i > 0; i -= 4) {                                    \
+            RANS4_STEP(i - 1, x3, CTX_OF_PK);                      \
+            RANS4_STEP(i - 2, x2, CTX_OF_PK);                      \
+            RANS4_STEP(i - 3, x1, CTX_OF_PK);                      \
+            RANS4_STEP(i - 4, x0, CTX_OF_PK);                      \
+        }                                                          \
+        x[0] = x0;                                                 \
+        x[1] = x1;                                                 \
+        x[2] = x2;                                                 \
+        x[3] = x3;                                                 \
+    } while (0)
 
 static size_t rans_encode_ctx_packed4_core(
     const uint32_t *packed_syms, size_t n, const uint32_t *fc,
@@ -476,9 +507,9 @@ static size_t rans_encode_ctx_packed4_core(
      * simply stores ZVX_RANS_L. Same per-symbol arithmetic and
      * caller guarantees as zvx_rans_encode_ctx_packed. */
     if (ctxmap != NULL) {
-        RANS4_LOOP((uint32_t)ctxmap[pk >> 16])
+        RANS4_LOOP((uint32_t)ctxmap[pk >> 16]);
     } else {
-        RANS4_LOOP(pk >> 16)
+        RANS4_LOOP(pk >> 16);
     }
 
     memmove(out + 16, out + tpos, out_cap - tpos);
@@ -488,6 +519,7 @@ static size_t rans_encode_ctx_packed4_core(
 }
 
 #undef RANS4_LOOP
+#undef RANS4_STEP
 
 size_t zvx_rans_encode_ctx_packed4(const uint32_t *packed_syms,
                                    size_t n, const uint32_t *fc,

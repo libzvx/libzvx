@@ -9,7 +9,7 @@ encode and decode, and a complete container (video + audio + chapters
 - **Magic bytes:** `ZVX1`
 - **License:** MIT (see [LICENSE](LICENSE))
 - **Language:** C11, no dependencies
-- **Status:** v0.21 — working codec with interleaved 4-state
+- **Status:** v0.22 — working codec with interleaved 4-state
   rANS (faster decode), inter prediction,
   frame-pooled rANS frequency tables with a per-frame
   60/234-context scheme choice, per-tile colour-transform
@@ -23,7 +23,7 @@ encode and decode, and a complete container (video + audio + chapters
   decode round-trips are bit-exact, verified by tests.
   Honest headline: ZVX wins big on smooth synthetic content
   and beats both lossless x264rgb and FFV1 on real camera
-  footage (32.98% vs FFV1's 35.23% of raw) — see v0.21
+  footage (32.98% vs FFV1's 35.23% of raw) — see v0.22
   results below. FFV1 still encodes and decodes faster.
 
 ## What is ZVX?
@@ -677,6 +677,47 @@ noise. Size is still 0.94x FFV1 and 0.58x lossless x264rgb
 on real footage. Demo clip is unchanged (27,528 bytes,
 byte-identical re-encode). Container v1-v12 files decode.
 
+## v0.22 results
+
+Speed only, bitstream unchanged: output is **byte-identical
+to v0.21** on every bench clip and the demo clip, at any
+thread count (container stays v12). Profiling put tile
+residual generation at about half of footage encode, with
+the rANS encoder, motion search/block SAD, the transform
+gate and mode decision behind it; decode was 98% one tile
+loop. Changes: residual generation is templated on
+transform/histogram mode with advancing pointers and
+block-run tracking instead of per-pixel index arithmetic;
+the rANS encoder unrolls four symbols at a time with the
+lane states in locals; motion search computes block
+geometry once for all candidates and the SSE2 SAD row sum
+uses one shuffle/add instead of two extracts; the
+transform gate no longer increments two histograms that
+duplicate RGB channels; and decode dispatches per tile to
+a loop specialised on the tile's mode mix (all-intra /
+all-inter / sparse-inter / mixed) and context scheme, with
+block-run MC-plane resolution in inter-heavy tiles.
+
+| Clip | ZVX size (unchanged) | FFV1 | x264rgb | enc / dec v0.22 bench |
+|------|----------------------|------|---------|-----------------------|
+| footage 1280x720x30 | **32.98%** of raw | 35.23% | 56.59% | 3.52 s / 3.02 s |
+| pan 1280x720x30 | **0.08%** of raw | 7.60% | 4.57% | 1.69 s / 1.03 s |
+| ball 320x240x60 | **0.40%** of raw | 15.13% | 1.04% | 0.38 s / 0.26 s |
+| noise 320x240x30 | **100.34%** | 110.96% | 100.29% | 0.30 s / 0.07 s |
+
+Official bench, median of 3, all decodes bit-exact (full
+numbers in [BENCHMARKS.md](BENCHMARKS.md); FFV1 2.21 s /
+2.09 s in the same run). The speed evidence is interleaved
+A/B against the v0.21 binaries, median of 5: single-thread
+encode **-8%** footage, -8% pan, -13% ball, -25% noise;
+single-thread decode -14% pan and -7% ball, footage decode
+within a few percent either way across runs (the all-intra
+decode loop is layout-sensitive on this VM); default-thread
+encode -10% ball / -16% noise, pan decode -15%. Size is
+still 0.94x FFV1 and 0.58x lossless x264rgb on real
+footage. Demo clip is unchanged (27,528 bytes,
+byte-identical re-encode). Container v1-v12 files decode.
+
 ## Benchmarks
 
 Measured against FFV1 and lossless x264rgb (via ffmpeg) on
@@ -808,7 +849,14 @@ zvxdec --seek 7 -o frame7.raw clip.zvx
     footage encode -30% single-thread / -29% default
     threads in interleaved A/B; see v0.21 results above)
     (done)
-22. **v0.22** — next incremental release (scope set by the next
+22. **v0.22** — faster encode/decode, bitstream unchanged
+    (byte-identical output to v0.21; templated residual and
+    decode loops, per-tile decode dispatch, unrolled rANS
+    encoder, motion-search geometry hoist, gate histogram
+    deduplication; single-thread encode -8% footage /
+    -13% ball / -25% noise, pan decode -14% in interleaved
+    A/B; see v0.22 results above) (done)
+23. **v0.23** — next incremental release (scope set by the next
     cycle run; candidates in SPEC §9)
 
 ## Contributing

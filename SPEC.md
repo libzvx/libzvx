@@ -1,6 +1,6 @@
 # ZVX — Zero-loss Video eXtended
 
-## Specification v0.21 (DRAFT)
+## Specification v0.22 (DRAFT)
 
 - **Format name:** ZVX — *Zero-loss Video eXtended*
 - **File extension:** `.zvx`
@@ -8,14 +8,17 @@
 - **Magic bytes:** `ZVX1` (`0x5A 0x56 0x58 0x31`) at offset 0
 - **License:** MIT (see LICENSE)
 - **Status:** DRAFT — open questions marked with [?]. Container v12
-  is implemented in libzvx 0.19.0/0.20.0/0.21.0 (v0.20 and
-  v0.21 are speed-only, byte-identical bitstream: v0.20
-  per-thread scratch-arena reuse, present-symbol table
-  passes, in-place rANS renorm emit; v0.21 fused tile
-  histogram, per-block-run MC plane resolution,
-  histogram-summed raw-fallback cost, present-symbol
-  costing passes — footage encode -30% single-thread in
-  interleaved A/B vs v0.20) (interleaved 4-state rANS
+  is implemented in libzvx 0.19.0-0.22.0 (v0.20-v0.22 are
+  speed-only, byte-identical bitstream: v0.20 per-thread
+  scratch-arena reuse, present-symbol table passes,
+  in-place rANS renorm emit; v0.21 fused tile histogram,
+  per-block-run MC plane resolution, histogram-summed
+  raw-fallback cost, present-symbol costing passes —
+  footage encode -30% single-thread in interleaved A/B vs
+  v0.20; v0.22 templated residual/decode loops, per-tile
+  decode dispatch, unrolled rANS encoder — single-thread
+  encode -8% footage / -25% noise, pan decode -14% in
+  interleaved A/B vs v0.21) (interleaved 4-state rANS
   per tile — symbol i on lane i mod 4, one shared renorm
   byte stream, 16-byte lane-state header; footage decode
   3.33 s -> 3.05 s at +~10.5 bytes/tile, size still 32.98%
@@ -659,7 +662,23 @@ u32 tile_w, u32 tile_h, u8 tile_flags, then pixel data
     noise -21% single-thread; decode neutral; sizes
     unchanged (32.98% of raw, 0.94x FFV1).
     Done (libzvx 0.21.0).
-22. **v0.22** — Next incremental release; scope set by the next
+22. **v0.22** — Faster encode/decode, bitstream unchanged
+    (byte-identical output to v0.21, container stays v12).
+    Residual generation templated on transform/histogram
+    mode with advancing pointers and block-run tracking;
+    rANS encoder unrolled four symbols at a time with lane
+    states in locals; motion-search block geometry computed
+    once per block; SSE2 SAD row sum via one shuffle/add;
+    transform gate drops two duplicate histograms; decode
+    dispatches per tile to a loop specialised on mode mix
+    (all-intra / all-inter / sparse-inter / mixed) and
+    context scheme. Interleaved A/B vs v0.21, median of 5:
+    single-thread encode -8% footage, -8% pan, -13% ball,
+    -25% noise; decode -14% pan, -7% ball, footage within
+    a few percent either way across runs; sizes unchanged
+    (32.98% of raw, 0.94x FFV1).
+    Done (libzvx 0.22.0).
+23. **v0.23** — Next incremental release; scope set by the next
     cycle run (candidates: planar+SSE2 residuals, further
     size; §9 open questions).
 
