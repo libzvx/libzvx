@@ -50,6 +50,14 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#define ZVX_ALWAYS_INLINE inline __attribute__((always_inline))
+#define ZVX_ALIGNED64 __attribute__((aligned(64)))
+#else
+#define ZVX_ALWAYS_INLINE inline
+#define ZVX_ALIGNED64
+#endif
+
 #define TILE_SIZE 512u
 #define BLOCK_SIZE 16u
 #define MV_RANGE 32
@@ -418,7 +426,7 @@ static void intra_neighbors3_t(const int16_t *t, uint32_t lx,
  * The scheme branch is per channel but perfectly predicted
  * within a frame. */
 static inline void intra_pred3(const int nb[7][3], int scheme,
-                               int pred3[3], int act3[3],
+                               int pred3[3],
                                int k3[3], int ctxbase3[3],
                                int ctxstep3[3])
 {
@@ -442,7 +450,6 @@ static inline void intra_pred3(const int nb[7][3], int scheme,
         act = abs(a - nb[4][ch]) + abs(b - c) +
               abs(b - nb[3][ch]) + abs(a - c) +
               abs(b - nb[5][ch]) + abs(nb[3][ch] - nb[6][ch]);
-        act3[ch] = act;
         sign = (nb[3][ch] < b) | ((nb[3][ch] == b) << 1);
         k3[ch] = branch * 9 + sign * 3 + ch;
         band = gap_ctx(act);
@@ -483,7 +490,7 @@ static inline void intra_pred3(const int nb[7][3], int scheme,
 #define INTRA_PRED3_DIRECT(TYPE, NAME)                             \
     static inline void NAME(const TYPE *p, size_t stride,          \
                             int scheme, int pred3[3],              \
-                            int act3[3], int k3[3],                \
+                            int k3[3],                             \
                             int ctxbase3[3], int ctxstep3[3])      \
     {                                                              \
         const TYPE *wp = p - 3;                                    \
@@ -505,7 +512,6 @@ static inline void intra_pred3(const int nb[7][3], int scheme,
             act = abs(a - wwp[ch]) + abs(b - c) +                  \
                   abs(b - nep[ch]) + abs(a - c) +                  \
                   abs(b - nnp[ch]) + abs(nep[ch] - nnep[ch]);      \
-            act3[ch] = act;                                        \
             sign = (nep[ch] < b) | ((nep[ch] == b) << 1);          \
             k3[ch] = branch * 9 + sign * 3 + ch;                   \
             band = gap_ctx(act);                                   \
@@ -562,25 +568,50 @@ static int unzigzag(uint32_t z)
 
 /* Transform one tile of the current frame into a tile-local
  * int16 buffer in transform dom (stride tw). Only called
- * for dom != DOM_RGB; RGB residuals read the frame directly. */
+ * for dom != DOM_RGB; RGB residuals read the frame directly.
+ * Templated on dom (v0.23) so dom_forward's switch folds and
+ * the pointers advance; same values per pixel. */
+#define TRANSFORM_TILE_DOM(NAME, DOM)                              \
+    static void NAME(const uint8_t *rgb, uint32_t w,               \
+                     uint32_t tx0, uint32_t ty0,                   \
+                     uint32_t tw, uint32_t th, int16_t *out)       \
+    {                                                              \
+        uint32_t ly, lx;                                           \
+        int16_t *op = out;                                         \
+        for (ly = 0; ly < th; ly++) {                              \
+            const uint8_t *cp =                                    \
+                rgb + ((size_t)(ty0 + ly) * w + tx0) * 3;          \
+            for (lx = 0; lx < tw; lx++) {                          \
+                int v[3];                                          \
+                dom_forward(DOM, cp[0], cp[1], cp[2], v);          \
+                op[0] = (int16_t)v[0];                             \
+                op[1] = (int16_t)v[1];                             \
+                op[2] = (int16_t)v[2];                             \
+                cp += 3;                                           \
+                op += 3;                                           \
+            }                                                      \
+        }                                                          \
+    }
+
+TRANSFORM_TILE_DOM(transform_tile_ycocg, DOM_YCOCG)
+TRANSFORM_TILE_DOM(transform_tile_gdiff, DOM_GDIFF)
+TRANSFORM_TILE_DOM(transform_tile_rdiff, DOM_RDIFF)
+
+#undef TRANSFORM_TILE_DOM
+
 static void transform_tile_dom(const uint8_t *rgb, uint32_t w,
                                uint32_t tx0, uint32_t ty0,
                                uint32_t tw, uint32_t th, int dom,
                                int16_t *out)
 {
-    uint32_t ly, lx;
-    for (ly = 0; ly < th; ly++) {
-        for (lx = 0; lx < tw; lx++) {
-            const uint8_t *p =
-                rgb + ((size_t)(ty0 + ly) * w + tx0 + lx) * 3;
-            int v[3];
-            size_t d = ((size_t)ly * tw + lx) * 3;
-            dom_forward(dom, p[0], p[1], p[2], v);
-            out[d + 0] = (int16_t)v[0];
-            out[d + 1] = (int16_t)v[1];
-            out[d + 2] = (int16_t)v[2];
-        }
-    }
+    if (dom == DOM_YCOCG)
+        transform_tile_ycocg(rgb, w, tx0, ty0, tw, th, out);
+    else if (dom == DOM_GDIFF)
+        transform_tile_gdiff(rgb, w, tx0, ty0, tw, th, out);
+    else if (dom == DOM_RDIFF)
+        transform_tile_rdiff(rgb, w, tx0, ty0, tw, th, out);
+    /* DOM_RGB never reaches here (caller skips the transform);
+     * anything else is a no-op rather than a silent Rdiff. */
 }
 
 /* Unsigned LEB128. Returns 0 on success, -1 when out of space. */
@@ -1119,7 +1150,10 @@ static inline uint32_t sad48(const uint8_t *cp, const uint8_t *rp)
  * instead of a larger true sum would flip inter blocks to
  * intra. (v0.9 bug, caught by the byte-identical check: with >=
  * and a zero inter SAD every background block went intra.) */
-static uint32_t block_sad(const uint8_t *cur, const uint8_t *ref,
+/* always_inline (v0.23): 4.04M calls on footage encode, one
+ * caller (motion_search); inlining removes call/argument
+ * setup per candidate. Same arithmetic and abort points. */
+static ZVX_ALWAYS_INLINE uint32_t block_sad(const uint8_t *cur, const uint8_t *ref,
                           uint32_t w, uint32_t h,
                           uint32_t x0, uint32_t x1,
                           uint32_t y0, uint32_t y1, int dx, int dy,
@@ -1189,7 +1223,7 @@ static uint32_t block_sad(const uint8_t *cur, const uint8_t *ref,
 
 /* SAD with a half-pel motion vector (mx, my in half-pel units).
  * Same early-abort contract as block_sad. */
-static uint32_t block_sad_hp(const uint8_t *cur, const uint8_t *ref,
+static ZVX_ALWAYS_INLINE uint32_t block_sad_hp(const uint8_t *cur, const uint8_t *ref,
                              uint32_t w, uint32_t h,
                              uint32_t x0, uint32_t x1,
                              uint32_t y0, uint32_t y1, int mx, int my,
@@ -1672,7 +1706,7 @@ static void mv_predictor(const uint8_t *modes, const int16_t *mvs,
  * block_sad): a candidate that cannot beat the best is dropped
  * as soon as its partial sum exceeds it, which cannot change
  * which vector wins or the returned minimum. */
-static uint32_t motion_search(const uint8_t *cur, const uint8_t *ref,
+static ZVX_ALWAYS_INLINE uint32_t motion_search(const uint8_t *cur, const uint8_t *ref,
                               uint32_t w, uint32_t h,
                               uint32_t bx, uint32_t by,
                               int *out_mx, int *out_my)
@@ -1780,7 +1814,7 @@ static uint32_t motion_search(const uint8_t *cur, const uint8_t *ref,
  * here; the 60 counts derive by summation and, when the
  * frame picks 60, the phase-B rANS encode maps the packed
  * contexts through the 234 -> 60 map.
- * prev_sym (previous coded symbol in tile raster order,
+ * prev_nz (previous coded symbol nonzero in tile raster order,
  * reset per tile) feeds both schemes' prev split.
  * When counts is non-NULL (v0.21, single-candidate tiles)
  * the 234-context histogram is accumulated here, at emit
@@ -1801,10 +1835,12 @@ static uint32_t motion_search(const uint8_t *cur, const uint8_t *ref,
  *  - the inter MC-plane channel pointers advance with lx
  *    instead of recomputing (ch*H+lby+2)*W+lbx+2 per channel;
  *  - mode-shift lo bounds are hoisted into lo3[3].
- * Symbol order, contexts, prev_sym and mode-shift updates are
+ * Entry aligned(64) (v0.23): the loop is layout-sensitive,
+ * as decode was in v0.21.
+ * Symbol order, contexts, prev_nz and mode-shift updates are
  * unchanged, so the packed stream and histogram are identical. */
-#define TILE_RESIDUALS_IMPL(NAME, IS_RGB, WITH_COUNTS)                 \
-    static void NAME(const uint8_t *rgb, const uint8_t *ref,           \
+#define TILE_RESIDUALS_IMPL(NAME, IS_RGB, WITH_COUNTS, MODE)                 \
+    static void ZVX_ALIGNED64 NAME(const uint8_t *rgb, const uint8_t *ref,           \
                      const int16_t *tcur, int dom,                     \
                      const uint8_t *modes, const int16_t *mvs,         \
                      uint32_t w, uint32_t h,                           \
@@ -1816,7 +1852,7 @@ static uint32_t motion_search(const uint8_t *cur, const uint8_t *ref,
         uint32_t lx, ly;                                               \
         uint32_t *pp = packed;                                         \
         int ch;                                                        \
-        uint32_t prev_sym = 0;                                         \
+        int prev_nz = 0; /* previous symbol != 0 (v0.23) */            \
         int lo3[3];                                                    \
         mode_shift_state ms;                                           \
         mc_row_cache mc_cache;                                         \
@@ -1825,8 +1861,10 @@ static uint32_t motion_search(const uint8_t *cur, const uint8_t *ref,
             (void)counts;                                              \
         lo3[0] = 0;                                                    \
         lo3[1] = lo3[2] = IS_RGB ? 0 : -255;                           \
-        memset(&ms, 0, sizeof(ms));                                    \
-        mc_row_cache_init(&mc_cache);                                  \
+        if (MODE != 2)                                                 \
+            memset(&ms, 0, sizeof(ms));                                \
+        if (MODE != 1)                                                 \
+            mc_row_cache_init(&mc_cache);                              \
         for (ly = 0; ly < th; ly++) {                                  \
             uint32_t y = ty0 + ly;                                     \
             uint32_t by = y / BLOCK_SIZE;                              \
@@ -1835,7 +1873,7 @@ static uint32_t motion_search(const uint8_t *cur, const uint8_t *ref,
             int row_interior = ly >= 2;                                \
             uint32_t bx = tx0 / BLOCK_SIZE;                            \
             uint32_t run_end = (bx + 1) * BLOCK_SIZE - tx0;            \
-            int inter = 0;                                             \
+            int inter = MODE == 2;                                     \
             const int16_t *pl = NULL;                                  \
             const int16_t *pc0 = NULL;                                 \
             const uint8_t *cp =                                        \
@@ -1847,7 +1885,7 @@ static uint32_t motion_search(const uint8_t *cur, const uint8_t *ref,
             for (lx = 0; lx < tw; lx++) {                              \
                 uint32_t x = tx0 + lx;                                 \
                 int cur3[3];                                           \
-                if (lx == 0 || lx >= run_end) {                        \
+                if (MODE != 1 && (lx == 0 || lx >= run_end)) {         \
                     size_t blk;                                        \
                     if (lx != 0) {                                     \
                         bx++;                                          \
@@ -1856,7 +1894,8 @@ static uint32_t motion_search(const uint8_t *cur, const uint8_t *ref,
                             run_end = tw;                              \
                     }                                                  \
                     blk = blk_row + bx;                                \
-                    inter = (ref != NULL && modes != NULL &&           \
+                    inter = MODE == 2 ||                               \
+                            (ref != NULL && modes != NULL &&           \
                              modes[blk] != 0);                         \
                     pl = inter ? mc_row_plane(                         \
                                      &mc_cache, ref, w, h, bx,         \
@@ -1898,24 +1937,24 @@ static uint32_t motion_search(const uint8_t *cur, const uint8_t *ref,
                         uint32_t ctx =                                 \
                             222 +                                      \
                             (((act > 32) * 3 + ch) * 2 +               \
-                             (prev_sym != 0));                         \
+                             prev_nz);                         \
                         *pp++ = sym | (ctx << 16);                     \
                         if (WITH_COUNTS)                               \
                             counts[(ctx << 10) | sym]++;               \
-                        prev_sym = sym;                                \
+                        prev_nz = sym != 0;                                \
                     }                                                  \
                     pc0++;                                             \
                 } else {                                               \
-                    int pred3[3], act3[3], k3[3];                      \
+                    int pred3[3], k3[3];                               \
                     int ctxbase3[3], ctxstep3[3];                      \
                     if (row_interior && lx >= 2 && lx + 1 < tw) {      \
                         if (IS_RGB)                                    \
                             intra_pred3_u8(cp, (size_t)w * 3, 1,       \
-                                           pred3, act3, k3,            \
+                                           pred3, k3,                  \
                                            ctxbase3, ctxstep3);        \
                         else                                           \
                             intra_pred3_i16(tp, (size_t)tw * 3,        \
-                                            1, pred3, act3, k3,        \
+                                            1, pred3, k3,              \
                                             ctxbase3, ctxstep3);       \
                     } else {                                           \
                         int nb[7][3];                                  \
@@ -1925,7 +1964,7 @@ static uint32_t motion_search(const uint8_t *cur, const uint8_t *ref,
                         else                                           \
                             intra_neighbors3_t(tcur, lx, ly, tw,       \
                                                th, nb);                \
-                        intra_pred3(nb, 1, pred3, act3, k3,            \
+                        intra_pred3(nb, 1, pred3, k3,                  \
                                     ctxbase3, ctxstep3);               \
                     }                                                  \
                     for (ch = 0; ch < 3; ch++) {                       \
@@ -1938,12 +1977,12 @@ static uint32_t motion_search(const uint8_t *cur, const uint8_t *ref,
                         uint32_t sym = zigzag(r);                      \
                         uint32_t ctx =                                 \
                             (uint32_t)(ctxbase3[ch] +                  \
-                                       (prev_sym != 0) *               \
+                                       prev_nz *               \
                                            ctxstep3[ch]);              \
                         *pp++ = sym | (ctx << 16);                     \
                         if (WITH_COUNTS)                               \
                             counts[(ctx << 10) | sym]++;               \
-                        prev_sym = sym;                                \
+                        prev_nz = sym != 0;                                \
                         mode_shift_update(&ms, k3[ch], r0);            \
                     }                                                  \
                 }                                                      \
@@ -1954,12 +1993,48 @@ static uint32_t motion_search(const uint8_t *cur, const uint8_t *ref,
         }                                                              \
     }
 
-TILE_RESIDUALS_IMPL(tile_residuals_rgb_counts, 1, 1)
-TILE_RESIDUALS_IMPL(tile_residuals_dom_counts, 0, 1)
-TILE_RESIDUALS_IMPL(tile_residuals_rgb, 1, 0)
-TILE_RESIDUALS_IMPL(tile_residuals_dom, 0, 0)
+TILE_RESIDUALS_IMPL(tile_residuals_rgb_counts, 1, 1, 0)
+TILE_RESIDUALS_IMPL(tile_residuals_rgb_counts_intra, 1, 1, 1)
+TILE_RESIDUALS_IMPL(tile_residuals_rgb_counts_inter, 1, 1, 2)
+TILE_RESIDUALS_IMPL(tile_residuals_rgb, 1, 0, 0)
+TILE_RESIDUALS_IMPL(tile_residuals_rgb_intra, 1, 0, 1)
+TILE_RESIDUALS_IMPL(tile_residuals_rgb_inter, 1, 0, 2)
+TILE_RESIDUALS_IMPL(tile_residuals_dom_counts, 0, 1, 0)
+TILE_RESIDUALS_IMPL(tile_residuals_dom_counts_intra, 0, 1, 1)
+TILE_RESIDUALS_IMPL(tile_residuals_dom_counts_inter, 0, 1, 2)
+TILE_RESIDUALS_IMPL(tile_residuals_dom, 0, 0, 0)
+TILE_RESIDUALS_IMPL(tile_residuals_dom_intra, 0, 0, 1)
+TILE_RESIDUALS_IMPL(tile_residuals_dom_inter, 0, 0, 2)
 
 #undef TILE_RESIDUALS_IMPL
+
+/* Tile mode mix for the encode dispatch (v0.23, mirroring
+ * the v0.22 decode dispatch): 1 = all intra blocks (also
+ * keyframes), 2 = all inter, 0 = mixed. One scan of the
+ * tile's blocks (at most 32x32), shared by gate_sample and
+ * tile_residuals via tile_phase_a. */
+static int tile_mode_of(const uint8_t *ref, const uint8_t *modes,
+                        uint32_t w, uint32_t tx0, uint32_t ty0,
+                        uint32_t tw, uint32_t th)
+{
+    uint32_t bw, bx0, bx1, by0, by1, bx, by;
+    int any_inter = 0, any_intra = 0;
+    if (ref == NULL || modes == NULL)
+        return 1;
+    bw = (w + BLOCK_SIZE - 1) / BLOCK_SIZE;
+    bx0 = tx0 / BLOCK_SIZE;
+    bx1 = (tx0 + tw - 1) / BLOCK_SIZE;
+    by0 = ty0 / BLOCK_SIZE;
+    by1 = (ty0 + th - 1) / BLOCK_SIZE;
+    for (by = by0; by <= by1; by++)
+        for (bx = bx0; bx <= bx1; bx++) {
+            if (modes[(size_t)by * bw + bx] != 0)
+                any_inter = 1;
+            else
+                any_intra = 1;
+        }
+    return !any_inter ? 1 : !any_intra ? 2 : 0;
+}
 
 static void tile_residuals(const uint8_t *rgb, const uint8_t *ref,
                            const int16_t *tcur, int dom,
@@ -1967,24 +2042,32 @@ static void tile_residuals(const uint8_t *rgb, const uint8_t *ref,
                            uint32_t w, uint32_t h,
                            uint32_t tx0, uint32_t ty0,
                            uint32_t tw, uint32_t th,
-                           uint32_t *packed, uint32_t *counts)
+                           uint32_t *packed, uint32_t *counts,
+                           int mode)
 {
+#define TR_CALL(BASE)                                                  \
+    do {                                                               \
+        if (mode == 1)                                                 \
+            BASE##_intra(rgb, ref, tcur, dom, modes, mvs, w, h,        \
+                         tx0, ty0, tw, th, packed, counts);            \
+        else if (mode == 2)                                            \
+            BASE##_inter(rgb, ref, tcur, dom, modes, mvs, w, h,        \
+                         tx0, ty0, tw, th, packed, counts);            \
+        else                                                           \
+            BASE(rgb, ref, tcur, dom, modes, mvs, w, h, tx0, ty0,      \
+                 tw, th, packed, counts);                              \
+    } while (0)
     if (counts != NULL) {
         if (dom == DOM_RGB)
-            tile_residuals_rgb_counts(rgb, ref, tcur, dom, modes,
-                                      mvs, w, h, tx0, ty0, tw, th,
-                                      packed, counts);
+            TR_CALL(tile_residuals_rgb_counts);
         else
-            tile_residuals_dom_counts(rgb, ref, tcur, dom, modes,
-                                      mvs, w, h, tx0, ty0, tw, th,
-                                      packed, counts);
+            TR_CALL(tile_residuals_dom_counts);
     } else if (dom == DOM_RGB) {
-        tile_residuals_rgb(rgb, ref, tcur, dom, modes, mvs, w, h,
-                           tx0, ty0, tw, th, packed, counts);
+        TR_CALL(tile_residuals_rgb);
     } else {
-        tile_residuals_dom(rgb, ref, tcur, dom, modes, mvs, w, h,
-                           tx0, ty0, tw, th, packed, counts);
+        TR_CALL(tile_residuals_dom);
     }
+#undef TR_CALL
 }
 
 /* ------------------------------------------------------------------ */
@@ -2110,124 +2193,149 @@ typedef struct {
     uint64_t sampled; /* pixels */
 } gate_state;
 
+#define GATE_SAMPLE_IMPL(NAME, MODE) \
+        static void NAME(const uint8_t *rgb, const uint8_t *ref, \
+                            const uint8_t *modes, const int16_t *mvs, \
+                            uint32_t w, uint32_t h, uint32_t tx0, \
+                            uint32_t ty0, uint32_t tw, uint32_t th, \
+                            uint32_t sx, uint32_t sy, uint32_t ox, \
+                            uint32_t oy, gate_state *gs) \
+    { \
+        uint32_t bw = (w + BLOCK_SIZE - 1) / BLOCK_SIZE; \
+        uint32_t lx, ly; \
+        uint32_t (*h_rgb)[3][ZVX_SYMS_YCOCG] = gs->hist[DOM_RGB]; \
+        uint32_t (*h_y)[3][ZVX_SYMS_YCOCG] = gs->hist[DOM_YCOCG]; \
+        uint32_t (*h_g)[3][ZVX_SYMS_YCOCG] = gs->hist[DOM_GDIFF]; \
+        uint32_t (*h_r)[3][ZVX_SYMS_YCOCG] = gs->hist[DOM_RDIFF]; \
+ \
+        for (ly = oy; ly < th; ly += sy) { \
+            uint32_t y = ty0 + ly; \
+            const uint8_t *row = rgb + (size_t)y * w * 3; \
+            for (lx = ox; lx < tw; lx += sx) { \
+                uint32_t x = tx0 + lx; \
+                const uint8_t *cp = row + (size_t)x * 3; \
+                int cr = cp[0], cg = cp[1], cb = cp[2]; \
+                int r_r, r_g, r_b; /* RGB residuals */ \
+                int g1, g2;        /* Gdiff channels 1..2 */ \
+                int d1, d2;        /* Rdiff channels 1..2 */ \
+                int y0, y1, y2;    /* YCoCg residuals */ \
+                size_t blk = (size_t)(y / BLOCK_SIZE) * bw + \
+                             x / BLOCK_SIZE; \
+                int kind = (ref != NULL && modes != NULL && \
+                            modes[blk] != 0) \
+                               ? 1 \
+                               : 0; \
+                if (kind) { \
+                    int pr[3], cy[3], py[3]; \
+                    mc_pixel(ref, w, h, (int)x, (int)y, \
+                             mvs[blk * 2], mvs[blk * 2 + 1], pr); \
+                    r_r = cr - pr[0]; \
+                    r_g = cg - pr[1]; \
+                    r_b = cb - pr[2]; \
+                    g1 = r_r - r_g; \
+                    g2 = r_b - r_g; \
+                    d1 = -g1; /* = r_g - r_r exactly */ \
+                    d2 = r_b - r_r; \
+                    ycocg_forward_i(cr, cg, cb, &cy[0], &cy[1], \
+                                    &cy[2]); \
+                    ycocg_forward_i(pr[0], pr[1], pr[2], &py[0], \
+                                    &py[1], &py[2]); \
+                    y0 = cy[0] - py[0]; \
+                    y1 = cy[1] - py[1]; \
+                    y2 = cy[2] - py[2]; \
+                } else { \
+                    /* W, N, NW neighbours, tile-gated, missing = \
+                     * (0,0,0) (transforms to (0,0,0) in every \
+                     * domain, matching the coded gating). */ \
+                    int wr = 0, wg = 0, wb = 0; \
+                    int nr = 0, ng = 0, nb = 0; \
+                    int xr = 0, xg = 0, xb = 0; \
+                    int cy[3], wy[3], ny[3], xy[3]; \
+                    if (lx > 0) { \
+                        wr = cp[-3]; \
+                        wg = cp[-2]; \
+                        wb = cp[-1]; \
+                    } \
+                    if (ly > 0) { \
+                        const uint8_t *np = cp - (size_t)w * 3; \
+                        nr = np[0]; \
+                        ng = np[1]; \
+                        nb = np[2]; \
+                        if (lx > 0) { \
+                            xr = np[-3]; \
+                            xg = np[-2]; \
+                            xb = np[-1]; \
+                        } \
+                    } \
+                    r_r = cr - med_predict(wr, nr, xr); \
+                    r_g = cg - med_predict(wg, ng, xg); \
+                    r_b = cb - med_predict(wb, nb, xb); \
+                    g1 = (cr - cg) - \
+                         med_predict(wr - wg, nr - ng, xr - xg); \
+                    g2 = (cb - cg) - \
+                         med_predict(wb - wg, nb - ng, xb - xg); \
+                    d1 = (cg - cr) - \
+                         med_predict(wg - wr, ng - nr, xg - xr); \
+                    d2 = (cb - cr) - \
+                         med_predict(wb - wr, nb - nr, xb - xr); \
+                    ycocg_forward_i(cr, cg, cb, &cy[0], &cy[1], \
+                                    &cy[2]); \
+                    ycocg_forward_i(wr, wg, wb, &wy[0], &wy[1], \
+                                    &wy[2]); \
+                    ycocg_forward_i(nr, ng, nb, &ny[0], &ny[1], \
+                                    &ny[2]); \
+                    ycocg_forward_i(xr, xg, xb, &xy[0], &xy[1], \
+                                    &xy[2]); \
+                    y0 = cy[0] - med_predict(wy[0], ny[0], xy[0]); \
+                    y1 = cy[1] - med_predict(wy[1], ny[1], xy[1]); \
+                    y2 = cy[2] - med_predict(wy[2], ny[2], xy[2]); \
+                } \
+                h_rgb[kind][0][zigzag(r_r)]++; \
+                h_rgb[kind][1][zigzag(r_g)]++; \
+                h_rgb[kind][2][zigzag(r_b)]++; \
+                h_y[kind][0][zigzag(y0)]++; \
+                h_y[kind][1][zigzag(y1)]++; \
+                h_y[kind][2][zigzag(y2)]++; \
+                /* Gdiff channel 0 is the RGB green residual and \
+                 * Rdiff channel 0 the RGB red residual (both \
+                 * modes), so their histograms are exactly the \
+                 * RGB ones already incremented above: v0.22 does \
+                 * not increment the duplicates, and \
+                 * gate_estimates reads the RGB histogram for \
+                 * those two channels. Same counts, same \
+                 * estimates, two fewer random-access increments \
+                 * per sampled pixel. */ \
+                h_g[kind][1][zigzag(g1)]++; \
+                h_g[kind][2][zigzag(g2)]++; \
+                h_r[kind][1][zigzag(d1)]++; \
+                h_r[kind][2][zigzag(d2)]++; \
+                gs->sampled++; \
+            } \
+        } \
+    }
+
+GATE_SAMPLE_IMPL(gate_sample_mixed, 0)
+GATE_SAMPLE_IMPL(gate_sample_intra, 1)
+GATE_SAMPLE_IMPL(gate_sample_inter, 2)
+
+#undef GATE_SAMPLE_IMPL
+
 static void gate_sample(const uint8_t *rgb, const uint8_t *ref,
                         const uint8_t *modes, const int16_t *mvs,
                         uint32_t w, uint32_t h, uint32_t tx0,
                         uint32_t ty0, uint32_t tw, uint32_t th,
                         uint32_t sx, uint32_t sy, uint32_t ox,
-                        uint32_t oy, gate_state *gs)
+                        uint32_t oy, gate_state *gs, int mode)
 {
-    uint32_t bw = (w + BLOCK_SIZE - 1) / BLOCK_SIZE;
-    uint32_t lx, ly;
-    uint32_t (*h_rgb)[3][ZVX_SYMS_YCOCG] = gs->hist[DOM_RGB];
-    uint32_t (*h_y)[3][ZVX_SYMS_YCOCG] = gs->hist[DOM_YCOCG];
-    uint32_t (*h_g)[3][ZVX_SYMS_YCOCG] = gs->hist[DOM_GDIFF];
-    uint32_t (*h_r)[3][ZVX_SYMS_YCOCG] = gs->hist[DOM_RDIFF];
-
-    for (ly = oy; ly < th; ly += sy) {
-        uint32_t y = ty0 + ly;
-        const uint8_t *row = rgb + (size_t)y * w * 3;
-        for (lx = ox; lx < tw; lx += sx) {
-            uint32_t x = tx0 + lx;
-            const uint8_t *cp = row + (size_t)x * 3;
-            int cr = cp[0], cg = cp[1], cb = cp[2];
-            int r_r, r_g, r_b; /* RGB residuals */
-            int g1, g2;        /* Gdiff channels 1..2 */
-            int d1, d2;        /* Rdiff channels 1..2 */
-            int y0, y1, y2;    /* YCoCg residuals */
-            size_t blk = (size_t)(y / BLOCK_SIZE) * bw +
-                         x / BLOCK_SIZE;
-            int kind = (ref != NULL && modes != NULL &&
-                        modes[blk] != 0)
-                           ? 1
-                           : 0;
-            if (kind) {
-                int pr[3], cy[3], py[3];
-                mc_pixel(ref, w, h, (int)x, (int)y,
-                         mvs[blk * 2], mvs[blk * 2 + 1], pr);
-                r_r = cr - pr[0];
-                r_g = cg - pr[1];
-                r_b = cb - pr[2];
-                g1 = r_r - r_g;
-                g2 = r_b - r_g;
-                d1 = r_g - r_r;
-                d2 = r_b - r_r;
-                ycocg_forward_i(cr, cg, cb, &cy[0], &cy[1],
-                                &cy[2]);
-                ycocg_forward_i(pr[0], pr[1], pr[2], &py[0],
-                                &py[1], &py[2]);
-                y0 = cy[0] - py[0];
-                y1 = cy[1] - py[1];
-                y2 = cy[2] - py[2];
-            } else {
-                /* W, N, NW neighbours, tile-gated, missing =
-                 * (0,0,0) (transforms to (0,0,0) in every
-                 * domain, matching the coded gating). */
-                int wr = 0, wg = 0, wb = 0;
-                int nr = 0, ng = 0, nb = 0;
-                int xr = 0, xg = 0, xb = 0;
-                int cy[3], wy[3], ny[3], xy[3];
-                if (lx > 0) {
-                    wr = cp[-3];
-                    wg = cp[-2];
-                    wb = cp[-1];
-                }
-                if (ly > 0) {
-                    const uint8_t *np = cp - (size_t)w * 3;
-                    nr = np[0];
-                    ng = np[1];
-                    nb = np[2];
-                    if (lx > 0) {
-                        xr = np[-3];
-                        xg = np[-2];
-                        xb = np[-1];
-                    }
-                }
-                r_r = cr - med_predict(wr, nr, xr);
-                r_g = cg - med_predict(wg, ng, xg);
-                r_b = cb - med_predict(wb, nb, xb);
-                g1 = (cr - cg) -
-                     med_predict(wr - wg, nr - ng, xr - xg);
-                g2 = (cb - cg) -
-                     med_predict(wb - wg, nb - ng, xb - xg);
-                d1 = (cg - cr) -
-                     med_predict(wg - wr, ng - nr, xg - xr);
-                d2 = (cb - cr) -
-                     med_predict(wb - wr, nb - nr, xb - xr);
-                ycocg_forward_i(cr, cg, cb, &cy[0], &cy[1],
-                                &cy[2]);
-                ycocg_forward_i(wr, wg, wb, &wy[0], &wy[1],
-                                &wy[2]);
-                ycocg_forward_i(nr, ng, nb, &ny[0], &ny[1],
-                                &ny[2]);
-                ycocg_forward_i(xr, xg, xb, &xy[0], &xy[1],
-                                &xy[2]);
-                y0 = cy[0] - med_predict(wy[0], ny[0], xy[0]);
-                y1 = cy[1] - med_predict(wy[1], ny[1], xy[1]);
-                y2 = cy[2] - med_predict(wy[2], ny[2], xy[2]);
-            }
-            h_rgb[kind][0][zigzag(r_r)]++;
-            h_rgb[kind][1][zigzag(r_g)]++;
-            h_rgb[kind][2][zigzag(r_b)]++;
-            h_y[kind][0][zigzag(y0)]++;
-            h_y[kind][1][zigzag(y1)]++;
-            h_y[kind][2][zigzag(y2)]++;
-            /* Gdiff channel 0 is the RGB green residual and
-             * Rdiff channel 0 the RGB red residual (both
-             * modes), so their histograms are exactly the
-             * RGB ones already incremented above: v0.22 does
-             * not increment the duplicates, and
-             * gate_estimates reads the RGB histogram for
-             * those two channels. Same counts, same
-             * estimates, two fewer random-access increments
-             * per sampled pixel. */
-            h_g[kind][1][zigzag(g1)]++;
-            h_g[kind][2][zigzag(g2)]++;
-            h_r[kind][1][zigzag(d1)]++;
-            h_r[kind][2][zigzag(d2)]++;
-            gs->sampled++;
-        }
-    }
+    if (mode == 1)
+        gate_sample_intra(rgb, ref, modes, mvs, w, h, tx0, ty0,
+                          tw, th, sx, sy, ox, oy, gs);
+    else if (mode == 2)
+        gate_sample_inter(rgb, ref, modes, mvs, w, h, tx0, ty0,
+                          tw, th, sx, sy, ox, oy, gs);
+    else
+        gate_sample_mixed(rgb, ref, modes, mvs, w, h, tx0, ty0,
+                          tw, th, sx, sy, ox, oy, gs);
 }
 
 /* Rank the transforms by estimated coded bytes from the
@@ -2257,17 +2365,25 @@ static void gate_estimates(const gate_state *gs, uint32_t tw,
                               ? gs->hist[DOM_RGB][kind][0]
                               : gs->hist[dom][kind][ch];
                 double total = 0.0;
-                int s2;
-                for (s2 = 0; s2 < dom_nsyms(dom); s2++)
+                int s2, j, npresent = 0;
+                /* Present list from the total scan (v0.23):
+                 * the entropy sum then walks only present
+                 * symbols, in the same ascending order with
+                 * the same terms, so bits/distinct are
+                 * bit-identical. */
+                uint16_t present[ZVX_SYMS_YCOCG];
+                for (s2 = 0; s2 < dom_nsyms(dom); s2++) {
+                    present[npresent] = (uint16_t)s2;
+                    npresent += hh[s2] != 0;
                     total += hh[s2];
+                }
                 if (total == 0.0)
                     continue;
-                for (s2 = 0; s2 < dom_nsyms(dom); s2++) {
-                    if (hh[s2] != 0) {
-                        distinct++;
-                        bits -= (double)hh[s2] *
-                                log2((double)hh[s2] / total);
-                    }
+                for (j = 0; j < npresent; j++) {
+                    s2 = present[j];
+                    distinct++;
+                    bits -= (double)hh[s2] *
+                            log2((double)hh[s2] / total);
                 }
             }
         }
@@ -2359,14 +2475,17 @@ static void tile_phase_a(void *arg)
     uint64_t cost[2] = { UINT64_MAX, UINT64_MAX };
     size_t i;
 
+    int tile_mode = tile_mode_of(job->ref, job->modes, job->w,
+                                 job->tx0, job->ty0, job->tw,
+                                 job->th);
     job->failed = 1;
     memset(&gs, 0, sizeof(gs));
     gate_sample(job->rgb, job->ref, job->modes, job->mvs,
                 job->w, job->h, job->tx0, job->ty0, job->tw,
-                job->th, 5, 2, 0, 0, &gs);
+                job->th, 5, 2, 0, 0, &gs, tile_mode);
     gate_sample(job->rgb, job->ref, job->modes, job->mvs,
                 job->w, job->h, job->tx0, job->ty0, job->tw,
-                job->th, 5, 2, 1, 1, &gs);
+                job->th, 5, 2, 1, 1, &gs, tile_mode);
     gate_estimates(&gs, job->tw, job->th, top);
     ncand = (size_t)job->tw * job->th <= 8192 ? 2 : 1;
     if (ncand == 1)
@@ -2389,7 +2508,7 @@ static void tile_phase_a(void *arg)
                        job->modes, job->mvs, job->w, job->h,
                        job->tx0, job->ty0, job->tw, job->th,
                        packed[k],
-                       ncand == 1 ? job->counts : NULL);
+                       ncand == 1 ? job->counts : NULL, tile_mode);
         if (ncand == 2) {
             /* Histogram straight into the 60 contexts (through
              * the map) for the exact cost: the 60 table is a
@@ -2595,36 +2714,94 @@ typedef struct {
 #define ZVX_DECODE_ATTR
 #endif
 
-#define DECODE_CODED_LOOP(NAME, MODE, SCHEME)                          \
+/* One channel of the decode pixel loop (v0.23): CH is a
+ * compile-time constant and XVAR the rANS lane state local
+ * for this channel (see the lane rotation in
+ * DECODE_CODED_LOOP), so ctxbase3/k3/px3 indexing, the
+ * channel range bound and the mode-shift clamp bound all
+ * fold to constants. Identical arithmetic and corrupt-input
+ * exits to the v0.22 ch loop. */
+#define DECODE_CHANNEL(CH, XVAR)                                       \
+    do {                                                               \
+        int ctx = ctxbase3[CH] + prev_nz * ctxstep3[CH];               \
+        uint32_t sym, slot, f, c, packed_fc;                            \
+        int px;                                                        \
+        slot = (XVAR) & (ZVX_RANS_PROB_SIZE - 1);                      \
+        sym = stab[(size_t)ctx * ZVX_RANS_PROB_SIZE + slot];           \
+        packed_fc = fc[((size_t)ctx << 10) + sym];                     \
+        f = packed_fc & 0x1fffu;                                       \
+        c = packed_fc >> 13;                                           \
+        if (f == 0)                                                    \
+            return -1;                                                 \
+        prev_nz = sym != 0;                                            \
+        (XVAR) = f * ((XVAR) >> ZVX_RANS_PROB_BITS) + (slot - c);      \
+        while ((XVAR) < ZVX_RANS_L) {                                  \
+            if (rptr >= rend)                                          \
+                return -1;                                             \
+            (XVAR) = ((XVAR) << 8) | *rptr++;                          \
+        }                                                              \
+        {                                                              \
+            int unz = unzigzag(sym);                                   \
+            if (inter) {                                               \
+                px = pred3[CH] + unz;                                  \
+            } else {                                                   \
+                int shift = mode_shift_get(&ms, k3[CH]);               \
+                px = pred3[CH] + unz +                                 \
+                     (mode_shift_clamps(pred3[CH], shift, dom, CH)     \
+                          ? 0                                          \
+                          : shift);                                    \
+            }                                                          \
+        }                                                              \
+        if (px < (dom != DOM_RGB && CH > 0 ? -255 : 0) || px > 255)    \
+            return -1;                                                 \
+        px3[CH] = px;                                                  \
+        if (tp != NULL)                                                \
+            tp[CH] = (int16_t)px;                                      \
+        if (!inter)                                                    \
+            mode_shift_update(&ms, k3[CH], px - pred3[CH]);            \
+    } while (0)
+
+#define DECODE_CODED_LOOP(NAME, MODE, SCHEME, DOM)                     \
     static int ZVX_DECODE_ATTR NAME(                                   \
-        tile_job *job, int dom, const uint16_t *stab,                  \
+        tile_job *job, const uint16_t *stab,                           \
         const uint32_t *fc, int16_t *trec, uint32_t st[4],             \
         const uint8_t **rptr_io, const uint8_t *rend)                  \
     {                                                                  \
         uint32_t tw = job->tw, th = job->th, lx, ly;                   \
         int ch;                                                        \
-        uint32_t lane = 0;                                             \
         const uint8_t *rptr = *rptr_io;                                \
-        /* Lane states in a local array (v0.22): through               \
-         * the st pointer parameter every symbol paid an               \
-         * aliasing load/store; the local copy is written              \
-         * back once at the end (on failure the caller                 \
-         * discards the tile either way). */                           \
-        uint32_t xst4[4] = { st[0], st[1], st[2], st[3] };             \
+        /* Lane states in four locals (v0.23; v0.22 used a             \
+         * local array indexed by a rotating lane counter,             \
+         * which forced a stack load/store per symbol). The            \
+         * three channels of a pixel always run on lanes               \
+         * l, l+1, l+2 (mod 4) and the next pixel starts at            \
+         * l+3, so after each pixel the locals rotate by one           \
+         * position (xst0 takes the spare lane) and channel            \
+         * CH always uses xstCH. The rotation is undone at            \
+         * write-back from the pixel count; on failure the             \
+         * caller discards the tile either way, as before. */          \
+        uint32_t xst0 = st[0], xst1 = st[1];                           \
+        uint32_t xst2 = st[2], xst3 = st[3];                           \
         /* Job fields cached in locals (v0.22): stores                 \
          * through op/tp may alias *job, so the compiler               \
          * otherwise reloads job->scheme/w/tx0 per pixel. */           \
         uint32_t jw = job->w, jh = job->h;                             \
         uint32_t jtx0 = job->tx0, jty0 = job->ty0;                     \
         int jscheme = SCHEME;                                          \
+        const int dom = DOM; /* v0.23: per-tile transform is           \
+         * a compile-time constant in each instantiation, so           \
+         * the dom branches (pred source, clamp/range bounds,          \
+         * inverse transform) fold away */                             \
         const uint8_t *jref = job->ref;                                \
         const uint8_t *jmodes = job->modes;                            \
         const int16_t *jmvs = job->mvs;                                \
         uint8_t *jrgb = job->rgb;                                      \
         uint32_t bw = (jw + BLOCK_SIZE - 1) / BLOCK_SIZE;              \
         mc_row_cache mc_cache;                                         \
-        mc_row_cache_init(&mc_cache);                                  \
-        uint32_t prev_sym = 0; /* previous decoded symbol */           \
+        if (MODE != 1) /* dead in all-intra tiles (v0.23) */           \
+            mc_row_cache_init(&mc_cache);                              \
+        int prev_nz = 0; /* previous symbol != 0 (v0.23: the        \
+         * full symbol is never read, only its zeroness) */            \
         mode_shift_state ms;                                           \
         /* v0.22 decode trims, mirroring tile_residuals:               \
          * block-run tracking instead of per-pixel bx/blk              \
@@ -2636,7 +2813,8 @@ typedef struct {
          * channel cost more than the dom/ch branches                  \
          * they replaced.) */                                          \
         int inter_ctx_base = jscheme ? 222 : 48;                       \
-        memset(&ms, 0, sizeof(ms));                                    \
+        if (MODE != 2) /* dead in all-inter tiles (v0.23) */           \
+            memset(&ms, 0, sizeof(ms));                                \
         for (ly = 0; ly < th; ly++) {                                  \
             uint32_t y = jty0 + ly;                                    \
             uint32_t by = y / BLOCK_SIZE;                              \
@@ -2646,14 +2824,15 @@ typedef struct {
             uint32_t bx = jtx0 / BLOCK_SIZE;                           \
             uint32_t run_end =                                         \
                 (bx + 1) * BLOCK_SIZE - jtx0;                          \
-            int inter = 0;                                             \
+            int inter = MODE == 2;                                             \
             const int16_t *pc0 = NULL;                                 \
             (void)blk_row; (void)lby; (void)pc0; (void)bx;             \
             uint8_t *op = jrgb +                                       \
                           ((size_t)y * jw + jtx0) * 3;                 \
             int16_t *tp =                                              \
-                trec != NULL ? trec + (size_t)ly * tw * 3              \
-                             : NULL;                                   \
+                (DOM != DOM_RGB && trec != NULL)                       \
+                    ? trec + (size_t)ly * tw * 3                       \
+                    : NULL;                                            \
             if (run_end > tw)                                          \
                 run_end = tw;                                          \
             for (lx = 0; lx < tw; lx++) {                              \
@@ -2746,12 +2925,12 @@ typedef struct {
                         if (dom != DOM_RGB)                            \
                             intra_pred3_i16(                           \
                                 tp, (size_t)tw * 3,                    \
-                                jscheme, pred3, act3, k3,              \
+                                jscheme, pred3, k3,                    \
                                 ctxbase3, ctxstep3);                   \
                         else                                           \
                             intra_pred3_u8(                            \
                                 op, (size_t)jw * 3,                    \
-                                jscheme, pred3, act3, k3,              \
+                                jscheme, pred3, k3,                    \
                                 ctxbase3, ctxstep3);                   \
                     } else {                                           \
                         int nb[7][3];                                  \
@@ -2765,79 +2944,27 @@ typedef struct {
                                              tw, th,                   \
                                              nb);                      \
                         intra_pred3(nb, jscheme, pred3,                \
-                                    act3, k3, ctxbase3,                \
+                                    k3, ctxbase3,                      \
                                     ctxstep3);                         \
                     }                                                  \
                 }                                                      \
-                for (ch = 0; ch < 3; ch++) {                           \
-                    int ctx = ctxbase3[ch] +                           \
-                              (prev_sym != 0) * ctxstep3[ch];          \
-                    uint32_t sym, slot, s, f, c;                       \
-                    int px;                                            \
-                    /* One rANS step on this symbol's                  \
-                     * lane, inlined (same arithmetic and              \
-                     * checks as zvx_rans_decode_one, per              \
-                     * lane). No x >= 2^31 check: every                \
-                     * lane's initial state is validated               \
-                     * < 2^31 above, every table freq is               \
-                     * <= 4096, so f*(x>>12)+(slot-c)                  \
-                     * < 2^31, and the renorm shift only               \
-                     * runs while x < 2^23, keeping                    \
-                     * (x<<8)|byte < 2^31. So each lane                \
-                     * state stays in [2^23, 2^31) after               \
-                     * every step, exactly as the single               \
-                     * v11 state did; the four chains are              \
-                     * independent apart from the shared               \
-                     * byte pointer. */                                \
-                    uint32_t packed_fc;                                \
-                    uint32_t xst = xst4[lane];                         \
-                    slot = xst & (ZVX_RANS_PROB_SIZE - 1);             \
-                    s = stab[(size_t)ctx *                             \
-                                 ZVX_RANS_PROB_SIZE +                  \
-                             slot];                                    \
-                    packed_fc = fc[((size_t)ctx << 10) + s];           \
-                    f = packed_fc & 0x1fffu;                           \
-                    c = packed_fc >> 13;                               \
-                    if (f == 0)                                        \
-                        return -1;                                     \
-                    sym = s;                                           \
-                    prev_sym = sym;                                    \
-                    xst = f * (xst >> ZVX_RANS_PROB_BITS) +            \
-                          (slot - c);                                  \
-                    while (xst < ZVX_RANS_L) {                         \
-                        if (rptr >= rend)                              \
-                            return -1;                                 \
-                        xst = (xst << 8) | *rptr++;                    \
-                    }                                                  \
-                    xst4[lane] = xst;                                  \
-                    lane = (lane + 1) & 3;                             \
-                    {                                                  \
-                        int unz = unzigzag(sym);                       \
-                        if (inter) {                                   \
-                            px = pred3[ch] + unz;                      \
-                        } else {                                       \
-                            int shift =                                \
-                                mode_shift_get(&ms, k3[ch]);           \
-                            px = pred3[ch] + unz +                     \
-                                 (mode_shift_clamps(                   \
-                                      pred3[ch], shift,                \
-                                      dom, ch)                         \
-                                      ? 0                              \
-                                      : shift);                        \
-                        }                                              \
-                    }                                                  \
-                    /* Channel range check: channel 0 and              \
-                     * RGB span 0..255, channels 1..2 of               \
-                     * the other transforms -255..255. */              \
-                    if (px < (dom != DOM_RGB && ch > 0 ? -255 : 0) ||  \
-                        px > 255)                                      \
-                        return -1;                                     \
-                    px3[ch] = px;                                      \
-                    if (tp != NULL)                                    \
-                        tp[ch] = (int16_t)px;                          \
-                    if (!inter)                                        \
-                        mode_shift_update(&ms, k3[ch],                 \
-                                          px - pred3[ch]);             \
+                /* rANS step comment (v0.22, unchanged): no             \
+                 * x >= 2^31 check is needed -- every lane's           \
+                 * initial state is validated < 2^31, every            \
+                 * table freq is <= 4096, so                            \
+                 * f*(x>>12)+(slot-c) < 2^31, and the renorm           \
+                 * shift only runs while x < 2^23, keeping              \
+                 * (x<<8)|byte < 2^31. Each lane state stays            \
+                 * in [2^23, 2^31) after every step. */                 \
+                DECODE_CHANNEL(0, xst0);                               \
+                DECODE_CHANNEL(1, xst1);                               \
+                DECODE_CHANNEL(2, xst2);                               \
+                {                                                      \
+                    uint32_t rot = xst0;                               \
+                    xst0 = xst3;                                       \
+                    xst3 = xst2;                                       \
+                    xst2 = xst1;                                       \
+                    xst1 = rot;                                        \
                 }                                                      \
                 if (dom != DOM_RGB) {                                  \
                     int rgb3[3];                                       \
@@ -2861,22 +2988,76 @@ typedef struct {
                     tp += 3;                                           \
             }                                                          \
         }                                                              \
-        st[0] = xst4[0]; st[1] = xst4[1];                              \
-        st[2] = xst4[2]; st[3] = xst4[3];                              \
+        {                                                              \
+            /* Undo the per-pixel lane rotation: after P               \
+             * pixels xst0 holds lane (3P mod 4)'s state. */           \
+            int rot = (int)(((size_t)tw * th * 3) & 3);                \
+            st[rot] = xst0;                                            \
+            st[(rot + 1) & 3] = xst1;                                  \
+            st[(rot + 2) & 3] = xst2;                                  \
+            st[(rot + 3) & 3] = xst3;                                  \
+        }                                                              \
         *rptr_io = rptr;                                               \
         return 0;                                                      \
     }
 
-DECODE_CODED_LOOP(decode_coded_mixed60, 0, 0)
-DECODE_CODED_LOOP(decode_coded_intra60, 1, 0)
-DECODE_CODED_LOOP(decode_coded_inter60, 2, 0)
-DECODE_CODED_LOOP(decode_coded_mixed234, 0, 1)
-DECODE_CODED_LOOP(decode_coded_intra234, 1, 1)
-DECODE_CODED_LOOP(decode_coded_inter234, 2, 1)
-DECODE_CODED_LOOP(decode_coded_sparse60, 3, 0)
-DECODE_CODED_LOOP(decode_coded_sparse234, 3, 1)
+DECODE_CODED_LOOP(decode_coded_mixed60_rgb, 0, 0, 0)
+DECODE_CODED_LOOP(decode_coded_mixed60_ycocg, 0, 0, 1)
+DECODE_CODED_LOOP(decode_coded_mixed60_gdiff, 0, 0, 2)
+DECODE_CODED_LOOP(decode_coded_mixed60_rdiff, 0, 0, 3)
+DECODE_CODED_LOOP(decode_coded_intra60_rgb, 1, 0, 0)
+DECODE_CODED_LOOP(decode_coded_intra60_ycocg, 1, 0, 1)
+DECODE_CODED_LOOP(decode_coded_intra60_gdiff, 1, 0, 2)
+DECODE_CODED_LOOP(decode_coded_intra60_rdiff, 1, 0, 3)
+DECODE_CODED_LOOP(decode_coded_inter60_rgb, 2, 0, 0)
+DECODE_CODED_LOOP(decode_coded_inter60_ycocg, 2, 0, 1)
+DECODE_CODED_LOOP(decode_coded_inter60_gdiff, 2, 0, 2)
+DECODE_CODED_LOOP(decode_coded_inter60_rdiff, 2, 0, 3)
+DECODE_CODED_LOOP(decode_coded_sparse60_rgb, 3, 0, 0)
+DECODE_CODED_LOOP(decode_coded_sparse60_ycocg, 3, 0, 1)
+DECODE_CODED_LOOP(decode_coded_sparse60_gdiff, 3, 0, 2)
+DECODE_CODED_LOOP(decode_coded_sparse60_rdiff, 3, 0, 3)
+DECODE_CODED_LOOP(decode_coded_mixed234_rgb, 0, 1, 0)
+DECODE_CODED_LOOP(decode_coded_mixed234_ycocg, 0, 1, 1)
+DECODE_CODED_LOOP(decode_coded_mixed234_gdiff, 0, 1, 2)
+DECODE_CODED_LOOP(decode_coded_mixed234_rdiff, 0, 1, 3)
+DECODE_CODED_LOOP(decode_coded_intra234_rgb, 1, 1, 0)
+DECODE_CODED_LOOP(decode_coded_intra234_ycocg, 1, 1, 1)
+DECODE_CODED_LOOP(decode_coded_intra234_gdiff, 1, 1, 2)
+DECODE_CODED_LOOP(decode_coded_intra234_rdiff, 1, 1, 3)
+DECODE_CODED_LOOP(decode_coded_inter234_rgb, 2, 1, 0)
+DECODE_CODED_LOOP(decode_coded_inter234_ycocg, 2, 1, 1)
+DECODE_CODED_LOOP(decode_coded_inter234_gdiff, 2, 1, 2)
+DECODE_CODED_LOOP(decode_coded_inter234_rdiff, 2, 1, 3)
+DECODE_CODED_LOOP(decode_coded_sparse234_rgb, 3, 1, 0)
+DECODE_CODED_LOOP(decode_coded_sparse234_ycocg, 3, 1, 1)
+DECODE_CODED_LOOP(decode_coded_sparse234_gdiff, 3, 1, 2)
+DECODE_CODED_LOOP(decode_coded_sparse234_rdiff, 3, 1, 3)
+
+/* Dispatch table [scheme][dom][mode] (v0.23): mode numbers
+ * match the MODE template values (0 mixed, 1 intra, 2 inter,
+ * 3 sparse). One indirect call per tile. */
+typedef int (*decode_coded_fn)(tile_job *, const uint16_t *,
+                               const uint32_t *, int16_t *,
+                               uint32_t[4], const uint8_t **,
+                               const uint8_t *);
+static const decode_coded_fn decode_coded_table[2][4][4] = {
+    {
+        { decode_coded_mixed60_rgb, decode_coded_intra60_rgb, decode_coded_inter60_rgb, decode_coded_sparse60_rgb },
+        { decode_coded_mixed60_ycocg, decode_coded_intra60_ycocg, decode_coded_inter60_ycocg, decode_coded_sparse60_ycocg },
+        { decode_coded_mixed60_gdiff, decode_coded_intra60_gdiff, decode_coded_inter60_gdiff, decode_coded_sparse60_gdiff },
+        { decode_coded_mixed60_rdiff, decode_coded_intra60_rdiff, decode_coded_inter60_rdiff, decode_coded_sparse60_rdiff },
+    },
+    {
+        { decode_coded_mixed234_rgb, decode_coded_intra234_rgb, decode_coded_inter234_rgb, decode_coded_sparse234_rgb },
+        { decode_coded_mixed234_ycocg, decode_coded_intra234_ycocg, decode_coded_inter234_ycocg, decode_coded_sparse234_ycocg },
+        { decode_coded_mixed234_gdiff, decode_coded_intra234_gdiff, decode_coded_inter234_gdiff, decode_coded_sparse234_gdiff },
+        { decode_coded_mixed234_rdiff, decode_coded_intra234_rdiff, decode_coded_inter234_rdiff, decode_coded_sparse234_rdiff },
+    },
+};
 
 #undef DECODE_CODED_LOOP
+#undef DECODE_CHANNEL
 
 /* The decode loop is layout-sensitive (v0.21 measurement:
  * byte-identical code at a different function alignment ran
@@ -2951,49 +3132,12 @@ static void ZVX_DECODE_ATTR decode_tile_job(void *arg)
         rptr = data + 9 + 16;
         rend = data + len;
 
-        if (dom != DOM_RGB) {
-            /* trec holds the reconstructed transformed tile
-             * (intra neighbours read it); each pixel is
-             * inverse-transformed into the RGB output as its
-             * three channels land. A predicted tile whose
-             * blocks are all inter never reads it, so skip
-             * using the slot there. Keyframes are all-intra
-             * and always need it. */
-            int need_trec = (job->ref == NULL || job->modes == NULL);
-            if (!need_trec) {
-                uint32_t bw2 = (job->w + BLOCK_SIZE - 1) /
-                               BLOCK_SIZE;
-                uint32_t bx0 = job->tx0 / BLOCK_SIZE;
-                uint32_t bx1 = (job->tx0 + tw - 1) / BLOCK_SIZE;
-                uint32_t by0 = job->ty0 / BLOCK_SIZE;
-                uint32_t by1 = (job->ty0 + th - 1) / BLOCK_SIZE;
-                uint32_t bx2, by2;
-                for (by2 = by0; by2 <= by1 && !need_trec; by2++)
-                    for (bx2 = bx0; bx2 <= bx1; bx2++)
-                        if (job->modes[(size_t)by2 * bw2 + bx2] == 0)
-                            need_trec = 1;
-            }
-            if (need_trec) {
-                trec = job->trec;
-                if (trec == NULL) {
-                    /* No arena slot: the frame is over the
-                     * arena pixel cap, or the arena trec
-                     * allocation failed. Fall back to the
-                     * pre-v0.20 per-tile allocation (at most
-                     * one 512x512 tile), freed below. */
-                    trec = (int16_t *)malloc(
-                        (size_t)n * sizeof(int16_t));
-                    if (trec == NULL)
-                        return;
-                    trec_owned = trec;
-                }
-            }
-        }
-
-        /* Per-tile mode dispatch (v0.22, see
-         * DECODE_CODED_LOOP): scan the tile's block modes
-         * once (at most 32x32 blocks) and run the matching
-         * instantiation. Keyframes are all-intra. */
+        /* One block-mode scan per tile (v0.23; v0.22 scanned
+         * twice -- once for need_trec, once for dispatch):
+         * it decides both the loop instantiation and whether
+         * trec is needed (an intra pixel reads it; all-inter
+         * tiles never do, keyframes are all-intra). Same
+         * tile_mode and need_trec values as the two scans. */
         {
             int tile_mode = 1, rc;
             if (job->ref != NULL && job->modes != NULL) {
@@ -3025,42 +3169,24 @@ static void ZVX_DECODE_ATTR decode_tile_job(void *arg)
                             : n_inter * 4 < n_blocks ? 3
                                                      : 0;
             }
-            if (job->scheme)
-                rc = tile_mode == 1
-                         ? decode_coded_intra234(job, dom, stab,
-                                                 fc, trec, st,
-                                                 &rptr, rend)
-                         : tile_mode == 2
-                               ? decode_coded_inter234(
-                                     job, dom, stab, fc, trec,
-                                     st, &rptr, rend)
-                               : tile_mode == 3
-                                     ? decode_coded_sparse234(
-                                           job, dom, stab, fc,
-                                           trec, st, &rptr,
-                                           rend)
-                                     : decode_coded_mixed234(
-                                           job, dom, stab, fc,
-                                           trec, st, &rptr,
-                                           rend);
-            else
-                rc = tile_mode == 1
-                         ? decode_coded_intra60(job, dom, stab,
-                                                fc, trec, st,
-                                                &rptr, rend)
-                         : tile_mode == 2
-                               ? decode_coded_inter60(
-                                     job, dom, stab, fc, trec,
-                                     st, &rptr, rend)
-                               : tile_mode == 3
-                                     ? decode_coded_sparse60(
-                                           job, dom, stab, fc,
-                                           trec, st, &rptr,
-                                           rend)
-                                     : decode_coded_mixed60(
-                                           job, dom, stab, fc,
-                                           trec, st, &rptr,
-                                           rend);
+            if (dom != DOM_RGB && tile_mode != 2) {
+                trec = job->trec;
+                if (trec == NULL) {
+                    /* No arena slot: the frame is over the
+                     * arena pixel cap, or the arena trec
+                     * allocation failed. Fall back to the
+                     * per-tile allocation (at most one
+                     * 512x512 tile), freed below. */
+                    trec = (int16_t *)malloc(
+                        (size_t)n * sizeof(int16_t));
+                    if (trec == NULL)
+                        return;
+                    trec_owned = trec;
+                }
+            }
+            rc = decode_coded_table[job->scheme ? 1 : 0][dom]
+                                   [tile_mode](
+                job, stab, fc, trec, st, &rptr, rend);
             if (rc != 0)
                 goto coded_fail;
         }

@@ -11,7 +11,7 @@ decodes faster.
 
 | | |
 |---|---|
-| **Version** | v0.22 (container v12) |
+| **Version** | v0.23 (container v12) |
 | **Extension / magic** | `.zvx` / `ZVX1` |
 | **Implementation** | C11, no dependencies |
 | **License** | MIT |
@@ -53,10 +53,10 @@ shot on 65 mm film). Full method and numbers in
 
 | Clip | ZVX | FFV1 | x264rgb lossless | ZVX enc / dec | FFV1 enc / dec |
 |------|-----|------|------------------|---------------|----------------|
-| footage 1280×720×30 | **32.98%** | 35.23% | 56.59% | 3.52 / 3.02 | 2.21 / 2.09 |
-| pan 1280×720×30 | **0.08%** | 7.60% | 4.57% | 1.69 / 1.03 | — |
-| ball 320×240×60 | **0.40%** | 15.13% | 1.04% | 0.38 / 0.26 | — |
-| noise 320×240×30 | **100.34%** | 110.96% | 100.29% | 0.30 / 0.07 | — |
+| footage 1280×720×30 | **32.98%** | 35.23% | 56.59% | 3.69 / 3.27 | 2.34 / 2.39 |
+| pan 1280×720×30 | **0.08%** | 7.60% | 4.57% | 1.69 / 0.89 | — |
+| ball 320×240×60 | **0.40%** | 15.13% | 1.04% | 0.39 / 0.23 | — |
+| noise 320×240×30 | **100.34%** | 110.96% | 100.29% | 0.33 / 0.07 | — |
 
 On real footage ZVX is **0.94× the size of FFV1** and **0.58×
 lossless x264rgb**. That was not always true: the first honest
@@ -129,7 +129,7 @@ ideas that were measured and rejected, is in [SPEC.md](SPEC.md).
 
 ZVX is developed in small, measured, incremental releases
 (v0.2, v0.3, …), each one benchmarked against FFV1 and lossless
-x264rgb before it ships. Current state: **v0.22** — smaller than
+x264rgb before it ships. Current state: **v0.23** — smaller than
 FFV1 on real footage, still slower; closing the speed gap is the
 active work. Known limitations: audio is PCM only, and playback
 is via the command-line tools (no player/ffmpeg integration yet).

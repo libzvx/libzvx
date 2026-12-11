@@ -1,6 +1,6 @@
 # ZVX — Zero-loss Video eXtended
 
-## Specification v0.22 (DRAFT)
+## Specification v0.23 (DRAFT)
 
 - **Format name:** ZVX — *Zero-loss Video eXtended*
 - **File extension:** `.zvx`
@@ -8,7 +8,7 @@
 - **Magic bytes:** `ZVX1` (`0x5A 0x56 0x58 0x31`) at offset 0
 - **License:** MIT (see LICENSE)
 - **Status:** DRAFT — open questions marked with [?]. Container v12
-  is implemented in libzvx 0.19.0-0.22.0 (v0.20-v0.22 are
+  is implemented in libzvx 0.19.0-0.23.0 (v0.20-v0.23 are
   speed-only, byte-identical bitstream: v0.20 per-thread
   scratch-arena reuse, present-symbol table passes,
   in-place rANS renorm emit; v0.21 fused tile histogram,
@@ -18,7 +18,13 @@
   v0.20; v0.22 templated residual/decode loops, per-tile
   decode dispatch, unrolled rANS encoder — single-thread
   encode -8% footage / -25% noise, pan decode -14% in
-  interleaved A/B vs v0.21) (interleaved 4-state rANS
+  interleaved A/B vs v0.21; v0.23 decode lane states in
+  rotating locals with per-transform loop specialisation,
+  encode mode-mix dispatch for residuals/gate, inlined
+  motion search — single-thread decode -7% footage /
+  -18% pan, encode -6% pan / -3% ball, footage encode
+  neutral, in interleaved A/B vs v0.22) (interleaved
+  4-state rANS
   per tile — symbol i on lane i mod 4, one shared renorm
   byte stream, 16-byte lane-state header; footage decode
   3.33 s -> 3.05 s at +~10.5 bytes/tile, size still 32.98%
@@ -678,7 +684,24 @@ u32 tile_w, u32 tile_h, u8 tile_flags, then pixel data
     a few percent either way across runs; sizes unchanged
     (32.98% of raw, 0.94x FFV1).
     Done (libzvx 0.22.0).
-23. **v0.23** — Next incremental release; scope set by the next
+23. **v0.23** — Faster encode/decode, bitstream unchanged
+    (byte-identical output to v0.22, container stays v12).
+    Decode: the four rANS lane states live in rotating
+    locals instead of an indexed array, channels unrolled,
+    loops specialised per colour transform as well as mode
+    mix and scheme, one merged block-mode scan deciding
+    both dispatch and transformed-tile need. Encode:
+    residual generation dispatches on
+    the tile's mode mix, tile transform specialised per
+    transform, gate drops a duplicate residual via the
+    Rdiff/Gdiff negation identity, motion search and SAD
+    inlined. Interleaved A/B vs v0.22, median of 5,
+    single-thread: decode -7% footage, -18% pan, -9%
+    ball; encode -6% pan, -3% ball, footage neutral
+    (-0.4% median, paired 1.002), noise within noise;
+    sizes unchanged (32.98% of raw, 0.94x FFV1).
+    Done (libzvx 0.23.0).
+24. **v0.24** — Next incremental release; scope set by the next
     cycle run (candidates: planar+SSE2 residuals, further
     size; §9 open questions).
 
