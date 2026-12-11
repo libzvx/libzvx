@@ -1133,6 +1133,7 @@ static inline uint32_t sad48(const uint8_t *cp, const uint8_t *rp)
         _mm_loadu_si128((const __m128i *)(rp + 16)),
         _mm_loadu_si128((const __m128i *)(rp + 32)));
 }
+
 #endif
 
 /* SAD of one block between the current frame and the reference
@@ -1546,13 +1547,43 @@ static void fill_mc_row(const uint8_t *ref, uint32_t w, uint32_t h,
                    (uint32_t)((int)x0 + ix)) * 3;
         const uint8_t *r1 = r0 + (size_t)w * 3;
 #if defined(__SSE2__)
-        if (x1 - x0 == BLOCK_SIZE && !(fx && fy)) {
-            /* _mm_avg_epu8 is exactly (a + b + 1) / 2. */
+        if (x1 - x0 == BLOCK_SIZE) {
+            /* _mm_avg_epu8 is exactly (a + b + 1) / 2; the
+             * diagonal case widens to 16 bits so
+             * (a+b+c+d+2)/4 keeps its exact rounding, as in
+             * block_sad_hp (v0.24: fill_mc_row previously
+             * fell back to the scalar loop for fx && fy). */
             int j;
             for (j = 0; j < 3; j++) {
                 __m128i a = _mm_loadu_si128(
                     (const __m128i *)(r0 + 16 * j));
-                if (fx)
+                if (fx && fy) {
+                    __m128i b = _mm_loadu_si128(
+                        (const __m128i *)(r0 + 16 * j + 3));
+                    __m128i c = _mm_loadu_si128(
+                        (const __m128i *)(r1 + 16 * j));
+                    __m128i d = _mm_loadu_si128(
+                        (const __m128i *)(r1 + 16 * j + 3));
+                    __m128i zero = _mm_setzero_si128();
+                    __m128i two = _mm_set1_epi16(2);
+                    __m128i lo = _mm_add_epi16(
+                        _mm_add_epi16(
+                            _mm_unpacklo_epi8(a, zero),
+                            _mm_unpacklo_epi8(b, zero)),
+                        _mm_add_epi16(
+                            _mm_unpacklo_epi8(c, zero),
+                            _mm_unpacklo_epi8(d, zero)));
+                    __m128i hi = _mm_add_epi16(
+                        _mm_add_epi16(
+                            _mm_unpackhi_epi8(a, zero),
+                            _mm_unpackhi_epi8(b, zero)),
+                        _mm_add_epi16(
+                            _mm_unpackhi_epi8(c, zero),
+                            _mm_unpackhi_epi8(d, zero)));
+                    a = _mm_packus_epi16(
+                        _mm_srli_epi16(_mm_add_epi16(lo, two), 2),
+                        _mm_srli_epi16(_mm_add_epi16(hi, two), 2));
+                } else if (fx)
                     a = _mm_avg_epu8(a, _mm_loadu_si128(
                         (const __m128i *)(r0 + 16 * j + 3)));
                 else if (fy)
@@ -2221,10 +2252,18 @@ typedef struct {
                 int y0, y1, y2;    /* YCoCg residuals */ \
                 size_t blk = (size_t)(y / BLOCK_SIZE) * bw + \
                              x / BLOCK_SIZE; \
-                int kind = (ref != NULL && modes != NULL && \
-                            modes[blk] != 0) \
-                               ? 1 \
-                               : 0; \
+                /* MODE folds kind (v0.24; it was unused in \
+                 * v0.23, so every sample re-read modes[blk] \
+                 * even in single-mode tiles): tile_mode_of \
+                 * guarantees MODE 1 tiles have no inter \
+                 * block and MODE 2 tiles no intra block, \
+                 * and MODE 0 keeps the per-sample test. \
+                 * Same kind value at every sample. */ \
+                int kind = MODE == 2 ? 1 \
+                           : MODE == 1 ? 0 \
+                                       : (ref != NULL && \
+                                          modes != NULL && \
+                                          modes[blk] != 0); \
                 if (kind) { \
                     int pr[3], cy[3], py[3]; \
                     mc_pixel(ref, w, h, (int)x, (int)y, \
@@ -2274,8 +2313,11 @@ typedef struct {
                          med_predict(wr - wg, nr - ng, xr - xg); \
                     g2 = (cb - cg) - \
                          med_predict(wb - wg, nb - ng, xb - xg); \
-                    d1 = (cg - cr) - \
-                         med_predict(wg - wr, ng - nr, xg - xr); \
+                    d1 = -g1; /* (cg-cr) - med(wg-wr, ng-nr, \
+                               * xg-xr) == -g1 exactly, since \
+                               * med(-a,-b,-c) = -med(a,b,c) \
+                               * (v0.24; the inter form already \
+                               * used this identity in v0.23) */ \
                     d2 = (cb - cr) - \
                          med_predict(wb - wr, nb - nr, xb - xr); \
                     ycocg_forward_i(cr, cg, cb, &cy[0], &cy[1], \
@@ -3296,7 +3338,10 @@ static void parallel_jobs(void *jobs, size_t job_size, size_t njobs,
  * domains (block_cost_intra_y/rgb, block_cost_inter), not SAD.
  * tframe is the current frame in YCoCg, or NULL on allocation
  * failure, which falls back to the v8 SAD decision. */
-static void mode_decide_block(const uint8_t *rgb, const uint8_t *ref,
+/* Entry aligned(64) (v0.24), as tile_residuals/decode
+ * already were: the inlined motion search + entropy
+ * costing loop is layout-sensitive. No semantic effect. */
+static void ZVX_ALIGNED64 mode_decide_block(const uint8_t *rgb, const uint8_t *ref,
                               const int16_t *tframe,
                               uint8_t *modes, int16_t *mvs,
                               uint32_t w, uint32_t h, uint32_t bw,

@@ -1,6 +1,6 @@
 # ZVX — Zero-loss Video eXtended
 
-## Specification v0.23 (DRAFT)
+## Specification v0.24 (DRAFT)
 
 - **Format name:** ZVX — *Zero-loss Video eXtended*
 - **File extension:** `.zvx`
@@ -8,7 +8,7 @@
 - **Magic bytes:** `ZVX1` (`0x5A 0x56 0x58 0x31`) at offset 0
 - **License:** MIT (see LICENSE)
 - **Status:** DRAFT — open questions marked with [?]. Container v12
-  is implemented in libzvx 0.19.0-0.23.0 (v0.20-v0.23 are
+  is implemented in libzvx 0.19.0-0.24.0 (v0.20-v0.24 are
   speed-only, byte-identical bitstream: v0.20 per-thread
   scratch-arena reuse, present-symbol table passes,
   in-place rANS renorm emit; v0.21 fused tile histogram,
@@ -23,7 +23,11 @@
   encode mode-mix dispatch for residuals/gate, inlined
   motion search — single-thread decode -7% footage /
   -18% pan, encode -6% pan / -3% ball, footage encode
-  neutral, in interleaved A/B vs v0.22) (interleaved
+  neutral, in interleaved A/B vs v0.22; v0.24 gate
+  mode-mix folding, SSE2 diagonal half-pel row fill in
+  the mode decision, aligned mode-decision entry —
+  single-thread encode -2% footage in interleaved A/B
+  vs v0.23, decode unchanged) (interleaved
   4-state rANS
   per tile — symbol i on lane i mod 4, one shared renorm
   byte stream, 16-byte lane-state header; footage decode
@@ -701,7 +705,30 @@ u32 tile_w, u32 tile_h, u8 tile_flags, then pixel data
     (-0.4% median, paired 1.002), noise within noise;
     sizes unchanged (32.98% of raw, 0.94x FFV1).
     Done (libzvx 0.23.0).
-24. **v0.24** — Next incremental release; scope set by the next
+24. **v0.24** — Faster encode, bitstream unchanged
+    (byte-identical output to v0.23, container stays v12).
+    The transform gate's mode-mix template parameter now
+    folds the per-sample intra/inter kind (it was unused
+    in v0.23) and the intra Rdiff channel-1 residual uses
+    the negation identity d1 = -g1; the mode decision's
+    motion-compensated row fill gains the SSE2 diagonal
+    half-pel path (exact 16-bit widening, as block_sad_hp
+    already had) instead of falling back to scalar; the
+    mode-decision entry is cache-line aligned.
+    Interleaved A/B vs v0.23, median of 5, single-thread:
+    encode -2% footage, pan/ball/noise within a few
+    percent either way across runs; decode unchanged
+    (no decode code changed); sizes unchanged (32.98%
+    of raw, 0.94x FFV1). Measured and rejected: chunked
+    SAD abort, subset-row SAD pre-check, SAD-capped
+    motion search (changes the diamond walk), branchless
+    rANS division correction, uint32 reciprocal table,
+    activity early-exit, gate histogram row pointers,
+    flat motion-search visited stamps, decode tp-check
+    folding, parallel tframe transform / histogram
+    pooling (thread-creation cost on this VM).
+    Done (libzvx 0.24.0).
+25. **v0.25** — Next incremental release; scope set by the next
     cycle run (candidates: planar+SSE2 residuals, further
     size; §9 open questions).
 
