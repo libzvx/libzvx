@@ -9,7 +9,7 @@ encode and decode, and a complete container (video + audio + chapters
 - **Magic bytes:** `ZVX1`
 - **License:** MIT (see [LICENSE](LICENSE))
 - **Language:** C11, no dependencies
-- **Status:** v0.20 — working codec with interleaved 4-state
+- **Status:** v0.21 — working codec with interleaved 4-state
   rANS (faster decode), inter prediction,
   frame-pooled rANS frequency tables with a per-frame
   60/234-context scheme choice, per-tile colour-transform
@@ -23,7 +23,7 @@ encode and decode, and a complete container (video + audio + chapters
   decode round-trips are bit-exact, verified by tests.
   Honest headline: ZVX wins big on smooth synthetic content
   and beats both lossless x264rgb and FFV1 on real camera
-  footage (32.98% vs FFV1's 35.23% of raw) — see v0.20
+  footage (32.98% vs FFV1's 35.23% of raw) — see v0.21
   results below. FFV1 still encodes and decodes faster.
 
 ## What is ZVX?
@@ -639,6 +639,44 @@ x264rgb on real footage. Demo clip is unchanged (27,528
 bytes, byte-identical re-encode). Container v1-v12 files
 decode.
 
+## v0.21 results
+
+Speed only, bitstream unchanged: output is **byte-identical
+to v0.20** on every bench clip and the demo clip, at any
+thread count (container stays v12). Profiling showed the
+serial pooling/scheme-costing was *not* the encode
+bottleneck on this VM (about 1% of footage encode); the
+biggest single cost after tile residuals was a separate
+histogram pass re-reading every packed symbol (21.5% of
+footage encode). That histogram is now fused into residual
+generation, the inter flag and motion-compensation plane
+are resolved once per block run instead of per pixel, the
+raw-fallback cost is summed from the tile histogram instead
+of a per-symbol pass (and the scheme-60 context remap moved
+into the rANS loop), and exact scheme costing reuses its
+present-symbol lists instead of rescanning alphabets
+(including deriving the 60-context counts during the
+234-context costing). Decode is unchanged apart from a
+code-alignment pin.
+
+| Clip | ZVX size (unchanged) | FFV1 | x264rgb | enc / dec v0.21 bench |
+|------|----------------------|------|---------|-----------------------|
+| footage 1280x720x30 | **32.98%** of raw | 35.23% | 56.59% | 3.57 s / 2.97 s |
+| pan 1280x720x30 | **0.08%** of raw | 7.60% | 4.57% | 1.84 s / 1.20 s |
+| ball 320x240x60 | **0.40%** of raw | 15.13% | 1.04% | 0.38 s / 0.31 s |
+| noise 320x240x30 | **100.34%** | 110.96% | 100.29% | 0.39 s / 0.06 s |
+
+Official bench, median of 3, all decodes bit-exact (full
+numbers in [BENCHMARKS.md](BENCHMARKS.md); FFV1 2.24 s /
+2.09 s in the same run). The speed evidence is interleaved
+A/B against the v0.20 binaries, median of 5: footage
+encode **-30%** single-thread and **-29%** at default
+threads, pan encode -10%, ball encode -16% single-thread,
+noise encode -21% single-thread; decode neutral within
+noise. Size is still 0.94x FFV1 and 0.58x lossless x264rgb
+on real footage. Demo clip is unchanged (27,528 bytes,
+byte-identical re-encode). Container v1-v12 files decode.
+
 ## Benchmarks
 
 Measured against FFV1 and lossless x264rgb (via ffmpeg) on
@@ -763,7 +801,14 @@ zvxdec --seek 7 -o frame7.raw clip.zvx
     reuse, present-symbol table passes, in-place rANS renorm
     emit; footage 1-thread enc -10% dec -4%, ball enc -29%;
     see v0.20 results above) (done)
-21. **v0.21** — next incremental release (scope set by the next
+21. **v0.21** — faster encode, bitstream unchanged
+    (byte-identical output to v0.20; fused tile histogram,
+    per-block-run MC plane resolution, histogram-summed
+    raw-fallback cost, present-symbol costing passes;
+    footage encode -30% single-thread / -29% default
+    threads in interleaved A/B; see v0.21 results above)
+    (done)
+22. **v0.22** — next incremental release (scope set by the next
     cycle run; candidates in SPEC §9)
 
 ## Contributing

@@ -24,6 +24,19 @@
 int zvx_rans_normalize_freq(const uint32_t *counts, int nsyms,
                             uint16_t *freq);
 
+/* As zvx_rans_normalize_freq, for a caller that already
+ * collected the present symbols (present[0..npresent),
+ * increasing, exactly the symbols with count != 0) and their
+ * total count (v0.21, codec12 exact costing): skips the two
+ * full-alphabet scans the plain function makes. The freq
+ * row produced is identical, absent symbols 0 included.
+ * Returns -1 when npresent or total is 0 (freq untouched). */
+int zvx_rans_normalize_freq_present(const uint32_t *counts,
+                                    int nsyms,
+                                    const uint16_t *present,
+                                    int npresent, uint64_t total,
+                                    uint16_t *freq);
+
 /* Build cumulative frequencies and the 4096-entry slot table from
  * freq[]. cum has nsyms entries; slot_table has 4096. */
 void zvx_rans_build_tables(const uint16_t *freq, int nsyms,
@@ -87,6 +100,18 @@ size_t zvx_rans_encode_ctx_packed(const uint32_t *packed_syms,
 size_t zvx_rans_encode_ctx_packed4(const uint32_t *packed_syms,
                                    size_t n, const uint32_t *fc,
                                    uint8_t *out, size_t out_cap);
+
+/* As zvx_rans_encode_ctx_packed4, but each packed context is
+ * first mapped through ctxmap (ctx -> ctxmap[ctx]) when
+ * ctxmap is non-NULL (v0.21, codec12 scheme 60: the packed
+ * stream stays in 234 contexts and the 60-context remap
+ * happens here instead of in a separate pass over the packed
+ * symbols). The byte stream is identical to remapping the
+ * packed symbols first and calling the plain function. */
+size_t zvx_rans_encode_ctx_packed4_map(const uint32_t *packed_syms,
+                                       size_t n, const uint32_t *fc,
+                                       const uint8_t *ctxmap,
+                                       uint8_t *out, size_t out_cap);
 
 /* Streaming decoder: one rANS step at a time, so the caller can pick
  * a different frequency table per symbol (context-adaptive decode).

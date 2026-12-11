@@ -53,41 +53,29 @@ uint32_t zvx_rans_divmod(uint32_t x, uint32_t f, uint32_t *rem)
     return rans_divmod_fast(x, f, rem);
 }
 
-int zvx_rans_normalize_freq(const uint32_t *counts, int nsyms,
-                            uint16_t *freq)
+int zvx_rans_normalize_freq_present(const uint32_t *counts,
+                                    int nsyms,
+                                    const uint16_t *present,
+                                    int npresent, uint64_t total,
+                                    uint16_t *freq)
 {
-    uint64_t total = 0;
     uint32_t sum = 0;
-    int i, present = 0;
-    /* Present-symbol indices in increasing order (v0.17): the
-     * adjustment scan below only walks these instead of the
-     * whole alphabet. The 8-bit codecs use at most 1021
-     * symbols; the HDR codec's alphabet is larger and falls
-     * back to a full scan. */
-    int present_idx[1024];
-    int use_list = nsyms <= 1024;
+    int j;
 
-    for (i = 0; i < nsyms; i++)
-        total += counts[i];
-    if (total == 0)
+    if (total == 0 || npresent == 0)
         return -1;
-
-    for (i = 0; i < nsyms; i++) {
-        uint32_t f;
-        if (counts[i] == 0) {
-            freq[i] = 0;
-            continue;
-        }
-        if (use_list)
-            present_idx[present] = i;
-        present++;
-        f = (uint32_t)((counts[i] * (uint64_t)ZVX_RANS_PROB_SIZE +
+    /* Absent symbols get freq 0; the present loop below
+     * overwrites its own entries. Same row the scanning
+     * version writes symbol by symbol. */
+    memset(freq, 0, (size_t)nsyms * sizeof(uint16_t));
+    for (j = 0; j < npresent; j++) {
+        int i = present[j];
+        uint32_t f =
+            (uint32_t)((counts[i] * (uint64_t)ZVX_RANS_PROB_SIZE +
                         total / 2) / total);
         freq[i] = (uint16_t)(f != 0 ? f : 1);
         sum += freq[i];
     }
-    if (present == 0)
-        return -1;
 
     /* Adjust the sum to exactly 4096. Rounding can only miss by
      * less than the symbol count, so these loops are short.
@@ -96,9 +84,8 @@ int zvx_rans_normalize_freq(const uint32_t *counts, int nsyms,
      * order, so the strict > comparison keeps that). */
     while (sum > ZVX_RANS_PROB_SIZE) {
         int best = -1;
-        int j, lim = use_list ? present : nsyms;
-        for (j = 0; j < lim; j++) {
-            i = use_list ? present_idx[j] : j;
+        for (j = 0; j < npresent; j++) {
+            int i = present[j];
             if (freq[i] > 1 && (best < 0 || freq[i] > freq[best]))
                 best = i;
         }
@@ -112,11 +99,81 @@ int zvx_rans_normalize_freq(const uint32_t *counts, int nsyms,
          * (ties to the lowest index) repeatedly -- but after
          * the first increment that symbol is strictly the
          * largest, so every increment lands on it. One step
-         * is exact (v0.17). */
+         * is exact (v0.17). Every present symbol has freq
+         * >= 1 here, so best is always found. */
         int best = -1;
-        int j, lim = use_list ? present : nsyms;
-        for (j = 0; j < lim; j++) {
-            i = use_list ? present_idx[j] : j;
+        for (j = 0; j < npresent; j++) {
+            int i = present[j];
+            if (best < 0 || freq[i] > freq[best])
+                best = i;
+        }
+        freq[best] =
+            (uint16_t)(freq[best] + (ZVX_RANS_PROB_SIZE - sum));
+    }
+    return 0;
+}
+
+int zvx_rans_normalize_freq(const uint32_t *counts, int nsyms,
+                            uint16_t *freq)
+{
+    uint64_t total = 0;
+    uint32_t sum = 0;
+    int i, present = 0;
+    /* Present-symbol indices in increasing order (v0.17): the
+     * adjustment scan below only walks these instead of the
+     * whole alphabet. The 8-bit codecs use at most 1021
+     * symbols; the HDR codec's alphabet is larger and falls
+     * back to a full scan. */
+    uint16_t present_idx[1024];
+    int use_list = nsyms <= 1024;
+
+    if (use_list) {
+        /* One scan collects present + total, then the
+         * present-list core does the rest (v0.21); identical
+         * freq row to the scanning version below. */
+        for (i = 0; i < nsyms; i++) {
+            present_idx[present] = (uint16_t)i;
+            present += counts[i] != 0;
+            total += counts[i];
+        }
+        return zvx_rans_normalize_freq_present(
+            counts, nsyms, present_idx, present, total, freq);
+    }
+
+    for (i = 0; i < nsyms; i++)
+        total += counts[i];
+    if (total == 0)
+        return -1;
+
+    for (i = 0; i < nsyms; i++) {
+        uint32_t f;
+        if (counts[i] == 0) {
+            freq[i] = 0;
+            continue;
+        }
+        present++;
+        f = (uint32_t)((counts[i] * (uint64_t)ZVX_RANS_PROB_SIZE +
+                        total / 2) / total);
+        freq[i] = (uint16_t)(f != 0 ? f : 1);
+        sum += freq[i];
+    }
+    if (present == 0)
+        return -1;
+
+    while (sum > ZVX_RANS_PROB_SIZE) {
+        int best = -1;
+        for (i = 0; i < nsyms; i++) {
+            if (freq[i] > 1 && (best < 0 || freq[i] > freq[best]))
+                best = i;
+        }
+        if (best < 0)
+            return -1;
+        freq[best]--;
+        sum--;
+    }
+    if (sum < ZVX_RANS_PROB_SIZE) {
+        int best = -1;
+        for (i = 0; i < nsyms; i++) {
             if (freq[i] > 0 && (best < 0 || freq[i] > freq[best]))
                 best = i;
         }
@@ -350,9 +407,38 @@ size_t zvx_rans_encode_ctx_packed(const uint32_t *packed_syms,
     return 4 + (tcap - tpos);
 }
 
-size_t zvx_rans_encode_ctx_packed4(const uint32_t *packed_syms,
-                                   size_t n, const uint32_t *fc,
-                                   uint8_t *out, size_t out_cap)
+/* Shared core of the packed4 encoders; ctxmap NULL means the
+ * packed contexts index fc directly. The map branch is
+ * outside the symbol loop (two copies of it via the macro),
+ * so the identity path pays nothing for the map's existence
+ * and both paths run identical per-symbol arithmetic on the
+ * mapped context. */
+#define RANS4_LOOP(CTX_OF_PK)                                      \
+    for (i = n; i-- > 0;) {                                        \
+        uint32_t pk = packed_syms[i];                              \
+        uint32_t packed_fc =                                       \
+            fc[((CTX_OF_PK) << 10) | (pk & 0xffffu)];             \
+        uint32_t f = packed_fc & 0x1fffu;                          \
+        uint32_t cc = packed_fc >> 13;                             \
+        uint32_t x_max =                                           \
+            ((ZVX_RANS_L >> ZVX_RANS_PROB_BITS) << 8) * f;         \
+        uint32_t rem, st;                                          \
+        if (f == 0)                                                \
+            return 0;                                              \
+        st = x[i & 3];                                             \
+        while (st >= x_max) {                                      \
+            out[--tpos] = (uint8_t)(st & 0xffu);                   \
+            st >>= 8;                                              \
+        }                                                          \
+        x[i & 3] =                                                 \
+            ((rans_divmod_fast(st, f, &rem))                       \
+             << ZVX_RANS_PROB_BITS) +                              \
+            rem + cc;                                              \
+    }
+
+static size_t rans_encode_ctx_packed4_core(
+    const uint32_t *packed_syms, size_t n, const uint32_t *fc,
+    const uint8_t *ctxmap, uint8_t *out, size_t out_cap)
 {
     size_t tpos, i;
     uint32_t x[4] = { ZVX_RANS_L, ZVX_RANS_L, ZVX_RANS_L,
@@ -389,31 +475,35 @@ size_t zvx_rans_encode_ctx_packed4(const uint32_t *packed_syms,
      * ending at ZVX_RANS_L, so a lane with no symbols (n < 4)
      * simply stores ZVX_RANS_L. Same per-symbol arithmetic and
      * caller guarantees as zvx_rans_encode_ctx_packed. */
-    for (i = n; i-- > 0;) {
-        uint32_t pk = packed_syms[i];
-        uint32_t packed_fc =
-            fc[((pk >> 16) << 10) | (pk & 0xffffu)];
-        uint32_t f = packed_fc & 0x1fffu;
-        uint32_t cc = packed_fc >> 13;
-        uint32_t x_max =
-            ((ZVX_RANS_L >> ZVX_RANS_PROB_BITS) << 8) * f;
-        uint32_t rem, st;
-        if (f == 0)
-            return 0;
-        st = x[i & 3];
-        while (st >= x_max) {
-            out[--tpos] = (uint8_t)(st & 0xffu);
-            st >>= 8;
-        }
-        x[i & 3] =
-            ((rans_divmod_fast(st, f, &rem)) << ZVX_RANS_PROB_BITS) +
-            rem + cc;
+    if (ctxmap != NULL) {
+        RANS4_LOOP((uint32_t)ctxmap[pk >> 16])
+    } else {
+        RANS4_LOOP(pk >> 16)
     }
 
     memmove(out + 16, out + tpos, out_cap - tpos);
     for (lane = 0; lane < 4; lane++)
         write_u32le(out + 4 * lane, x[lane]);
     return 16 + (out_cap - tpos);
+}
+
+#undef RANS4_LOOP
+
+size_t zvx_rans_encode_ctx_packed4(const uint32_t *packed_syms,
+                                   size_t n, const uint32_t *fc,
+                                   uint8_t *out, size_t out_cap)
+{
+    return rans_encode_ctx_packed4_core(packed_syms, n, fc, NULL,
+                                        out, out_cap);
+}
+
+size_t zvx_rans_encode_ctx_packed4_map(const uint32_t *packed_syms,
+                                       size_t n, const uint32_t *fc,
+                                       const uint8_t *ctxmap,
+                                       uint8_t *out, size_t out_cap)
+{
+    return rans_encode_ctx_packed4_core(packed_syms, n, fc, ctxmap,
+                                        out, out_cap);
 }
 
 int zvx_rans_decoder_init(zvx_rans_decoder *d, const uint8_t *data,

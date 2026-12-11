@@ -188,13 +188,17 @@ static void gap_gradients(const int nb[7], int *dh, int *dv)
  * footage, so MED stays. See CYCLE.md.) */
 static int med_predict(int a, int b, int c)
 {
+    /* Branchless clamp form (v0.21), as in intra_pred3:
+     * MED is clamp(a + b - c, min(a, b), max(a, b)) exactly
+     * -- c >= max gives a + b - c <= min, c <= min gives
+     * a + b - c >= max, and between them a + b - c is
+     * strictly inside. Same value on every reachable input
+     * (callers pass channel values in [-255, 255], so
+     * a + b - c cannot overflow). */
     int mn = a < b ? a : b;
     int mx = a > b ? a : b;
-    if (c >= mx)
-        return mn;
-    if (c <= mn)
-        return mx;
-    return a + b - c;
+    int t = a + b - c;
+    return t < mn ? mn : (t > mx ? mx : t);
 }
 
 /* Activity band -> context. */
@@ -1687,9 +1691,14 @@ static uint32_t motion_search(const uint8_t *cur, const uint8_t *ref,
                                   { -1, 1 },  { 0, 1 },  { 1, 1 } };
     int i;
 
-    while (step >= 1) {
+    /* Zero SAD cannot be beaten (winning needs s < best),
+     * so once best hits 0 the remaining candidates and the
+     * half-pel refinement cannot change the vector or the
+     * returned minimum (v0.21). Clean-background blocks hit
+     * this at the (0,0) candidate. */
+    while (step >= 1 && best != 0) {
         int improved = 0;
-        for (i = 0; i < 8; i++) {
+        for (i = 0; i < 8 && best != 0; i++) {
             int ndx = dx + nb[i][0] * step;
             int ndy = dy + nb[i][1] * step;
             uint32_t s;
@@ -1715,7 +1724,7 @@ static uint32_t motion_search(const uint8_t *cur, const uint8_t *ref,
     /* Half-pel refinement around the integer best. */
     *out_mx = dx * 2;
     *out_my = dy * 2;
-    for (i = 0; i < 8; i++) {
+    for (i = 0; i < 8 && best != 0; i++) {
         int mx = dx * 2 + nb[i][0];
         int my = dy * 2 + nb[i][1];
         uint32_t s;
@@ -1748,17 +1757,25 @@ static uint32_t motion_search(const uint8_t *cur, const uint8_t *ref,
  * compensation in RGB, then the tile's transform (the v10
  * predictor definition, generalised from YCoCg-R to all
  * four transforms). Contexts are always the 234 scheme
- * here; the 60 counts derive by summation and phase B
- * remaps the packed contexts when the frame picks 60.
+ * here; the 60 counts derive by summation and, when the
+ * frame picks 60, the phase-B rANS encode maps the packed
+ * contexts through the 234 -> 60 map.
  * prev_sym (previous coded symbol in tile raster order,
- * reset per tile) feeds both schemes' prev split. */
+ * reset per tile) feeds both schemes' prev split.
+ * When counts is non-NULL (v0.21, single-candidate tiles)
+ * the 234-context histogram is accumulated here, at emit
+ * time, instead of in a second pass over the packed stream
+ * in tile_phase_a: the increments are the same ones, in the
+ * same order, into the same caller-zeroed table -- only the
+ * re-read of the packed symbols (4 bytes per symbol) and
+ * the extra loop are gone. */
 static void tile_residuals(const uint8_t *rgb, const uint8_t *ref,
                            const int16_t *tcur, int dom,
                            const uint8_t *modes, const int16_t *mvs,
                            uint32_t w, uint32_t h,
                            uint32_t tx0, uint32_t ty0,
                            uint32_t tw, uint32_t th,
-                           uint32_t *packed)
+                           uint32_t *packed, uint32_t *counts)
 {
     uint32_t bw = (w + BLOCK_SIZE - 1) / BLOCK_SIZE;
     uint32_t lx, ly;
@@ -1775,13 +1792,39 @@ static void tile_residuals(const uint8_t *rgb, const uint8_t *ref,
     mc_row_cache_init(&mc_cache);
 
     for (ly = 0; ly < th; ly++) {
+        uint32_t y = ty0 + ly;
+        uint32_t by = y / BLOCK_SIZE;
+        size_t blk_row = (size_t)by * bw;
+        /* Inter flag and MC plane of the block the raster
+         * scan is currently inside (v0.21): both are constant
+         * across a block's 16-pixel run in a row, so they are
+         * resolved once per run instead of per pixel (the
+         * per-pixel mc_row_plane call was ~9% of pan encode:
+         * 26M calls for 180 tiles). mc_row_plane returns the
+         * same cached plane pointer on every call for a
+         * block, and building another column's plane does not
+         * move it, so holding the pointer for the run reads
+         * identical values. Reset per row because by (and
+         * with it the cache's block row) can change. */
+        uint32_t cur_bx = 0xffffffffu;
+        int inter = 0;
+        const int16_t *pl = NULL;
         for (lx = 0; lx < tw; lx++) {
-            uint32_t x = tx0 + lx, y = ty0 + ly;
-            uint32_t bx = x / BLOCK_SIZE, by = y / BLOCK_SIZE;
-            size_t blk = (size_t)by * bw + bx;
-            int inter = (ref != NULL && modes != NULL &&
-                         modes[blk] != 0);
+            uint32_t x = tx0 + lx;
+            uint32_t bx = x / BLOCK_SIZE;
             int cur3[3];
+            if (bx != cur_bx) {
+                size_t blk = blk_row + bx;
+                cur_bx = bx;
+                inter = (ref != NULL && modes != NULL &&
+                         modes[blk] != 0);
+                pl = inter ? mc_row_plane(
+                                 &mc_cache, ref, w, h, bx, by,
+                                 bx - tx0 / BLOCK_SIZE,
+                                 mvs[blk * 2], mvs[blk * 2 + 1],
+                                 dom)
+                           : NULL;
+            }
             if (dom != DOM_RGB) {
                 const int16_t *tp =
                     tcur + ((size_t)ly * tw + lx) * 3;
@@ -1796,10 +1839,6 @@ static void tile_residuals(const uint8_t *rgb, const uint8_t *ref,
                 int lbx = (int)(x - bx * BLOCK_SIZE);
                 int lby = (int)(y - by * BLOCK_SIZE);
                 int k;
-                const int16_t *pl = mc_row_plane(
-                    &mc_cache, ref, w, h, bx, by,
-                    bx - tx0 / BLOCK_SIZE, mvs[blk * 2],
-                    mvs[blk * 2 + 1], dom);
                 for (ch = 0; ch < 3; ch++) {
                     int nb7[7], dh, dv, act, pred, r;
                     const int16_t *pc =
@@ -1815,17 +1854,17 @@ static void tile_residuals(const uint8_t *rgb, const uint8_t *ref,
                     r = cur3[ch] - pred;
                     {
                         uint32_t sym = zigzag(r);
+                        uint32_t ctx =
+                            222 +
+                            (((act > 32) * 3 + ch) * 2 +
+                             (prev_sym != 0));
                         /* Packed symbol stream (v0.17): symbol
                          * in the low 16 bits, context above
                          * it, one store per symbol instead of
                          * two. */
-                        packed[idx++] =
-                            sym |
-                            ((uint32_t)(222 +
-                                        (((act > 32) * 3 + ch) *
-                                             2 +
-                                         (prev_sym != 0)))
-                             << 16);
+                        packed[idx++] = sym | (ctx << 16);
+                        if (counts != NULL)
+                            counts[(ctx << 10) | sym]++;
                         prev_sym = sym;
                     }
                 }
@@ -1864,12 +1903,13 @@ static void tile_residuals(const uint8_t *rgb, const uint8_t *ref,
                                 : r0 - shift;
                     {
                         uint32_t sym = zigzag(r);
-                        packed[idx++] =
-                            sym |
-                            ((uint32_t)(ctxbase3[ch] +
-                                        (prev_sym != 0) *
-                                            ctxstep3[ch])
-                             << 16);
+                        uint32_t ctx =
+                            (uint32_t)(ctxbase3[ch] +
+                                       (prev_sym != 0) *
+                                           ctxstep3[ch]);
+                        packed[idx++] = sym | (ctx << 16);
+                        if (counts != NULL)
+                            counts[(ctx << 10) | sym]++;
                         prev_sym = sym;
                     }
                     mode_shift_update(&ms, k3[ch], r0);
@@ -1899,10 +1939,23 @@ static void tile_residuals(const uint8_t *rgb, const uint8_t *ref,
  * receives the normalized frequencies at stride nsyms.
  * Returns UINT64_MAX on normalization failure (cannot happen
  * for nsyms <= 1021: at most 1021 present symbols share the
- * 4096 budget). */
+ * 4096 budget).
+ * When derive60 is non-NULL (v0.21; only for the 234-context
+ * pooled costing, with ctxmap the 234 -> 60 map) the
+ * 60-context counts are accumulated into the caller-zeroed
+ * derive60[60][stride 1024] during the present-symbol cost
+ * loop, replacing the separate derive_counts60 scan of all
+ * 234 * nsyms entries (mostly zeros): each present
+ * (ctx, sym) adds its count to derive60[ctxmap[ctx]][sym],
+ * in increasing ctx order -- the same additions the old
+ * scan made, so the derived table is identical. On a
+ * normalization failure return derive60 may be partial;
+ * the caller aborts the encode either way. */
 static uint64_t exact_cost_counts(const uint32_t *counts, int nctx,
                                   int nsyms, const uint32_t *bits,
-                                  uint16_t *freq_out)
+                                  uint16_t *freq_out,
+                                  uint32_t *derive60,
+                                  const uint8_t *ctxmap)
 {
     uint64_t cost = 0;
     int c, s;
@@ -1933,35 +1986,32 @@ static uint64_t exact_cost_counts(const uint32_t *counts, int nctx,
             cost += (uint64_t)8 * COST_SCALE; /* 1 table byte */
             continue;
         }
-        if (zvx_rans_normalize_freq(cc, nsyms, frow) != 0)
+        /* Present-list normalization (v0.21): the scan above
+         * already collected present + total, so normalization
+         * does not rescan the alphabet twice more. Identical
+         * freq row (see rans.h). */
+        if (zvx_rans_normalize_freq_present(cc, nsyms, present,
+                                            npresent, total,
+                                            frow) != 0)
             return UINT64_MAX;
-        for (j = 0; j < npresent; j++) {
-            s = present[j];
-            cost += (uint64_t)cc[s] * bits[frow[s]];
+        if (derive60 != NULL) {
+            uint32_t *dst = derive60 + ((size_t)ctxmap[c] << 10);
+            for (j = 0; j < npresent; j++) {
+                s = present[j];
+                cost += (uint64_t)cc[s] * bits[frow[s]];
+                dst[s] += cc[s];
+            }
+        } else {
+            for (j = 0; j < npresent; j++) {
+                s = present[j];
+                cost += (uint64_t)cc[s] * bits[frow[s]];
+            }
         }
         cost += (uint64_t)table_coded_len_present(frow, present,
                                                   npresent) *
                 8 * COST_SCALE;
     }
     return cost;
-}
-
-/* Derive the 60-context counts from 234-context counts by
- * summation through the context map. counts60 is
- * [60][stride 1024], zeroed here. */
-static void derive_counts60(const uint32_t *counts234, int nsyms,
-                            const uint8_t *ctxmap,
-                            uint32_t *counts60)
-{
-    int c, s;
-    memset(counts60, 0,
-           (size_t)ZVX_NCTX60 * 1024 * sizeof(uint32_t));
-    for (c = 0; c < ZVX_NCTX234; c++) {
-        const uint32_t *cc = counts234 + ((size_t)c << 10);
-        uint32_t *dst = counts60 + ((size_t)ctxmap[c] << 10);
-        for (s = 0; s < nsyms; s++)
-            dst[s] += cc[s];
-    }
 }
 
 /* Transform gate (proto-v018 sampled estimate): histogram the
@@ -2160,8 +2210,9 @@ static void gate_estimates(const gate_state *gs, uint32_t tw,
  * itself still never exceeds 9 + n). packed is this tile's
  * packed-symbol slot; counts its 234-context histogram slot
  * (phase A also overlays the small-tile second candidate's
- * packed symbols on it -- the histogram is only built after
- * the winner is known); counts60 is the small-tile costing
+ * packed symbols on it; single-candidate tiles histogram
+ * fused into tile_residuals, small tiles after the winner
+ * is known); counts60 is the small-tile costing
  * histogram slot. */
 typedef struct {
     const uint8_t *rgb;
@@ -2232,6 +2283,15 @@ static void tile_phase_a(void *arg)
                 job->th, 5, 2, 1, 1, &gs);
     gate_estimates(&gs, job->tw, job->th, top);
     ncand = (size_t)job->tw * job->th <= 8192 ? 2 : 1;
+    if (ncand == 1)
+        /* The winner is known up front, so its histogram is
+         * accumulated inside tile_residuals (v0.21) and the
+         * counts slot is zeroed here instead of after the
+         * residual pass. Small tiles keep the old shape: the
+         * counts slot is overlaid by candidate 1's packed
+         * symbols, so the winner is histogrammed below. */
+        memset(job->counts, 0,
+               (size_t)ZVX_NCTX234 * 1024 * sizeof(uint32_t));
     for (k = 0; k < ncand; k++) {
         int dom = top[k];
         if (dom != DOM_RGB)
@@ -2242,7 +2302,8 @@ static void tile_phase_a(void *arg)
                        dom != DOM_RGB ? tcur : NULL, dom,
                        job->modes, job->mvs, job->w, job->h,
                        job->tx0, job->ty0, job->tw, job->th,
-                       packed[k]);
+                       packed[k],
+                       ncand == 1 ? job->counts : NULL);
         if (ncand == 2) {
             /* Histogram straight into the 60 contexts (through
              * the map) for the exact cost: the 60 table is a
@@ -2260,23 +2321,27 @@ static void tile_phase_a(void *arg)
             cost[k] = exact_cost_counts(job->counts60,
                                         ZVX_NCTX60,
                                         dom_nsyms(dom),
-                                        job->bits, NULL);
+                                        job->bits, NULL, NULL,
+                                        NULL);
             if (cost[k] == UINT64_MAX)
                 return;
         }
     }
     win = ncand == 2 ? (cost[0] < cost[1] ? 0 : 1) : 0;
     job->dom = top[win];
-    if (win == 1)
-        /* Winner was packed over the counts slot; move it to
-         * the packed slot before histogramming (small tile,
-         * at most 96 KiB). */
-        memcpy(job->packed, job->counts, n * sizeof(uint32_t));
-    memset(job->counts, 0,
-           (size_t)ZVX_NCTX234 * 1024 * sizeof(uint32_t));
-    for (i = 0; i < n; i++) {
-        uint32_t pk = job->packed[i];
-        job->counts[((pk >> 16) << 10) | (pk & 0xffffu)]++;
+    if (ncand == 2) {
+        if (win == 1)
+            /* Winner was packed over the counts slot; move it
+             * to the packed slot before histogramming (small
+             * tile, at most 96 KiB). */
+            memcpy(job->packed, job->counts,
+                   n * sizeof(uint32_t));
+        memset(job->counts, 0,
+               (size_t)ZVX_NCTX234 * 1024 * sizeof(uint32_t));
+        for (i = 0; i < n; i++) {
+            uint32_t pk = job->packed[i];
+            job->counts[((pk >> 16) << 10) | (pk & 0xffffu)]++;
+        }
     }
     job->failed = 0;
 }
@@ -2286,12 +2351,31 @@ static void tile_phase_a(void *arg)
  * (plus the 16-byte rANS state header; the 9-byte tile
  * header is
  * common to both), then rANS-encode into scratch or copy
- * the raw pixels. When the frame picked the 60 scheme the
- * packed 234 contexts are remapped in place during the
- * cross-entropy pass. A coded tile whose actual rANS stream
+ * the raw pixels. A coded tile whose actual rANS stream
  * still reaches the raw size (cross-entropy is an estimate
  * of it to within a few bytes) falls back to raw as well,
- * so a tile never exceeds 9 + tw*th*3 bytes. */
+ * so a tile never exceeds 9 + tw*th*3 bytes.
+ *
+ * v0.21: the cross-entropy is summed from the tile's
+ * 234-context histogram (kept in the counts slot since
+ * phase A) instead of by walking every packed symbol:
+ * qent = sum over (ctx, sym) of counts[ctx][sym] *
+ * bits[freq[ctx'][sym]], ctx' being ctx under scheme 234
+ * and ctxmap[ctx] under scheme 60. That is the same set of
+ * integer terms the per-symbol loop added (each occurrence
+ * of a symbol contributes bits[freq] once), so the total --
+ * and with it the raw decision -- is bit-identical; only
+ * the order of additions changes. A symbol present in the
+ * tile is present in the pool, so its pooled freq is >= 1
+ * and the packed_fc entry read here is the same one the
+ * per-symbol loop read. The histogram scan is
+ * 234 * nsyms sequential reads, which only pays when the
+ * tile is much larger than that; small tiles keep the
+ * per-symbol loop. Either way the packed stream is no
+ * longer remapped in place for scheme 60: the rANS encode
+ * maps contexts through ctxmap itself
+ * (zvx_rans_encode_ctx_packed4_map), producing the same
+ * stream the remapped symbols produced. */
 static void tile_phase_b(void *arg)
 {
     tile_enc_job *job = (tile_enc_job *)arg;
@@ -2302,17 +2386,40 @@ static void tile_phase_b(void *arg)
 
     job->failed = 1;
     job->len = 0;
-    for (i = 0; i < n; i++) {
-        uint32_t pk = job->packed[i];
-        uint32_t ctx = pk >> 16;
-        uint32_t f;
-        if (job->scheme == 0) {
-            ctx = job->ctxmap[ctx];
-            job->packed[i] = (pk & 0xffffu) | (ctx << 16);
+    if (n >= 65536) {
+        int nsyms = dom_nsyms(job->dom);
+        int c, s;
+        for (c = 0; c < ZVX_NCTX234; c++) {
+            const uint32_t *cc = job->counts + ((size_t)c << 10);
+            const uint32_t *pfc =
+                job->packed_fc +
+                ((size_t)(job->scheme ? c : job->ctxmap[c])
+                 << 10);
+            /* Present symbols of this context, one scan
+             * (branchless, as in exact_cost_counts). */
+            uint16_t present[ZVX_SYMS_YCOCG];
+            int npresent = 0, j;
+            for (s = 0; s < nsyms; s++) {
+                present[npresent] = (uint16_t)s;
+                npresent += cc[s] != 0;
+            }
+            for (j = 0; j < npresent; j++) {
+                s = present[j];
+                qent += (uint64_t)cc[s] *
+                        job->bits[pfc[s] & 0x1fffu];
+            }
         }
-        f = job->packed_fc[(ctx << 10) | (pk & 0xffffu)] &
-            0x1fffu;
-        qent += job->bits[f];
+    } else {
+        for (i = 0; i < n; i++) {
+            uint32_t pk = job->packed[i];
+            uint32_t ctx = pk >> 16;
+            uint32_t f;
+            if (job->scheme == 0)
+                ctx = job->ctxmap[ctx];
+            f = job->packed_fc[(ctx << 10) | (pk & 0xffffu)] &
+                0x1fffu;
+            qent += job->bits[f];
+        }
     }
     qent_bytes = (size_t)((qent + 8 * COST_SCALE - 1) /
                           (8 * COST_SCALE));
@@ -2321,9 +2428,10 @@ static void tile_phase_b(void *arg)
         /* Encode straight into the scratch slot (v0.20: no
          * rans_out buffer, no copy; the slot holds 9 + 2*n +
          * 32 bytes and the stream is at most 16 + 2*n). */
-        size_t rans_len = zvx_rans_encode_ctx_packed4(
-            job->packed, n, job->packed_fc, job->scratch + 9,
-            2 * n + 32);
+        size_t rans_len = zvx_rans_encode_ctx_packed4_map(
+            job->packed, n, job->packed_fc,
+            job->scheme == 0 ? job->ctxmap : NULL,
+            job->scratch + 9, 2 * n + 32);
         if (rans_len == 0)
             return;
         if (rans_len < n) {
@@ -2376,7 +2484,16 @@ typedef struct {
     int result;
 } tile_job;
 
+/* The decode loop is layout-sensitive (v0.21 measurement:
+ * byte-identical code at a different function alignment ran
+ * 3-6% slower on footage decode, paired A/B; pinning the
+ * entry to a cache line restored parity). No semantic
+ * effect. */
+#if defined(__GNUC__) || defined(__clang__)
+static void __attribute__((aligned(64))) decode_tile_job(void *arg)
+#else
 static void decode_tile_job(void *arg)
+#endif
 {
     tile_job *job = (tile_job *)arg;
     const uint8_t *data = job->data;
@@ -3357,19 +3474,24 @@ size_t zvx_codec12_encode_frame(const uint8_t *rgb, const uint8_t *ref,
                 if (freq60[dom] == NULL)
                     scheme60_ok = 0;
             }
-            c = exact_cost_counts(pool[dom], ZVX_NCTX234,
-                                  dom_nsyms(dom), cost_bits,
-                                  freq[dom]);
+            if (scheme60_ok)
+                /* Zeroed here; the 234 costing accumulates
+                 * the derived 60 counts into it (v0.21). */
+                memset(counts60, 0,
+                       (size_t)ZVX_NCTX60 * 1024 *
+                           sizeof(uint32_t));
+            c = exact_cost_counts(
+                pool[dom], ZVX_NCTX234, dom_nsyms(dom),
+                cost_bits, freq[dom],
+                scheme60_ok ? counts60 : NULL, ctxmap234);
             if (c == UINT64_MAX)
                 goto done;
             cost234 += c;
             if (!scheme60_ok)
                 continue;
-            derive_counts60(pool[dom], dom_nsyms(dom), ctxmap234,
-                            counts60);
             c = exact_cost_counts(counts60, ZVX_NCTX60,
                                   dom_nsyms(dom), cost_bits,
-                                  freq60[dom]);
+                                  freq60[dom], NULL, NULL);
             if (c == UINT64_MAX)
                 goto done;
             cost60 += c;

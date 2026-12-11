@@ -1,6 +1,6 @@
 # ZVX — Zero-loss Video eXtended
 
-## Specification v0.20 (DRAFT)
+## Specification v0.21 (DRAFT)
 
 - **Format name:** ZVX — *Zero-loss Video eXtended*
 - **File extension:** `.zvx`
@@ -8,9 +8,14 @@
 - **Magic bytes:** `ZVX1` (`0x5A 0x56 0x58 0x31`) at offset 0
 - **License:** MIT (see LICENSE)
 - **Status:** DRAFT — open questions marked with [?]. Container v12
-  is implemented in libzvx 0.19.0/0.20.0 (v0.20 is speed-only,
-  byte-identical bitstream: per-thread scratch-arena reuse,
-  present-symbol table passes, in-place rANS renorm emit) (interleaved 4-state rANS
+  is implemented in libzvx 0.19.0/0.20.0/0.21.0 (v0.20 and
+  v0.21 are speed-only, byte-identical bitstream: v0.20
+  per-thread scratch-arena reuse, present-symbol table
+  passes, in-place rANS renorm emit; v0.21 fused tile
+  histogram, per-block-run MC plane resolution,
+  histogram-summed raw-fallback cost, present-symbol
+  costing passes — footage encode -30% single-thread in
+  interleaved A/B vs v0.20) (interleaved 4-state rANS
   per tile — symbol i on lane i mod 4, one shared renorm
   byte stream, 16-byte lane-state header; footage decode
   3.33 s -> 3.05 s at +~10.5 bytes/tile, size still 32.98%
@@ -638,10 +643,25 @@ u32 tile_w, u32 tile_h, u8 tile_flags, then pixel data
     -10% dec -4%, ball enc -29%, pan enc -10%, noise enc
     -18%; sizes unchanged (32.98% of raw, 0.94x FFV1).
     Done (libzvx 0.20.0).
-21. **v0.21** — Next incremental release; scope set by the next
-    cycle run (candidates: serial pooling/scheme-costing
-    speed, planar residuals; further size; §9 open
-    questions).
+21. **v0.21** — Faster encode, bitstream unchanged
+    (byte-identical output to v0.20, container stays v12).
+    Profiling showed serial pooling/scheme-costing was not
+    the bottleneck (~1% of footage encode); the separate
+    tile histogram pass was (21.5%). Fused histogram into
+    residual generation, inter flag + MC plane resolved
+    once per block run, raw-fallback cost summed from the
+    tile histogram (scheme-60 context remap moved into the
+    rANS loop), exact costing reuses present-symbol lists
+    and derives the 60-context counts during the
+    234-context costing. Interleaved A/B vs v0.20, median
+    of 5: footage encode -30% single-thread / -29%
+    default threads, pan -10%, ball -16% single-thread,
+    noise -21% single-thread; decode neutral; sizes
+    unchanged (32.98% of raw, 0.94x FFV1).
+    Done (libzvx 0.21.0).
+22. **v0.22** — Next incremental release; scope set by the next
+    cycle run (candidates: planar+SSE2 residuals, further
+    size; §9 open questions).
 
 ## 9. Open questions [?]
 
