@@ -526,9 +526,11 @@ INTRA_PRED3_DIRECT(int16_t, intra_pred3_i16)
 
 static uint32_t zigzag(int r)
 {
-    /* 0, -1, 1, -2, 2, ... -> 0, 1, 2, 3, 4, ... (written
-     * without shifting a negative value). */
-    return r < 0 ? (uint32_t)(-2 * r - 1) : (uint32_t)(2 * r);
+    /* 0, -1, 1, -2, 2, ... -> 0, 1, 2, 3, 4, ... Branchless
+     * unsigned form as in codec12/codec13: exact for every
+     * int32 (the old ternary overflowed signed arithmetic for
+     * r near INT_MIN/2, unreachable but not total). */
+    return ((uint32_t)r << 1) ^ (r < 0 ? 0xffffffffu : 0u);
 }
 
 static int unzigzag(uint32_t z)

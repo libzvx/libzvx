@@ -1,4 +1,4 @@
-/* test_roundtrip.c - bit-exact round-trip tests for the v0.19 codec.
+/* test_roundtrip.c - bit-exact round-trip tests for the v0.26 codec.
  *
  * Encodes synthetic frames with the library, decodes them back and
  * byte-compares against the source. Any single differing pixel is
@@ -6,7 +6,7 @@
  * context-adaptive), intra round-trips, inter (predicted)
  * sequences, keyframe-only mode, error paths, decoding of v0.2
  * (container v1) and v0.3 (container v2) payloads, HDR bit depths
- * (10/12/16-bit), alpha, and container v2..v12 I/O.
+ * (10/12/16-bit), alpha, and container v2..v13 I/O.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -615,9 +615,9 @@ static void test_inter_sequence(void)
         CHECK(0, "inter sequence setup");
         return;
     }
-    /* The 8-bit frames below are v12 payloads; the decoder must be
+    /* The 8-bit frames below are v13 payloads; the decoder must be
      * told (in real use the version comes from the file header). */
-    zvx_decoder_set_container_version(dec, 12);
+    zvx_decoder_set_container_version(dec, 13);
     r = (uint16_t *)malloc(n * sizeof(uint16_t));
     g = (uint16_t *)malloc(n * sizeof(uint16_t));
     b = (uint16_t *)malloc(n * sizeof(uint16_t));
@@ -729,7 +729,7 @@ static void test_predicted_without_ref(void)
     vi.transfer = ZVX_TRANSFER_SDR;
     enc = zvx_encoder_create(&vi, NULL);
     dec = zvx_decoder_create();
-    zvx_decoder_set_container_version(dec, 12);
+    zvx_decoder_set_container_version(dec, 13);
     r = (uint16_t *)malloc(n * sizeof(uint16_t));
     g = (uint16_t *)malloc(n * sizeof(uint16_t));
     b = (uint16_t *)malloc(n * sizeof(uint16_t));
@@ -864,6 +864,7 @@ out:
 #include "codec10.h"
 #include "codec11.h"
 #include "codec12.h"
+#include "codec13.h"
 
 /* Gradient scaled to the bit depth, shifted by `shift` pixels. */
 static void fill_gradient_depth(uint16_t *r, uint16_t *g, uint16_t *b,
@@ -2328,6 +2329,53 @@ static void fill_noisy_moving(uint16_t *r, uint16_t *g, uint16_t *b,
     }
 }
 
+
+/* Fine-grained (3px cells) value-noise texture with +-8
+ * per-pixel noise: at 1024x768 the predicted frames'
+ * residuals are structured enough that the v13 new entropy
+ * mode (flag/magnitude/sign/tail split) beats the old
+ * structure despite its table overhead. */
+static int fine_cell(uint32_t cx, uint32_t cy)
+{
+    uint32_t v = cx * 2654435761u ^ cy * 2246822519u;
+    v ^= v >> 13;
+    v *= 3266489917u;
+    v ^= v >> 16;
+    return (int)(v & 255u);
+}
+
+static void fill_fine_texture_moving(uint16_t *r, uint16_t *g, uint16_t *b,
+                                uint32_t w, uint32_t h, int n)
+{
+    uint32_t x, y;
+    uint32_t seed = 777u + (uint32_t)n * 31337u;
+    for (y = 0; y < h; y++) {
+        for (x = 0; x < w; x++) {
+            size_t d = (size_t)y * w + x;
+            uint32_t sx = x + (uint32_t)n * 2;
+            uint32_t cx = sx / 3, cy = y / 3;
+            int fx = (int)(sx % 3), fy = (int)(y % 3);
+            int v00 = fine_cell(cx, cy);
+            int v10 = fine_cell(cx + 1, cy);
+            int v01 = fine_cell(cx, cy + 1);
+            int v11 = fine_cell(cx + 1, cy + 1);
+            int base = (v00 * (3 - fx) * (3 - fy) +
+                        v10 * fx * (3 - fy) +
+                        v01 * (3 - fx) * fy +
+                        v11 * fx * fy) / 9;
+            int t, vr, vg, vb;
+            seed = seed * 1664525u + 1013904223u;
+            t = (int)((seed >> 16) & 15u) - 8;
+            vr = base + t;
+            vg = base + 30 + t / 2;
+            vb = base + 60 - t / 2;
+            r[d] = (uint16_t)(vr < 0 ? 0 : vr > 255 ? 255 : vr);
+            g[d] = (uint16_t)(vg < 0 ? 0 : vg > 255 ? 255 : vg);
+            b[d] = (uint16_t)(vb < 0 ? 0 : vb > 255 ? 255 : vb);
+        }
+    }
+}
+
 /* codec9 must beat codec8 on (a) a noisy moving sequence
  * (entropy mode decision) and (b) a clean moving sequence
  * (bit-packed mode/MV section), multi-tile frames must
@@ -3567,6 +3615,344 @@ static void test_codec12_frames(void)
     free(prev);
 }
 
+static size_t codec13_roundtrip(const uint8_t *packed,
+                                const uint8_t *ref,
+                                int keyframe, uint32_t w, uint32_t h,
+                                uint8_t *decoded, const char *name)
+{
+    size_t max_coded = zvx_codec13_max_size(w, h);
+    uint8_t *coded = (uint8_t *)malloc(max_coded);
+    size_t len = 0;
+    int rc;
+    char buf[128];
+
+    if (coded == NULL) {
+        CHECK(0, name);
+        return 0;
+    }
+    len = zvx_codec13_encode_frame(packed, ref, keyframe, w, h, coded,
+                                   max_coded);
+    snprintf(buf, sizeof(buf), "%s: v13 encode ok", name);
+    CHECK(len > 0, buf);
+    if (len == 0) {
+        free(coded);
+        return 0;
+    }
+    rc = zvx_codec13_decode_frame(coded, len, ref, decoded, w, h);
+    snprintf(buf, sizeof(buf), "%s: v13 decode ok", name);
+    CHECK(rc == 0, buf);
+    snprintf(buf, sizeof(buf), "%s: v13 bit-exact", name);
+    CHECK(rc == 0 &&
+              memcmp(packed, decoded, (size_t)w * h * 3) == 0,
+          buf);
+    free(coded);
+    return len;
+}
+
+/* Encode one frame and return its payload flags byte (or -1). */
+static int codec13_flags(const uint8_t *packed, const uint8_t *ref,
+                         int keyframe, uint32_t w, uint32_t h)
+{
+    size_t max_coded = zvx_codec13_max_size(w, h);
+    uint8_t *coded = (uint8_t *)malloc(max_coded);
+    size_t len;
+    int flags = -1;
+    if (coded == NULL)
+        return -1;
+    len = zvx_codec13_encode_frame(packed, ref, keyframe, w, h, coded,
+                                   max_coded);
+    if (len > 8)
+        flags = coded[8];
+    free(coded);
+    return flags;
+}
+
+static void test_codec13_frames(void)
+{
+    const uint32_t w = 64, h = 48;
+    size_t n = (size_t)w * h, raw = n * 3;
+    uint16_t *r, *g, *b;
+    uint8_t *packed, *decoded, *prev;
+    size_t len;
+
+    r = (uint16_t *)malloc(n * sizeof(uint16_t));
+    g = (uint16_t *)malloc(n * sizeof(uint16_t));
+    b = (uint16_t *)malloc(n * sizeof(uint16_t));
+    packed = (uint8_t *)malloc(raw);
+    decoded = (uint8_t *)malloc(raw);
+    prev = (uint8_t *)malloc(raw);
+    CHECK(r != NULL && g != NULL && b != NULL && packed != NULL &&
+              decoded != NULL && prev != NULL,
+          "v13 frames setup");
+    if (r == NULL || g == NULL || b == NULL || packed == NULL ||
+        decoded == NULL || prev == NULL) {
+        free(r);
+        free(g);
+        free(b);
+        free(packed);
+        free(decoded);
+        free(prev);
+        return;
+    }
+
+    /* Smooth content picks the old entropy mode (flags bit 2
+     * clear): the new mode's table overhead cannot pay. */
+    fill_flat(r, g, b, w, h, 128, 200, 30);
+    pack_rgb8(r, g, b, packed, n);
+    len = codec13_roundtrip(packed, NULL, 1, w, h, decoded,
+                            "v13 flat 64x48");
+    CHECK(len > 0 && len < raw, "v13 flat compresses below raw");
+    CHECK((codec13_flags(packed, NULL, 1, w, h) & 0x04) == 0,
+          "v13 flat picks old entropy mode");
+
+    fill_gradient(r, g, b, w, h);
+    pack_rgb8(r, g, b, packed, n);
+    len = codec13_roundtrip(packed, NULL, 1, w, h, decoded,
+                            "v13 gradient 64x48");
+    CHECK(len > 0 && len < raw, "v13 gradient compresses below raw");
+    CHECK((codec13_flags(packed, NULL, 1, w, h) & 0x04) == 0,
+          "v13 gradient picks old entropy mode");
+
+    fill_textured_moving(r, g, b, w, h, 0);
+    pack_rgb8(r, g, b, packed, n);
+    len = codec13_roundtrip(packed, NULL, 1, w, h, decoded,
+                            "v13 textured 64x48");
+    CHECK(len > 0 && len < raw, "v13 textured compresses below raw");
+
+    fill_checker(r, g, b, w, h);
+    pack_rgb8(r, g, b, packed, n);
+    codec13_roundtrip(packed, NULL, 1, w, h, decoded,
+                      "v13 checker 64x48");
+
+    /* Noise: raw fallback under either mode. */
+    fill_noise(r, g, b, w, h);
+    pack_rgb8(r, g, b, packed, n);
+    len = codec13_roundtrip(packed, NULL, 1, w, h, decoded,
+                            "v13 noise 64x48");
+    CHECK(len > 0 && len <= raw + 64,
+          "v13 noise never exceeds raw + 64 bytes");
+
+    /* Predicted frames: moving square over a gradient. */
+    {
+        int f, ok = 1;
+        for (f = 0; f < 6; f++) {
+            fill_moving(r, g, b, w, h, f);
+            pack_rgb8(r, g, b, packed, n);
+            len = codec13_roundtrip(packed, f == 0 ? NULL : prev,
+                                    f == 0, w, h, decoded,
+                                    "v13 moving sequence");
+            if (len == 0)
+                ok = 0;
+            memcpy(prev, packed, raw);
+        }
+        CHECK(ok, "v13 moving sequence frames round-trip");
+    }
+
+    /* Tiny and odd-sized frames. */
+    {
+        uint8_t tiny[3 * 3 * 2] = { 10, 20, 30, 40, 50, 60,
+                                    70, 80, 90, 15, 25, 35,
+                                    45, 55, 65, 75, 85, 95 };
+        uint8_t tiny_dec[3 * 3 * 2];
+        codec13_roundtrip(tiny, NULL, 1, 1, 1, tiny_dec, "v13 1x1");
+        codec13_roundtrip(tiny, NULL, 1, 3, 2, tiny_dec, "v13 3x2");
+        codec13_roundtrip(tiny, tiny, 0, 3, 2, tiny_dec,
+                          "v13 3x2 predicted");
+    }
+    {
+        const uint32_t ow = 63, oh = 47;
+        size_t on = (size_t)ow * oh, oraw = on * 3;
+        uint16_t *or_ = (uint16_t *)malloc(on * sizeof(uint16_t));
+        uint16_t *og = (uint16_t *)malloc(on * sizeof(uint16_t));
+        uint16_t *ob = (uint16_t *)malloc(on * sizeof(uint16_t));
+        uint8_t *opacked = (uint8_t *)malloc(oraw);
+        uint8_t *oprev = (uint8_t *)malloc(oraw);
+        uint8_t *odecoded = (uint8_t *)malloc(oraw);
+        CHECK(or_ != NULL && og != NULL && ob != NULL &&
+                  opacked != NULL && oprev != NULL &&
+                  odecoded != NULL,
+              "v13 odd-size setup");
+        if (or_ != NULL && og != NULL && ob != NULL &&
+            opacked != NULL && oprev != NULL && odecoded != NULL) {
+            fill_textured_moving(or_, og, ob, ow, oh, 0);
+            pack_rgb8(or_, og, ob, oprev, on);
+            fill_textured_moving(or_, og, ob, ow, oh, 1);
+            pack_rgb8(or_, og, ob, opacked, on);
+            codec13_roundtrip(opacked, oprev, 0, ow, oh, odecoded,
+                              "v13 odd 63x47 predicted");
+            codec13_roundtrip(oprev, NULL, 1, ow, oh, odecoded,
+                              "v13 odd 63x47 keyframe");
+        }
+        free(or_);
+        free(og);
+        free(ob);
+        free(opacked);
+        free(oprev);
+        free(odecoded);
+    }
+
+    /* Textured/noisy multi-tile sequence: the new entropy
+     * mode must win on at least one frame (flags bit 2), and
+     * every frame round-trips. Also the corrupt-input cases
+     * below run on a new-mode frame. */
+    {
+        const uint32_t mw = 1024, mh = 768;
+        size_t mn = (size_t)mw * mh, mraw = mn * 3;
+        uint16_t *mr = (uint16_t *)malloc(mn * sizeof(uint16_t));
+        uint16_t *mg = (uint16_t *)malloc(mn * sizeof(uint16_t));
+        uint16_t *mb = (uint16_t *)malloc(mn * sizeof(uint16_t));
+        uint8_t *mpacked = (uint8_t *)malloc(mraw);
+        uint8_t *mprev = (uint8_t *)malloc(mraw);
+        uint8_t *mdecoded = (uint8_t *)malloc(mraw);
+        int f, saw_new = 0;
+        CHECK(mr != NULL && mg != NULL && mb != NULL &&
+                  mpacked != NULL && mprev != NULL &&
+                  mdecoded != NULL,
+              "v13 multi-tile setup");
+        if (mr != NULL && mg != NULL && mb != NULL &&
+            mpacked != NULL && mprev != NULL && mdecoded != NULL) {
+            for (f = 0; f < 4; f++) {
+                int flags;
+                fill_fine_texture_moving(mr, mg, mb, mw, mh, f);
+                pack_rgb8(mr, mg, mb, mpacked, mn);
+                flags = codec13_flags(mpacked,
+                                      f == 0 ? NULL : mprev, f == 0,
+                                      mw, mh);
+                if (flags >= 0 && (flags & 0x04) != 0)
+                    saw_new = 1;
+                codec13_roundtrip(mpacked, f == 0 ? NULL : mprev,
+                                  f == 0, mw, mh, mdecoded,
+                                  "v13 noisy multi-tile sequence");
+                memcpy(mprev, mpacked, mraw);
+            }
+            CHECK(saw_new,
+                  "v13 noisy sequence picks new entropy mode");
+
+            /* Corrupt v13 cases on a new-mode keyframe. */
+            {
+                size_t max_coded = zvx_codec13_max_size(mw, mh);
+                uint8_t *coded = (uint8_t *)malloc(max_coded);
+                size_t clen = 0;
+                fill_fine_texture_moving(mr, mg, mb, mw, mh, 0);
+                pack_rgb8(mr, mg, mb, mprev, mn);
+                fill_fine_texture_moving(mr, mg, mb, mw, mh, 1);
+                pack_rgb8(mr, mg, mb, mpacked, mn);
+                if (coded != NULL)
+                    clen = zvx_codec13_encode_frame(
+                        mpacked, mprev, 0, mw, mh, coded, max_coded);
+                CHECK(clen > 0 && (coded[8] & 0x04) != 0,
+                      "v13 corrupt setup is a new-mode frame");
+                if (clen > 0) {
+                    uint8_t saved = coded[8];
+                    coded[8] = (uint8_t)(saved | 0x08);
+                    CHECK(zvx_codec13_decode_frame(coded, clen,
+                                                   mprev, mdecoded,
+                                                   mw, mh) != 0,
+                          "v13 reserved flag bit rejected");
+                    coded[8] = (uint8_t)(saved | 0x02);
+                    CHECK(zvx_codec13_decode_frame(coded, clen,
+                                                   mprev, mdecoded,
+                                                   mw, mh) != 0,
+                          "v13 new mode with scheme bit rejected");
+                    coded[8] = saved;
+                    CHECK(zvx_codec13_decode_frame(coded, clen - 1,
+                                                   mprev, mdecoded,
+                                                   mw, mh) != 0,
+                          "v13 truncated frame rejected");
+                    CHECK(zvx_codec13_decode_frame(coded, clen,
+                                                   mprev, mdecoded,
+                                                   mw, mh) == 0 &&
+                              memcmp(mpacked, mdecoded, mraw) == 0,
+                          "v13 restored frame still bit-exact");
+                }
+                free(coded);
+            }
+        }
+        free(mr);
+        free(mg);
+        free(mb);
+        free(mpacked);
+        free(mprev);
+        free(mdecoded);
+    }
+
+    free(r);
+    free(g);
+    free(b);
+    free(packed);
+    free(decoded);
+    free(prev);
+}
+
+/* Backward compatibility: v0.19-v0.25 (container v12) payloads
+ * still decode through the public decoder. */
+static void test_v12_backward_compat(void)
+{
+    const uint32_t w = 64, h = 48;
+    size_t n = (size_t)w * h, raw = n * 3;
+    uint16_t *r, *g, *b, *dr, *dg, *db;
+    uint8_t *packed, *prev, *coded;
+    size_t max_coded = zvx_codec12_max_size(w, h);
+    zvx_decoder *dec;
+    int f, ok = 1;
+
+    r = (uint16_t *)malloc(n * sizeof(uint16_t));
+    g = (uint16_t *)malloc(n * sizeof(uint16_t));
+    b = (uint16_t *)malloc(n * sizeof(uint16_t));
+    dr = (uint16_t *)malloc(n * sizeof(uint16_t));
+    dg = (uint16_t *)malloc(n * sizeof(uint16_t));
+    db = (uint16_t *)malloc(n * sizeof(uint16_t));
+    packed = (uint8_t *)malloc(raw);
+    prev = (uint8_t *)malloc(raw);
+    coded = (uint8_t *)malloc(max_coded);
+    dec = zvx_decoder_create();
+    CHECK(r != NULL && g != NULL && b != NULL && dr != NULL &&
+              dg != NULL && db != NULL && packed != NULL &&
+              prev != NULL && coded != NULL && dec != NULL,
+          "v12 compat setup");
+    if (r == NULL || g == NULL || b == NULL || dr == NULL ||
+        dg == NULL || db == NULL || packed == NULL || prev == NULL ||
+        coded == NULL || dec == NULL) {
+        ok = 0;
+    } else {
+        zvx_decoder_set_container_version(dec, 12);
+        for (f = 0; f < 4 && ok; f++) {
+            zvx_frame frame;
+            size_t len;
+            fill_moving(r, g, b, w, h, f);
+            pack_rgb8(r, g, b, packed, n);
+            len = zvx_codec12_encode_frame(
+                packed, f == 0 ? NULL : prev, f == 0, w, h, coded,
+                max_coded);
+            memset(&frame, 0, sizeof(frame));
+            frame.width = w;
+            frame.height = h;
+            frame.planes[0] = dr;
+            frame.planes[1] = dg;
+            frame.planes[2] = db;
+            frame.stride[0] = frame.stride[1] = frame.stride[2] = w;
+            if (len == 0 ||
+                zvx_decode_frame(dec, coded, len, &frame) != ZVX_OK ||
+                memcmp(r, dr, n * sizeof(uint16_t)) != 0 ||
+                memcmp(g, dg, n * sizeof(uint16_t)) != 0 ||
+                memcmp(b, db, n * sizeof(uint16_t)) != 0)
+                ok = 0;
+            memcpy(prev, packed, raw);
+        }
+    }
+    CHECK(ok, "v12 payloads decode bit-exact via public decoder");
+    zvx_decoder_destroy(dec);
+    free(r);
+    free(g);
+    free(b);
+    free(dr);
+    free(dg);
+    free(db);
+    free(packed);
+    free(prev);
+    free(coded);
+}
+
 /* Backward compatibility: v0.18 (container v11) payloads still
  * decode through the public decoder. */
 static void test_v11_backward_compat(void)
@@ -4051,7 +4437,7 @@ static void test_v7_backward_compat(void)
 }
 
 /* Container round-trip: a 10-bit file is written as version 3, an
- * 8-bit file as version 12; both read back and decode. */
+ * 8-bit file as version 13; both read back and decode. */
 static void test_container_io(void)
 {
     const uint32_t w = 64, h = 48;
@@ -4156,7 +4542,7 @@ static void test_container_io(void)
     free(coded);
     zvx_encoder_destroy(enc);
 
-    /* 8-bit -> container v12. */
+    /* 8-bit -> container v13. */
     vi.bit_depth = 8;
     enc = zvx_encoder_create(&vi, NULL);
     max_coded = zvx_encode_frame_max_size(&vi);
@@ -4179,21 +4565,21 @@ static void test_container_io(void)
         goto out;
     }
     CHECK(zvx_write_header(f, &vi, NULL) == ZVX_OK,
-          "container io: v12 header written");
+          "container io: v13 header written");
     CHECK(zvx_write_frame_header(f, 'V', 0, (uint32_t)out_len) ==
               ZVX_OK,
-          "container io: v12 frame header written");
+          "container io: v13 frame header written");
     CHECK(fwrite(coded, 1, out_len, f) == out_len,
-          "container io: v12 payload written");
+          "container io: v13 payload written");
     rewind(f);
     rc = zvx_read_header_ex(f, &vi2, NULL, &has_audio, &version);
-    CHECK(rc == ZVX_OK && version == 12,
-          "container io: 8-bit file reads back as version 12");
+    CHECK(rc == ZVX_OK && version == 13,
+          "container io: 8-bit file reads back as version 13");
     rc = zvx_read_frame(f, &type, &frame_no, &payload, &payload_len);
     CHECK(rc == ZVX_OK && type == 'V',
-          "container io: v12 frame read back");
+          "container io: v13 frame read back");
     dec = zvx_decoder_create();
-    zvx_decoder_set_container_version(dec, 12);
+    zvx_decoder_set_container_version(dec, 13);
     memset(&frame, 0, sizeof(frame));
     frame.width = w;
     frame.height = h;
@@ -4206,7 +4592,7 @@ static void test_container_io(void)
               memcmp(r, dr, n * sizeof(uint16_t)) == 0 &&
               memcmp(g, dg, n * sizeof(uint16_t)) == 0 &&
               memcmp(b, db, n * sizeof(uint16_t)) == 0,
-          "container io: v12 frame bit-exact");
+          "container io: v13 frame bit-exact");
     zvx_decoder_destroy(dec);
     free(payload);
     fclose(f);
@@ -4261,9 +4647,9 @@ int main(void)
     vi.transfer = ZVX_TRANSFER_SDR;
     enc = zvx_encoder_create(&vi, NULL);
     dec = zvx_decoder_create();
-    /* The 8-bit frames below are v12 payloads; the decoder must be
+    /* The 8-bit frames below are v13 payloads; the decoder must be
      * told (in real use the version comes from the file header). */
-    zvx_decoder_set_container_version(dec, 12);
+    zvx_decoder_set_container_version(dec, 13);
     CHECK(enc != NULL, "encoder context created");
     CHECK(dec != NULL, "decoder context created");
     if (enc == NULL || dec == NULL)
@@ -4398,6 +4784,8 @@ int main(void)
     test_codec11_frames();
     test_codec11_beats_v10();
     test_codec12_frames();
+    test_codec13_frames();
+    test_v12_backward_compat();
     test_v11_backward_compat();
     test_v10_backward_compat();
     test_v9_backward_compat();

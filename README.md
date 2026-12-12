@@ -11,7 +11,7 @@ decodes faster.
 
 | | |
 |---|---|
-| **Version** | v0.25 (container v12) |
+| **Version** | v0.26 (container v13) |
 | **Extension / magic** | `.zvx` / `ZVX1` |
 | **Implementation** | C11, no dependencies |
 | **License** | MIT |
@@ -21,14 +21,19 @@ decodes faster.
 - **Bit-exact, always.** Encode → decode round-trips are verified
   bit-exact by the test suite. Incompressible frames fall back to
   raw storage, so a frame never grows beyond its raw size.
-- **Intra + inter prediction.** MED intra prediction and
+- **Intra + inter prediction.** MED intra prediction (with
+  an AVG(W, N) predictor in the MED gradient branch) and
   motion-compensated inter prediction (16×16 blocks, diamond
   search, half-pel), with the per-block mode chosen by estimated
   coded size rather than SAD — the decision that matters on noisy
   footage.
 - **Context-adaptive rANS entropy coding** with frame-pooled
-  frequency tables, up to 234 contexts, and four interleaved
-  decoder states per tile.
+  frequency tables and four interleaved decoder states per
+  tile. Each frame picks, by exact costing, between the
+  60/234-context structure and a flag/magnitude/sign/tail
+  split with rich binary contexts (1746 flag contexts) —
+  the split wins on real footage, the old structure on
+  smooth content where its tables would dominate.
 - **Per-tile colour-transform selection** — each tile is coded in
   whichever of RGB, YCoCg-R, Gdiff or Rdiff estimates smallest.
 - **Tiled and multithreaded.** Independent 512×512 tiles for
@@ -53,16 +58,20 @@ shot on 65 mm film). Full method and numbers in
 
 | Clip | ZVX | FFV1 | x264rgb lossless | ZVX enc / dec | FFV1 enc / dec |
 |------|-----|------|------------------|---------------|----------------|
-| footage 1280×720×30 | **32.98%** | 35.23% | 56.59% | 3.50 / 3.41 | 2.21 / 2.48 |
-| pan 1280×720×30 | **0.08%** | 7.60% | 4.57% | 1.68 / 0.99 | — |
-| ball 320×240×60 | **0.40%** | 15.13% | 1.04% | 0.38 / 0.22 | — |
-| noise 320×240×30 | **100.34%** | 110.96% | 100.29% | 0.30 / 0.07 | — |
+| footage 1280×720×30 | **31.60%** | 35.23% | 56.59% | 5.10 / 3.96 | 2.07 / 2.33 |
+| pan 1280×720×30 | **0.07%** | 7.60% | 4.57% | 2.19 / 0.89 | — |
+| ball 320×240×60 | **0.35%** | 15.13% | 1.04% | 0.47 / 0.21 | — |
+| noise 320×240×30 | **100.34%** | 110.96% | 100.29% | 0.39 / 0.04 | — |
 
-On real footage ZVX is **0.94× the size of FFV1** and **0.58×
+On real footage ZVX is **0.90× the size of FFV1** and **0.56×
 lossless x264rgb**. That was not always true: the first honest
 measurement (v0.7) put ZVX at 61.44% of raw, 1.74× FFV1. Every
 release since has been measured against that number, and the
 benchmarks — including the losses — are published in full.
+The v0.26 size win is not free: the new entropy structure
+costs roughly +50% encode and +35% decode time on footage
+vs v0.25 (interleaved A/B, median of 5); closing that gap
+is the next cycle's work.
 
 ## Quick start
 
@@ -129,10 +138,13 @@ ideas that were measured and rejected, is in [SPEC.md](SPEC.md).
 
 ZVX is developed in small, measured, incremental releases
 (v0.2, v0.3, …), each one benchmarked against FFV1 and lossless
-x264rgb before it ships. Current state: **v0.25** — smaller than
-FFV1 on real footage, still slower; closing the speed gap is the
-active work. (v0.25 is a byte-identical UB cleanup: unsigned
-zigzag in the legacy codecs, test suite ASan/UBSan-clean.)
+x264rgb before it ships. Current state: **v0.26** — smaller than
+FFV1 on real footage (0.90×), still slower; closing the speed
+gap is the active work. (v0.26 adds the per-frame
+entropy-mode choice, order-2 frequency tables with freq-opt
+allocation and the AVG gradient-branch predictor; footage
+-4.2%, pan -3.3%, ball -13.5% vs v0.25, at +~50% encode /
++~35% decode time on footage.)
 Known limitations: audio is PCM only, and playback is via the
 command-line tools (no player/ffmpeg integration yet).
 

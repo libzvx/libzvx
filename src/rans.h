@@ -113,6 +113,16 @@ size_t zvx_rans_encode_ctx_packed4_map(const uint32_t *packed_syms,
                                        const uint8_t *ctxmap,
                                        uint8_t *out, size_t out_cap);
 
+/* As zvx_rans_encode_ctx_packed4, but fc rows are
+ * 1 << fc_shift entries (fc[(ctx << fc_shift) | sym],
+ * fc_shift in 0..10) instead of the padded 1024 (v0.26,
+ * codec13 small-alphabet streams). The caller guarantees
+ * sym < (1 << fc_shift). Same stream layout and out_cap
+ * bound; n == 0 fails. */
+size_t zvx_rans_encode_ctx_packed4_stride(
+    const uint32_t *packed_syms, size_t n, const uint32_t *fc,
+    int fc_shift, uint8_t *out, size_t out_cap);
+
 /* Streaming decoder: one rANS step at a time, so the caller can pick
  * a different frequency table per symbol (context-adaptive decode).
  * init reads the 4-byte LE state; the state must be in
@@ -135,6 +145,13 @@ typedef struct {
  * one-step correction, and is verified against plain / and %
  * by the test suite over the full f range. */
 uint32_t zvx_rans_divmod(uint32_t x, uint32_t f, uint32_t *rem);
+
+/* Reciprocal table for the exact fast division above:
+ * inv[f] = ceil(2^32 / f) for f in 1..4096 (index 0 unused).
+ * Lets a specialised encoder inline the divmod step without
+ * a call per symbol: q = (x * inv[f]) >> 32, r = x - q*f,
+ * corrected once if r >= f (see rans.c). */
+const uint64_t *zvx_rans_reciprocals(void);
 
 int zvx_rans_decoder_init(zvx_rans_decoder *d, const uint8_t *data,
                           size_t len);

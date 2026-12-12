@@ -53,6 +53,12 @@ uint32_t zvx_rans_divmod(uint32_t x, uint32_t f, uint32_t *rem)
     return rans_divmod_fast(x, f, rem);
 }
 
+const uint64_t *zvx_rans_reciprocals(void)
+{
+    pthread_once(&rans_inv_once, rans_inv_init);
+    return rans_inv;
+}
+
 int zvx_rans_normalize_freq_present(const uint32_t *counts,
                                     int nsyms,
                                     const uint16_t *present,
@@ -68,6 +74,31 @@ int zvx_rans_normalize_freq_present(const uint32_t *counts,
      * overwrites its own entries. Same row the scanning
      * version writes symbol by symbol. */
     memset(freq, 0, (size_t)nsyms * sizeof(uint16_t));
+#if defined(__SIZEOF_INT128__)
+    {
+        /* Exact division by reciprocal: inv = ceil(2^64 /
+         * total) overshoots 2^64/total by less than 1, so
+         * num*inv/2^64 overshoots num/total by less than
+         * num/2^64; num = count*4096 + total/2 <= total*4096
+         * and total is a frame symbol count (<< 2^52), so the
+         * overshoot is far below 1 and the floor is the exact
+         * quotient. One 128-bit multiply per symbol instead
+         * of a 64-bit division (exact costing normalizes
+         * ~100k contexts per footage encode). */
+        unsigned __int128 inv =
+            ((unsigned __int128)1 << 64) / total +
+            ((((unsigned __int128)1 << 64) % total) != 0);
+        for (j = 0; j < npresent; j++) {
+            int i = present[j];
+            uint64_t num = counts[i] *
+                               (uint64_t)ZVX_RANS_PROB_SIZE +
+                           total / 2;
+            uint32_t f = (uint32_t)((num * inv) >> 64);
+            freq[i] = (uint16_t)(f != 0 ? f : 1);
+            sum += freq[i];
+        }
+    }
+#else
     for (j = 0; j < npresent; j++) {
         int i = present[j];
         uint32_t f =
@@ -76,6 +107,7 @@ int zvx_rans_normalize_freq_present(const uint32_t *counts,
         freq[i] = (uint16_t)(f != 0 ? f : 1);
         sum += freq[i];
     }
+#endif
 
     /* Adjust the sum to exactly 4096. Rounding can only miss by
      * less than the symbol count, so these loops are short.
@@ -426,7 +458,7 @@ size_t zvx_rans_encode_ctx_packed(const uint32_t *packed_syms,
     do {                                                           \
         uint32_t pk = packed_syms[IDX];                            \
         uint32_t packed_fc =                                       \
-            fc[((CTX_OF_PK) << 10) | (pk & 0xffffu)];             \
+            fc[((CTX_OF_PK) << fc_shift) | (pk & 0xffffu)];             \
         uint32_t f = packed_fc & 0x1fffu;                          \
         uint32_t cc = packed_fc >> 13;                             \
         uint32_t x_max =                                           \
@@ -475,6 +507,7 @@ static size_t rans_encode_ctx_packed4_core(
     uint32_t x[4] = { ZVX_RANS_L, ZVX_RANS_L, ZVX_RANS_L,
                       ZVX_RANS_L };
     int lane;
+    const int fc_shift = 10;
 
     if (packed_syms == NULL || fc == NULL || out == NULL || n == 0)
         return 0;
@@ -518,8 +551,6 @@ static size_t rans_encode_ctx_packed4_core(
     return 16 + (out_cap - tpos);
 }
 
-#undef RANS4_LOOP
-#undef RANS4_STEP
 
 size_t zvx_rans_encode_ctx_packed4(const uint32_t *packed_syms,
                                    size_t n, const uint32_t *fc,
@@ -537,6 +568,39 @@ size_t zvx_rans_encode_ctx_packed4_map(const uint32_t *packed_syms,
     return rans_encode_ctx_packed4_core(packed_syms, n, fc, ctxmap,
                                         out, out_cap);
 }
+
+/* Stride variant (v0.26, codec13 new entropy mode): fc rows
+ * are 1 << fc_shift entries instead of the padded 1024, so
+ * the small-alphabet streams (binary flag/sign, 9-symbol
+ * magnitude) keep compact, cache-resident fc tables. Same
+ * stream layout and per-symbol arithmetic; n == 0 is
+ * rejected as in the core (callers write the empty 16-byte
+ * header themselves). */
+size_t zvx_rans_encode_ctx_packed4_stride(
+    const uint32_t *packed_syms, size_t n, const uint32_t *fc,
+    int fc_shift, uint8_t *out, size_t out_cap)
+{
+    size_t tpos, i;
+    uint32_t x[4] = { ZVX_RANS_L, ZVX_RANS_L, ZVX_RANS_L,
+                      ZVX_RANS_L };
+    int lane;
+
+    if (packed_syms == NULL || fc == NULL || out == NULL ||
+        n == 0 || fc_shift < 0 || fc_shift > 10)
+        return 0;
+    if (out_cap < 2 * n + 16)
+        return 0;
+    pthread_once(&rans_inv_once, rans_inv_init);
+    tpos = out_cap;
+    RANS4_LOOP(pk >> 16);
+    memmove(out + 16, out + tpos, out_cap - tpos);
+    for (lane = 0; lane < 4; lane++)
+        write_u32le(out + 4 * lane, x[lane]);
+    return 16 + (out_cap - tpos);
+}
+
+#undef RANS4_LOOP
+#undef RANS4_STEP
 
 int zvx_rans_decoder_init(zvx_rans_decoder *d, const uint8_t *data,
                           size_t len)

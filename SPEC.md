@@ -1,14 +1,22 @@
 # ZVX — Zero-loss Video eXtended
 
-## Specification v0.25 (DRAFT)
+## Specification v0.26 (DRAFT)
 
 - **Format name:** ZVX — *Zero-loss Video eXtended*
 - **File extension:** `.zvx`
 - **MIME type:** `video/x-zvx` (proposed)
 - **Magic bytes:** `ZVX1` (`0x5A 0x56 0x58 0x31`) at offset 0
 - **License:** MIT (see LICENSE)
-- **Status:** DRAFT — open questions marked with [?]. Container v12
-  is implemented in libzvx 0.19.0-0.25.0 (v0.20-v0.24 are
+- **Status:** DRAFT — open questions marked with [?]. Container v13
+  is implemented in libzvx 0.26.0 (per-frame entropy-mode
+  choice between the v12 60/234-context structure and a
+  flag/magnitude/sign/tail split, order-2 Exp-Golomb
+  frequency tables with freq-opt allocation, AVG(W, N)
+  predictor in the MED gradient branch; footage 32.98% ->
+  31.60% of raw, 0.94x -> 0.90x FFV1, pan -3.3%, ball
+  -13.5%, noise unchanged; frame format documented in
+  src/codec13.h). Container v12 was implemented in libzvx
+  0.19.0-0.25.0 (v0.20-v0.24 are
   speed-only, byte-identical bitstream: v0.20 per-thread
   scratch-arena reuse, present-symbol table passes,
   in-place rANS renorm emit; v0.21 fused tile histogram,
@@ -180,6 +188,27 @@ Each frame starts with a 12-byte header:
 | payload_len | u32 |
 | reserved | u16 (0) |
 
+- Video payload (v13, container version 13): as v12 (below),
+  except the payload flags gain bit 2 (entropy mode), the
+  frequency-table freq fields are order-2 Exp-Golomb, the
+  intra predictor is AVG(W, N) in the MED gradient branch,
+  and in the new entropy mode each transform carries four
+  pooled table sets (flag 1746 binary contexts, magnitude
+  234 contexts capped at 8 with escape, sign 336 binary
+  contexts, tail 12 contexts) and each coded tile carries
+  four length-prefixed interleaved 4-state rANS sub-streams
+  (flag/magnitude/sign/tail). Full format in src/codec13.h.
+  Always 8-bit RGB; HDR and alpha still use v3.
+- Video payload (v12, container version 12): as v11, except
+  each coded tile's rANS stream is interleaved 4-state
+  (symbol i on lane i mod 4, 16-byte lane-state header).
+  Full format in src/codec12.h.
+- Video payload (v11, container version 11): frame-pooled
+  frequency tables per colour transform (tiles carry no
+  tables), per-frame 60/234-context scheme choice, four
+  per-tile colour transforms. Full format in src/codec11.h.
+- Video payload (v10, container version 10): as v9, with
+  the 60-context model and mode-shift bias (§4.1/§4.2).
 - Video payload (v9, container version 9): as v8, except the
   motion data of predicted frames is bit-packed. After the
   9-byte payload header: mode bits (1 bit per 16x16 block,
@@ -300,7 +329,13 @@ Pipeline per tile: **predict → residual → entropy-code**.
   exact (on the synthetic ball clip GAP cost +42% entropy vs
   MED, while on real footage it was only ~1.4% better). A
   per-pixel MED/GAP selection by local activity was also tried
-  and did not beat plain MED on synthetic clips.
+  and did not beat plain MED on synthetic clips. Since v0.26
+  (container v13) the gradient branch (c strictly between a
+  and b) predicts AVG(a, b) = (a + b + 1) / 2 instead of
+  a + b - c, in both entropy modes: exact costing on the
+  bench clips measured footage -0.35% and pan/ball exactly
+  neutral (the branch rarely fires there), and the mode
+  decision / transform gate still cost with MED residuals.
 - **Inter prediction:** block-based motion compensation, 16x16
   blocks, integer search range ±32 pixels (diamond search) plus
   half-pel refinement (bilinear interpolation). The first frame
@@ -352,7 +387,7 @@ Pipeline per tile: **predict → residual → entropy-code**.
   with the inter predictor defined as the transform of the RGB
   motion-compensated pixel (half-pel averaging in RGB first).
 
-### 4.2 Entropy coding (implemented in v0.3, extended in v0.4, v0.8, v0.11, v0.12, v0.13, v0.16)
+### 4.2 Entropy coding (implemented in v0.3, extended in v0.4, v0.8, v0.11, v0.12, v0.13, v0.16, v0.26)
 
 - Residuals are zigzag-mapped to unsigned values 0..2*(2^bit_depth
   - 1) (0..510 at 8-bit, 0..131070 at 16-bit) and coded with
@@ -439,6 +474,36 @@ Pipeline per tile: **predict → residual → entropy-code**.
   previous-symbol classes, direction splits, finer bands and
   W/N-residual-zero splits were measured on the same
   residuals and all lost to table overhead.
+- **Entropy-mode choice (v0.26, container v13):** each frame
+  is exact-costed under two entropy structures and the
+  cheaper is written (payload flags bit 2; ties go to the
+  old structure). Old: the v12 60/234-context zigzag-symbol
+  structure. New: each residual is split into a zero flag
+  (1746 binary contexts: the 234-context base split by
+  W-residual-zero x N-residual-zero x (W == NW) on
+  low/mid-activity intra, unsplit on high-activity intra
+  and inter), a magnitude |r| capped at 8 with escape (234
+  contexts), a tail |r| - 8 on escape (12 band x channel
+  contexts), and a sign coded only for nonzero residuals
+  (336 binary contexts). Each symbol type is its own
+  interleaved 4-state rANS sub-stream per tile; binary
+  flag/sign steps are specialised (no 4096-entry slot table
+  per binary context). Exact costing includes every table
+  byte and stream overhead actually written (16 bytes/tile
+  old, 80 new), so smooth content — where the new tables
+  would dominate (+118% pan / +287% ball if forced) — keeps
+  the old structure automatically. Measured: footage -3.9%
+  from the structure, pan/ball protected by the choice.
+  Frequency-table freq fields become order-2 Exp-Golomb
+  (order-0 of (freq-1) >> 2, then the low 2 bits) and the
+  frequency allocation is min(normalize, freq-opt) per
+  context, freq-opt hill-climbing boundary-snap and unit
+  swaps on cross-entropy plus table bits (exact candidate
+  search for binary contexts): pan -3.3% and ball -13.5%
+  in total with the choice keeping them on the old
+  structure. Decode of new-mode frames costs ~2.1 rANS
+  steps per symbol on footage (flag always, magnitude+sign
+  on nonzero, tail on escape).
 - **Raw fallback:** if the coded form is larger than the raw pixels,
   the tile is stored raw instead. A tile therefore never grows
   beyond raw size + 9 bytes. Pure noise hits this fallback. A tile
@@ -749,9 +814,24 @@ u32 tile_w, u32 tile_h, u8 tile_flags, then pixel data
     to v0.24 on the bench clips, demo, HDR/alpha and
     odd-geometry cases; sizes unchanged (32.98% of raw,
     0.94x FFV1). Done (libzvx 0.25.0).
-26. **v0.26** — Next incremental release; scope set by the next
-    cycle run (candidates: planar+SSE2 residuals, further
-    size; §9 open questions).
+26. **v0.26** — Per-frame entropy-mode choice (old 60/234
+    structure vs flag/magnitude/sign/tail split with 1746
+    binary flag contexts), order-2 Exp-Golomb frequency
+    tables with freq-opt allocation, AVG(W, N) predictor in
+    the MED gradient branch, SSE2 entropy costing in the
+    mode decision / transform gate, container v13 (frame
+    format in src/codec13.h). Footage 32.98% -> 31.60% of
+    raw (-4.2%; 0.90x FFV1), pan -3.3%, ball -13.5%, noise
+    unchanged. The size win costs speed: interleaved A/B
+    vs v0.25, median of 5, footage encode +54% single-thread
+    / +48% default threads, decode +37% / +31% (the new
+    structure is ~2.1 rANS steps per symbol and the encoder
+    exact-costs both modes every frame); pan/ball decode
+    ~unchanged (old mode). Done (libzvx 0.26.0).
+27. **v0.27** — Next incremental release; scope set by the next
+    cycle run (candidates: encode/decode speed recovery for
+    the v13 entropy structure, planar+SSE2 residuals;
+    §9 open questions).
 
 ## 9. Open questions [?]
 
