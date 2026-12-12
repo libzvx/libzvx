@@ -1,6 +1,6 @@
 # ZVX — Zero-loss Video eXtended
 
-## Specification v0.24 (DRAFT)
+## Specification v0.25 (DRAFT)
 
 - **Format name:** ZVX — *Zero-loss Video eXtended*
 - **File extension:** `.zvx`
@@ -8,7 +8,7 @@
 - **Magic bytes:** `ZVX1` (`0x5A 0x56 0x58 0x31`) at offset 0
 - **License:** MIT (see LICENSE)
 - **Status:** DRAFT — open questions marked with [?]. Container v12
-  is implemented in libzvx 0.19.0-0.24.0 (v0.20-v0.24 are
+  is implemented in libzvx 0.19.0-0.25.0 (v0.20-v0.24 are
   speed-only, byte-identical bitstream: v0.20 per-thread
   scratch-arena reuse, present-symbol table passes,
   in-place rANS renorm emit; v0.21 fused tile histogram,
@@ -27,7 +27,12 @@
   mode-mix folding, SSE2 diagonal half-pel row fill in
   the mode decision, aligned mode-decision entry —
   single-thread encode -2% footage in interleaved A/B
-  vs v0.23, decode unchanged) (interleaved
+  vs v0.23, decode unchanged; v0.25 is a byte-identical
+  undefined-behaviour cleanup — unsigned zigzag in the
+  legacy codecs (codec.c-codec10.c; codec11/12 were already
+  safe), well-defined unzigzag everywhere, full test suite
+  clean under ASan/UBSan, no size or speed change)
+  (interleaved
   4-state rANS
   per tile — symbol i on lane i mod 4, one shared renorm
   byte stream, 16-byte lane-state header; footage decode
@@ -728,7 +733,23 @@ u32 tile_w, u32 tile_h, u8 tile_flags, then pixel data
     folding, parallel tframe transform / histogram
     pooling (thread-creation cost on this VM).
     Done (libzvx 0.24.0).
-25. **v0.25** — Next incremental release; scope set by the next
+25. **v0.25** — Undefined-behaviour cleanup, bitstream
+    unchanged (byte-identical output to v0.24, container
+    stays v12). The legacy codecs' zigzag mapping shifted
+    negative residuals left (`(r << 1) ^ (r >> 31)` on a
+    signed `r`), which is undefined behaviour and which
+    UBSan flagged in codec.c/codec3.c during the test
+    suite; codec.c-codec10.c now use the unsigned
+    branchless form codec12 already had, and unzigzag in
+    every codec converts via memcpy instead of an
+    implementation-defined uint32-to-int cast. No other
+    ASan/UBSan findings in the full test suite (which
+    failed 3/5 under the sanitizers before this change
+    and passes 5/5 after). Output verified byte-identical
+    to v0.24 on the bench clips, demo, HDR/alpha and
+    odd-geometry cases; sizes unchanged (32.98% of raw,
+    0.94x FFV1). Done (libzvx 0.25.0).
+26. **v0.26** — Next incremental release; scope set by the next
     cycle run (candidates: planar+SSE2 residuals, further
     size; §9 open questions).
 

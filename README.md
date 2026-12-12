@@ -11,7 +11,7 @@ decodes faster.
 
 | | |
 |---|---|
-| **Version** | v0.24 (container v12) |
+| **Version** | v0.25 (container v12) |
 | **Extension / magic** | `.zvx` / `ZVX1` |
 | **Implementation** | C11, no dependencies |
 | **License** | MIT |
@@ -129,10 +129,12 @@ ideas that were measured and rejected, is in [SPEC.md](SPEC.md).
 
 ZVX is developed in small, measured, incremental releases
 (v0.2, v0.3, …), each one benchmarked against FFV1 and lossless
-x264rgb before it ships. Current state: **v0.24** — smaller than
+x264rgb before it ships. Current state: **v0.25** — smaller than
 FFV1 on real footage, still slower; closing the speed gap is the
-active work. Known limitations: audio is PCM only, and playback
-is via the command-line tools (no player/ffmpeg integration yet).
+active work. (v0.25 is a byte-identical UB cleanup: unsigned
+zigzag in the legacy codecs, test suite ASan/UBSan-clean.)
+Known limitations: audio is PCM only, and playback is via the
+command-line tools (no player/ffmpeg integration yet).
 
 ## Repository layout
 

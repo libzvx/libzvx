@@ -558,7 +558,13 @@ static uint32_t zigzag(int r)
 
 static int unzigzag(uint32_t z)
 {
-    return (int)((z >> 1) ^ (uint32_t)(-(int)(z & 1u)));
+    /* Via memcpy: converting a uint32_t above INT_MAX to int
+     * is implementation-defined; this is exact for every z
+     * and compiles to the same xor as the old cast form. */
+    uint32_t v = (z >> 1) ^ (0u - (z & 1u));
+    int32_t r;
+    memcpy(&r, &v, sizeof r);
+    return r;
 }
 
 /* The reversible YCoCg-R transform: shared definitions in

@@ -1,5 +1,6 @@
-/* zvx.c - libzvx implementation (v0.24: v12 bitstream unchanged from
- * v0.19-v0.23, faster encode; interleaved 4-state
+/* zvx.c - libzvx implementation (v0.25: v12 bitstream unchanged from
+ * v0.19-v0.24, byte-identical UB cleanup in the legacy
+ * codecs; interleaved 4-state
  * rANS tile streams on top of frame-pooled tables, 60/234-
  * context scheme choice and four per-tile colour transforms,
  * container v12).

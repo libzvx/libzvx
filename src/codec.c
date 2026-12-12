@@ -36,12 +36,18 @@ static int med_predict(int a, int b, int c)
 /* Zigzag-map a signed residual in [-255, 255] to [0, 510]. */
 static uint32_t zigzag(int r)
 {
-    return (uint32_t)((r << 1) ^ (r >> 31));
+    return ((uint32_t)r << 1) ^ (r < 0 ? 0xffffffffu : 0u);
 }
 
 static int unzigzag(uint32_t z)
 {
-    return (int)((z >> 1) ^ (uint32_t)(-(int)(z & 1u)));
+    /* Via memcpy: converting a uint32_t above INT_MAX to int
+     * is implementation-defined; this is exact for every z
+     * and compiles to the same xor as the old cast form. */
+    uint32_t v = (z >> 1) ^ (0u - (z & 1u));
+    int32_t r;
+    memcpy(&r, &v, sizeof r);
+    return r;
 }
 
 /* ------------------------------------------------------------------ */
