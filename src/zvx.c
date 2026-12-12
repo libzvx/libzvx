@@ -151,6 +151,7 @@ struct zvx_encoder {
     int have_prev;
     uint16_t *prev_planes[4]; /* previous frame, planar (v3) */
     int have_prev_planes;
+    zvx_codec13_ent_state ent_state; /* v0.27 mode hint */
 };
 
 struct zvx_decoder {
@@ -228,6 +229,7 @@ zvx_encoder *zvx_encoder_create(const zvx_video_info *video,
     if (enc == NULL)
         return NULL;
     enc->video = *video;
+    enc->ent_state.mode = -1;
     if (audio != NULL) {
         if (audio->sample_rate == 0 || audio->channels == 0 ||
             (audio->bits_per_sample != 16 &&
@@ -389,12 +391,12 @@ static int encode_frame_v13(zvx_encoder *enc, const zvx_frame *frame,
     packed = pack_frame(frame, w, h);
     if (packed == NULL)
         return ZVX_ERR_IO;
-    got = zvx_codec13_encode_frame(packed,
+    got = zvx_codec13_encode_frame_hint(packed,
                                   keyframe ? NULL
                                            : (enc->have_prev ? enc->prev
                                                              : NULL),
                                   keyframe || !enc->have_prev, w, h,
-                                  out, out_cap);
+                                  out, out_cap, &enc->ent_state);
     if (got == 0) {
         free(packed);
         return ZVX_ERR_BUFFER;

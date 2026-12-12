@@ -48,6 +48,7 @@
 #if defined(__SSE2__)
 #include <emmintrin.h>
 #endif
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -2137,8 +2138,15 @@ static ZVX_ALWAYS_INLINE uint32_t motion_search(const uint8_t *cur, const uint8_
  * same order, into the same caller-zeroed table -- only the
  * re-read of the packed symbols (4 bytes per symbol) and
  * the extra loop are gone. */
-/* Templated on (dom == DOM_RGB) and (counts != NULL) (v0.22)
- * so the per-pixel dom/counts branches fold away; the four
+/* Templated on (dom == DOM_RGB) and HIST (v0.22; v0.27
+ * prototype: HIST is a bitmask -- 1 = full old-mode counts,
+ * 2 = full new-mode emit (aux + newcounts), 4 = sampled
+ * (1/16) histogram of the other mode for the hint check;
+ * 0 = packed symbols only, 3 = both full (exact costing),
+ * 5 = old full + new sampled, 6 = new full + old sampled).
+ * Sampled symbols are those with (index & 15) == 15 in tile
+ * raster order.
+ * The templating folds the per-pixel dom/hist branches away; the four
  * instantiations run identical arithmetic in identical order
  * -- only branch removal and the pointer/run tracking below
  * differ from the v0.21 loop:
@@ -2207,7 +2215,7 @@ static inline void new_mode_emit(uint32_t sym, uint32_t ctx234,
     }
 }
 
-#define TILE_RESIDUALS_IMPL(NAME, IS_RGB, WITH_COUNTS, MODE)                   \
+#define TILE_RESIDUALS_IMPL(NAME, IS_RGB, HIST, MODE)                   \
     static void ZVX_ALIGNED64 NAME(const uint8_t *rgb, const uint8_t *ref,     \
                      const int16_t *tcur, int dom,                             \
                      const uint8_t *modes, const int16_t *mvs,                 \
@@ -2227,11 +2235,13 @@ static inline void new_mode_emit(uint32_t sym, uint32_t ctx234,
         mode_shift_state ms;                                                   \
         mc_row_cache mc_cache;                                                 \
         (void)dom;                                                             \
-        if (!WITH_COUNTS) {                                                    \
-            (void)counts;                                                      \
-            (void)aux;                                                         \
-            (void)newcounts;                                                   \
-        }                                                                      \
+        if (!(HIST & 1) && HIST != 6)                                  \
+            (void)counts;                                              \
+        if (!(HIST & 2)) {                                             \
+            (void)aux;                                                 \
+            if (HIST != 5)                                             \
+                (void)newcounts;                                       \
+        }                                                              \
         lo3[0] = 0;                                                            \
         lo3[1] = lo3[2] = IS_RGB ? 0 : -255;                                   \
         if (MODE != 2)                                                         \
@@ -2312,27 +2322,35 @@ static inline void new_mode_emit(uint32_t sym, uint32_t ctx234,
                             (((act > 32) * 3 + ch) * 2 +                       \
                              prev_nz);                                         \
                         *pp++ = sym | (ctx << 16);                             \
-                        if (WITH_COUNTS) {                                     \
-                            int mn2 = nb0 < nb1 ? nb0 : nb1;                   \
-                            int mx2 = nb0 < nb1 ? nb1 : nb0;                   \
-                            int auxbase =                                      \
-                                gap_ctx(act) |                                 \
-                                (((nb2 < mx2) * (1 + (nb2 > mn2)))             \
-                                 << 2) |                                       \
-                                ((nb1 < nb2) << 4) |                           \
-                                ((nb2 < nb0) << 5) |                           \
-                                ((nb0 == nb2) << 6) |                          \
-                                ((act > 32) << 7);                             \
-                            counts[(ctx << 10) | sym]++;                       \
-                            new_mode_emit(                                     \
-                                sym, ctx, auxbase, ch, 1, prev_nz,             \
-                                lx > 0 &&                                      \
-                                    (pp[-4] & 0xffffu) == 0,                   \
-                                ly > 0 &&                                      \
-                                    (pp[-1 - (ptrdiff_t)tw * 3] &              \
-                                     0xffffu) == 0,                            \
-                                ap, newcounts);                                \
-                            ap++;                                              \
+                        if (HIST) {                                            \
+                            int sampled = (HIST & 4) &&                        \
+                                (((size_t)(pp - packed) & 15) == 0);           \
+                            if ((HIST & 1) || (HIST == 6 && sampled))           \
+                                counts[(ctx << 10) | sym]++;                   \
+                            if ((HIST & 2) || (HIST == 5 && sampled)) {        \
+                                int mn2 = nb0 < nb1 ? nb0 : nb1;               \
+                                int mx2 = nb0 < nb1 ? nb1 : nb0;               \
+                                int auxbase =                                  \
+                                    gap_ctx(act) |                             \
+                                    (((nb2 < mx2) * (1 + (nb2 > mn2)))         \
+                                     << 2) |                                   \
+                                    ((nb1 < nb2) << 4) |                       \
+                                    ((nb2 < nb0) << 5) |                       \
+                                    ((nb0 == nb2) << 6) |                      \
+                                    ((act > 32) << 7);                         \
+                                uint32_t dummy_aux;                            \
+                                new_mode_emit(                                 \
+                                    sym, ctx, auxbase, ch, 1, prev_nz,         \
+                                    lx > 0 &&                                  \
+                                        (pp[-4] & 0xffffu) == 0,               \
+                                    ly > 0 &&                                  \
+                                        (pp[-1 - (ptrdiff_t)tw * 3] &          \
+                                         0xffffu) == 0,                        \
+                                    (HIST & 2) ? ap : &dummy_aux,              \
+                                    newcounts);                                \
+                                if (HIST & 2)                                  \
+                                    ap++;                                      \
+                            }                                                  \
                         }                                                      \
                         prev_nz = sym != 0;                                    \
                     }                                                          \
@@ -2375,18 +2393,26 @@ static inline void new_mode_emit(uint32_t sym, uint32_t ctx234,
                                        prev_nz *                               \
                                            ctxstep3[ch]);                      \
                         *pp++ = sym | (ctx << 16);                             \
-                        if (WITH_COUNTS) {                                     \
-                            counts[(ctx << 10) | sym]++;                       \
-                            new_mode_emit(                                     \
-                                sym, ctx, auxbase3[ch], ch, 0,                 \
-                                prev_nz,                                       \
-                                lx > 0 &&                                      \
-                                    (pp[-4] & 0xffffu) == 0,                   \
-                                ly > 0 &&                                      \
-                                    (pp[-1 - (ptrdiff_t)tw * 3] &              \
-                                     0xffffu) == 0,                            \
-                                ap, newcounts);                                \
-                            ap++;                                              \
+                        if (HIST) {                                            \
+                            int sampled = (HIST & 4) &&                        \
+                                (((size_t)(pp - packed) & 15) == 0);           \
+                            if ((HIST & 1) || (HIST == 6 && sampled))           \
+                                counts[(ctx << 10) | sym]++;                   \
+                            if ((HIST & 2) || (HIST == 5 && sampled)) {        \
+                                uint32_t dummy_aux;                            \
+                                new_mode_emit(                                 \
+                                    sym, ctx, auxbase3[ch], ch, 0,             \
+                                    prev_nz,                                   \
+                                    lx > 0 &&                                  \
+                                        (pp[-4] & 0xffffu) == 0,               \
+                                    ly > 0 &&                                  \
+                                        (pp[-1 - (ptrdiff_t)tw * 3] &          \
+                                         0xffffu) == 0,                        \
+                                    (HIST & 2) ? ap : &dummy_aux,              \
+                                    newcounts);                                \
+                                if (HIST & 2)                                  \
+                                    ap++;                                      \
+                            }                                                  \
                         }                                                      \
                         prev_nz = sym != 0;                                    \
                         mode_shift_update(&ms, k3[ch], r0);                    \
@@ -2399,18 +2425,23 @@ static inline void new_mode_emit(uint32_t sym, uint32_t ctx234,
         }                                                                      \
     }                                                                          \
 
-TILE_RESIDUALS_IMPL(tile_residuals_rgb_counts, 1, 1, 0)
-TILE_RESIDUALS_IMPL(tile_residuals_rgb_counts_intra, 1, 1, 1)
-TILE_RESIDUALS_IMPL(tile_residuals_rgb_counts_inter, 1, 1, 2)
-TILE_RESIDUALS_IMPL(tile_residuals_rgb, 1, 0, 0)
-TILE_RESIDUALS_IMPL(tile_residuals_rgb_intra, 1, 0, 1)
-TILE_RESIDUALS_IMPL(tile_residuals_rgb_inter, 1, 0, 2)
-TILE_RESIDUALS_IMPL(tile_residuals_dom_counts, 0, 1, 0)
-TILE_RESIDUALS_IMPL(tile_residuals_dom_counts_intra, 0, 1, 1)
-TILE_RESIDUALS_IMPL(tile_residuals_dom_counts_inter, 0, 1, 2)
-TILE_RESIDUALS_IMPL(tile_residuals_dom, 0, 0, 0)
-TILE_RESIDUALS_IMPL(tile_residuals_dom_intra, 0, 0, 1)
-TILE_RESIDUALS_IMPL(tile_residuals_dom_inter, 0, 0, 2)
+#define TILE_RESIDUALS_SET(BASE, IS_RGB, HIST)                         \
+    TILE_RESIDUALS_IMPL(BASE, IS_RGB, HIST, 0)                         \
+    TILE_RESIDUALS_IMPL(BASE##_intra, IS_RGB, HIST, 1)                 \
+    TILE_RESIDUALS_IMPL(BASE##_inter, IS_RGB, HIST, 2)
+TILE_RESIDUALS_SET(tile_residuals_rgb_counts, 1, 3)
+TILE_RESIDUALS_SET(tile_residuals_rgb_old, 1, 1)
+TILE_RESIDUALS_SET(tile_residuals_rgb_new, 1, 2)
+TILE_RESIDUALS_SET(tile_residuals_rgb_oldchk, 1, 5)
+TILE_RESIDUALS_SET(tile_residuals_rgb_newchk, 1, 6)
+TILE_RESIDUALS_SET(tile_residuals_rgb, 1, 0)
+TILE_RESIDUALS_SET(tile_residuals_dom_counts, 0, 3)
+TILE_RESIDUALS_SET(tile_residuals_dom_old, 0, 1)
+TILE_RESIDUALS_SET(tile_residuals_dom_new, 0, 2)
+TILE_RESIDUALS_SET(tile_residuals_dom_oldchk, 0, 5)
+TILE_RESIDUALS_SET(tile_residuals_dom_newchk, 0, 6)
+TILE_RESIDUALS_SET(tile_residuals_dom, 0, 0)
+#undef TILE_RESIDUALS_SET
 
 #undef TILE_RESIDUALS_IMPL
 
@@ -2450,7 +2481,7 @@ static void tile_residuals(const uint8_t *rgb, const uint8_t *ref,
                            uint32_t tw, uint32_t th,
                            uint32_t *packed, uint32_t *counts,
                            uint32_t *aux, uint32_t *newcounts,
-                           int mode)
+                           int mode, int hist)
 {
 #define TR_CALL(BASE)                                                  \
     do {                                                               \
@@ -2464,15 +2495,24 @@ static void tile_residuals(const uint8_t *rgb, const uint8_t *ref,
             BASE(rgb, ref, tcur, dom, modes, mvs, w, h, tx0, ty0,      \
                  tw, th, packed, counts, aux, newcounts);                              \
     } while (0)
-    if (counts != NULL) {
-        if (dom == DOM_RGB)
-            TR_CALL(tile_residuals_rgb_counts);
-        else
-            TR_CALL(tile_residuals_dom_counts);
-    } else if (dom == DOM_RGB) {
-        TR_CALL(tile_residuals_rgb);
+    if (dom == DOM_RGB) {
+        switch (hist) {
+        case 3: TR_CALL(tile_residuals_rgb_counts); break;
+        case 1: TR_CALL(tile_residuals_rgb_old); break;
+        case 2: TR_CALL(tile_residuals_rgb_new); break;
+        case 5: TR_CALL(tile_residuals_rgb_oldchk); break;
+        case 6: TR_CALL(tile_residuals_rgb_newchk); break;
+        default: TR_CALL(tile_residuals_rgb); break;
+        }
     } else {
-        TR_CALL(tile_residuals_dom);
+        switch (hist) {
+        case 3: TR_CALL(tile_residuals_dom_counts); break;
+        case 1: TR_CALL(tile_residuals_dom_old); break;
+        case 2: TR_CALL(tile_residuals_dom_new); break;
+        case 5: TR_CALL(tile_residuals_dom_oldchk); break;
+        case 6: TR_CALL(tile_residuals_dom_newchk); break;
+        default: TR_CALL(tile_residuals_dom); break;
+        }
     }
 #undef TR_CALL
 }
@@ -3086,6 +3126,8 @@ typedef struct {
     uint64_t qent_new;      /* tile cross-entropy, new mode */
     int raw_old;            /* raw fallback under old mode */
     int raw_new;            /* raw fallback under new mode */
+    int want;               /* v0.27: -1 both, 0 old, 1 new */
+    int hist;               /* v0.27: TILE_RESIDUALS HIST */
 } tile_enc_job;
 
 /* Phase A: transform gate + winner residuals. The gate
@@ -3146,10 +3188,12 @@ static void tile_phase_a(void *arg)
          * residual pass. Small tiles keep the old shape: the
          * counts slot is overlaid by candidate 1's packed
          * symbols, so the winner is histogrammed below. */
-        memset(job->counts, 0,
-               (size_t)ZVX_NCTX234 * 1024 * sizeof(uint32_t));
-        memset(job->newcounts, 0,
-               (size_t)NC_TOTAL * sizeof(uint32_t));
+        if (job->hist & 1 || job->hist == 6)
+            memset(job->counts, 0,
+                   (size_t)ZVX_NCTX234 * 1024 * sizeof(uint32_t));
+        if (job->hist & 2 || job->hist == 5)
+            memset(job->newcounts, 0,
+                   (size_t)NC_TOTAL * sizeof(uint32_t));
     }
     for (k = 0; k < ncand; k++) {
         int dom = top[k];
@@ -3165,7 +3209,7 @@ static void tile_phase_a(void *arg)
                        ncand == 1 ? job->counts : NULL,
                        ncand == 1 ? job->aux : NULL,
                        ncand == 1 ? job->newcounts : NULL,
-                       tile_mode);
+                       tile_mode, ncand == 1 ? job->hist : 0);
         if (ncand == 2) {
             /* Histogram straight into the 60 contexts (through
              * the map) for the exact cost: the 60 table is a
@@ -3202,16 +3246,18 @@ static void tile_phase_a(void *arg)
             transform_tile_dom(job->rgb, job->w, job->tx0,
                                job->ty0, job->tw, job->th, dom,
                                tcur);
-        memset(job->counts, 0,
-               (size_t)ZVX_NCTX234 * 1024 * sizeof(uint32_t));
-        memset(job->newcounts, 0,
-               (size_t)NC_TOTAL * sizeof(uint32_t));
+        if (job->hist & 1 || job->hist == 6)
+            memset(job->counts, 0,
+                   (size_t)ZVX_NCTX234 * 1024 * sizeof(uint32_t));
+        if (job->hist & 2 || job->hist == 5)
+            memset(job->newcounts, 0,
+                   (size_t)NC_TOTAL * sizeof(uint32_t));
         tile_residuals(job->rgb, job->ref,
                        dom != DOM_RGB ? tcur : NULL, dom,
                        job->modes, job->mvs, job->w, job->h,
                        job->tx0, job->ty0, job->tw, job->th,
                        job->packed, job->counts, job->aux,
-                       job->newcounts, tile_mode);
+                       job->newcounts, tile_mode, job->hist);
     }
     job->failed = 0;
 }
@@ -3240,7 +3286,7 @@ static void tile_qent(void *arg)
         int c, s2;
         const uint32_t *nc = job->newcounts;
         const uint32_t *pf = job->pfc_new;
-        for (c = 0; c < ZVX_NCTX234; c++) {
+        for (c = 0; job->want != 1 && c < ZVX_NCTX234; c++) {
             const uint32_t *cc = job->counts + ((size_t)c << 10);
             const uint32_t *pfc =
                 job->packed_fc +
@@ -3261,11 +3307,12 @@ static void tile_qent(void *arg)
         /* New mode: flag/sign counts and fc share stride 2;
          * mag counts stride 9 vs fc stride 16; tail counts
          * stride 511 vs fc stride 512. */
-        for (i = 0; i < (size_t)ZVX_NCTX_FLAG * 2; i++)
+        for (i = 0; job->want != 0 &&
+                    i < (size_t)ZVX_NCTX_FLAG * 2; i++)
             if (nc[NC_FLAG_OFF + i])
                 qn += (uint64_t)nc[NC_FLAG_OFF + i] *
                       job->bits[pf[PFC_FLAG_OFF + i] & 0x1fffu];
-        for (c = 0; c < ZVX_NCTX234; c++)
+        for (c = 0; job->want != 0 && c < ZVX_NCTX234; c++)
             for (s2 = 0; s2 < ZVX_MAG_SYMS; s2++) {
                 uint32_t cnt =
                     nc[NC_MAG_OFF + (size_t)c * ZVX_MAG_SYMS + s2];
@@ -3274,11 +3321,12 @@ static void tile_qent(void *arg)
                           job->bits[pf[PFC_MAG_OFF + c * 16 + s2] &
                                     0x1fffu];
             }
-        for (i = 0; i < (size_t)ZVX_NCTX_SIGN * 2; i++)
+        for (i = 0; job->want != 0 &&
+                    i < (size_t)ZVX_NCTX_SIGN * 2; i++)
             if (nc[NC_SIGN_OFF + i])
                 qn += (uint64_t)nc[NC_SIGN_OFF + i] *
                       job->bits[pf[PFC_SIGN_OFF + i] & 0x1fffu];
-        for (c = 0; c < ZVX_NCTX_TAIL; c++)
+        for (c = 0; job->want != 0 && c < ZVX_NCTX_TAIL; c++)
             for (s2 = 0; s2 < ZVX_TAIL_SYMS; s2++) {
                 uint32_t cnt =
                     nc[NC_TAIL_OFF + (size_t)c * ZVX_TAIL_SYMS + s2];
@@ -3295,12 +3343,15 @@ static void tile_qent(void *arg)
             uint32_t ctx = pk >> 16;
             uint32_t aux = job->aux[i];
             uint32_t ctxo = job->scheme ? ctx : job->ctxmap[ctx];
-            qo += job->bits[job->packed_fc[(ctxo << 10) | sym] &
-                            0x1fffu];
+            if (job->want != 1)
+                qo += job->bits[job->packed_fc[(ctxo << 10) |
+                                               sym] &
+                                0x1fffu];
+            if (job->want != 0)
             qn += job->bits[pf[PFC_FLAG_OFF +
                                (aux & 0x7ffu) * 2 + (sym != 0)] &
                             0x1fffu];
-            if (sym != 0) {
+            if (job->want != 0 && sym != 0) {
                 uint32_t mag = (sym + 1) >> 1;
                 qn += job->bits[pf[PFC_MAG_OFF + ctx * 16 +
                                    (mag < ZVX_MAG_CAP
@@ -3622,6 +3673,9 @@ typedef struct {
     const uint16_t *bin_f0[ZVX_NDOM];   /* flag+sign f0 (new) */
     const uint16_t *tail_stab[ZVX_NDOM];
     const uint32_t *tail_fc[ZVX_NDOM];
+    const uint8_t *mag_coarse[ZVX_NDOM];  /* 234x256 (new) */
+    const uint32_t *mag_fc_c[ZVX_NDOM];   /* 234x16 (new) */
+    const uint16_t *tail_coarse[ZVX_NDOM]; /* 12x1024 (new) */
     int16_t *trec; /* arena slot, tw*th*3 int16 (v0.20);
                     * NULL over the arena cap / on arena OOM,
                     * then the tile mallocs its own */
@@ -4069,8 +4123,11 @@ typedef struct {
                           ((auxbase >> 4) & 1) * 2 +                   \
                           ((auxbase >> 5) & 1);                        \
             slot = mag_st[mlane] & (ZVX_RANS_PROB_SIZE - 1);           \
-            msym = mag_stab[(size_t)ctx * ZVX_RANS_PROB_SIZE + slot];  \
-            pfc = mag_fc[((size_t)ctx << 10) + msym];                  \
+            msym = mag_coarse[((size_t)ctx << 8) + (slot >> 4)];       \
+            if (msym == 0xffu)                                         \
+                msym = mag_stab[(size_t)ctx * ZVX_RANS_PROB_SIZE +     \
+                                slot];                                 \
+            pfc = mag_fc[((size_t)ctx << 4) + msym];                   \
             f = pfc & 0x1fffu;                                         \
             if (f == 0 || msym == 0)                                   \
                 return -1;                                             \
@@ -4085,9 +4142,12 @@ typedef struct {
             if (msym == ZVX_MAG_CAP) {                                 \
                 int tctx = band * 3 + CH;                              \
                 slot = tail_st[tlane] & (ZVX_RANS_PROB_SIZE - 1);      \
-                tsym = tail_stab[(size_t)tctx *                        \
-                                     ZVX_RANS_PROB_SIZE +              \
-                                 slot];                                \
+                tsym = tail_coarse[((size_t)tctx << 10) +               \
+                                   (slot >> 2)];                       \
+                if (tsym == 0xffffu)                                   \
+                    tsym = tail_stab[(size_t)tctx *                    \
+                                         ZVX_RANS_PROB_SIZE +          \
+                                     slot];                            \
                 pfc = tail_fc[(size_t)tctx * 512 + tsym];              \
                 f = pfc & 0x1fffu;                                     \
                 if (f == 0)                                            \
@@ -4149,6 +4209,7 @@ typedef struct {
         tile_job *job, const uint16_t *bin_f0,                         \
         const uint16_t *mag_stab, const uint32_t *mag_fc,              \
         const uint16_t *tail_stab, const uint32_t *tail_fc,            \
+        const uint8_t *mag_coarse, const uint16_t *tail_coarse,        \
         int16_t *trec, rans_stream4 streams[4])                        \
     {                                                                  \
         uint32_t tw = job->tw, th = job->th, lx, ly;                   \
@@ -4372,6 +4433,7 @@ DECODE_NEW_LOOP(decode_new_sparse_rdiff, 3, 3)
 typedef int (*decode_new_fn)(tile_job *, const uint16_t *,
                              const uint16_t *, const uint32_t *,
                              const uint16_t *, const uint32_t *,
+                             const uint8_t *, const uint16_t *,
                              int16_t *, rans_stream4[4]);
 static const decode_new_fn decode_new_table[4][4] = {
     { decode_new_mixed_rgb, decode_new_intra_rgb,
@@ -4456,7 +4518,10 @@ static void ZVX_DECODE_ATTR decode_tile_job(void *arg)
         if (job->ent_mode &&
             (job->bin_f0[dom] == NULL ||
              job->tail_stab[dom] == NULL ||
-             job->tail_fc[dom] == NULL))
+             job->tail_fc[dom] == NULL ||
+             job->mag_coarse[dom] == NULL ||
+             job->mag_fc_c[dom] == NULL ||
+             job->tail_coarse[dom] == NULL))
             return;
         if (job->ent_mode) {
             size_t pos2 = 9;
@@ -4549,9 +4614,10 @@ static void ZVX_DECODE_ATTR decode_tile_job(void *arg)
             }
             if (job->ent_mode)
                 rc = decode_new_table[dom][tile_mode](
-                    job, job->bin_f0[dom], stab, fc,
-                    job->tail_stab[dom], job->tail_fc[dom], trec,
-                    streams);
+                    job, job->bin_f0[dom], stab, job->mag_fc_c[dom],
+                    job->tail_stab[dom], job->tail_fc[dom],
+                    job->mag_coarse[dom], job->tail_coarse[dom],
+                    trec, streams);
             else
                 rc = decode_coded_table[job->scheme ? 1 : 0][dom]
                                        [tile_mode](
@@ -4681,6 +4747,8 @@ typedef struct {
     int dom;
     int scheme60_ok;
     int failed;
+    int want;               /* v0.27: -1 both, 0 old, 1 new */
+    int check;              /* v0.27: sampled other mode */
     const uint32_t *pool;
     const uint32_t *pool_new;
     uint32_t *counts60;
@@ -4689,6 +4757,8 @@ typedef struct {
     uint16_t *freq_new;
     uint64_t cost234, cost60;
     uint64_t table234, table60, table_new;
+    uint64_t qent_old_sample; /* check: sampled old qent */
+    uint64_t qent_new_sample; /* check: sampled new qent */
 } cost_job;
 
 static void cost_dom_job(void *arg)
@@ -4706,39 +4776,70 @@ static void cost_dom_job(void *arg)
     int si;
 
     job->failed = 1;
-    if (job->scheme60_ok)
-        /* Zeroed here; the 234 costing accumulates the
-         * derived 60 counts into it (v0.21). */
-        memset(job->counts60, 0,
-               (size_t)ZVX_NCTX60 * 1024 * sizeof(uint32_t));
-    c = exact_cost_counts(job->pool, ZVX_NCTX234,
-                          dom_nsyms(job->dom), 1024, cost_bits,
-                          job->freq,
-                          job->scheme60_ok ? job->counts60 : NULL,
-                          ctxmap234, NULL, &job->table234);
-    if (c == UINT64_MAX)
-        return;
-    job->cost234 = c;
-    if (job->scheme60_ok) {
-        c = exact_cost_counts(job->counts60, ZVX_NCTX60,
-                              dom_nsyms(job->dom), 1024,
-                              cost_bits, job->freq60, NULL, NULL,
-                              NULL, &job->table60);
+    job->cost234 = job->cost60 = 0;
+    job->table234 = job->table60 = job->table_new = 0;
+    job->qent_old_sample = job->qent_new_sample = 0;
+    if (job->want != 1 || job->check) {
+        /* Old mode full (want != 1) or sampled (check with
+         * want == 1: pool holds the 1/16 sampled counts and
+         * only the qent is kept, scaled by the caller). */
+        int sampled = job->want == 1;
+        uint64_t q234 = 0, q60 = 0;
+        if (job->scheme60_ok)
+            /* Zeroed here; the 234 costing accumulates the
+             * derived 60 counts into it (v0.21). */
+            memset(job->counts60, 0,
+                   (size_t)ZVX_NCTX60 * 1024 * sizeof(uint32_t));
+        c = exact_cost_counts(job->pool, ZVX_NCTX234,
+                              dom_nsyms(job->dom), 1024, cost_bits,
+                              sampled ? NULL : job->freq,
+                              job->scheme60_ok ? job->counts60
+                                               : NULL,
+                              ctxmap234,
+                              sampled ? &q234 : NULL,
+                              &job->table234);
         if (c == UINT64_MAX)
             return;
-        job->cost60 = c;
+        job->cost234 = c;
+        if (job->scheme60_ok) {
+            c = exact_cost_counts(job->counts60, ZVX_NCTX60,
+                                  dom_nsyms(job->dom), 1024,
+                                  cost_bits,
+                                  sampled ? NULL : job->freq60,
+                                  NULL, NULL,
+                                  sampled ? &q60 : NULL,
+                                  &job->table60);
+            if (c == UINT64_MAX)
+                return;
+            job->cost60 = c;
+        }
+        if (sampled) {
+            /* Scaled estimate numerator (qent*16 + table,
+             * both in COST_SCALE-bit units), best scheme.
+             * The sampled table bytes replace the previous
+             * frame's table size, which is stale across a
+             * scene change (footage tables vs pan tables
+             * differ by ~50x). */
+            uint64_t e234 = q234 * 16 + job->table234;
+            uint64_t e60 = q60 * 16 + job->table60;
+            job->qent_old_sample =
+                job->scheme60_ok && e60 < e234 ? e60 : e234;
+        }
     }
-    job->table_new = 0;
-    for (si = 0; si < 4; si++) {
-        uint64_t tab = 0;
-        c = exact_cost_counts(job->pool_new + sets[si].off,
-                              sets[si].nctx, sets[si].nsyms,
-                              sets[si].nsyms, cost_bits,
-                              job->freq_new + sets[si].off, NULL,
-                              NULL, NULL, &tab);
-        if (c == UINT64_MAX)
-            return;
-        job->table_new += tab;
+    if (job->want != 0 || job->check) {
+        int sampled = job->want == 0;
+        for (si = 0; si < 4; si++) {
+            uint64_t tab = 0, q = 0;
+            c = exact_cost_counts(
+                job->pool_new + sets[si].off, sets[si].nctx,
+                sets[si].nsyms, sets[si].nsyms, cost_bits,
+                sampled ? NULL : job->freq_new + sets[si].off,
+                NULL, NULL, sampled ? &q : NULL, &tab);
+            if (c == UINT64_MAX)
+                return;
+            job->table_new += tab;
+            job->qent_new_sample += q * 16 + tab;
+        }
     }
     job->failed = 0;
 }
@@ -4751,6 +4852,7 @@ static void cost_dom_job(void *arg)
 typedef struct {
     int dom;
     int scheme;
+    int want;               /* v0.27: -1 both, 0 old, 1 new */
     const uint16_t *freq_used;
     const uint16_t *freq_new;
     uint32_t *packed_fc;
@@ -4773,7 +4875,7 @@ static void pack_dom_job(void *arg)
     int nctx = job->scheme ? ZVX_NCTX234 : ZVX_NCTX60;
     int c, s2, si;
 
-    for (c = 0; c < nctx; c++) {
+    for (c = 0; job->want != 1 && c < nctx; c++) {
         const uint16_t *frow =
             job->freq_used + (size_t)c * dom_nsyms(job->dom);
         uint32_t *pfc = job->packed_fc + ((size_t)c << 10);
@@ -4786,7 +4888,7 @@ static void pack_dom_job(void *arg)
             }
         }
     }
-    for (si = 0; si < 4; si++) {
+    for (si = 0; job->want != 0 && si < 4; si++) {
         for (c = 0; c < sets[si].nctx; c++) {
             const uint16_t *frow = job->freq_new +
                                    sets[si].foff +
@@ -5085,9 +5187,15 @@ typedef struct {
     /* New-mode decode tables (v13): bin_f0 holds the flag
      * (1746) then sign (336) symbol-0 frequencies (0xffff =
      * empty context); tail_stab/tail_fc are the 12 tail
-     * contexts. The mag tables reuse stab/fc (234 contexts). */
+     * contexts. The mag tables reuse stab/fc (234 contexts);
+     * mag_coarse/mag_fc_c/tail_coarse are the compact
+     * decode tables built from them per frame (coarse
+     * bucket symbol maps + stride-16 mag fc; the full
+     * stab rows are only the ambiguous-bucket fallback). */
     scratch_buf bin_f0[ZVX_NDOM], tail_stab[ZVX_NDOM],
         tail_fc[ZVX_NDOM];
+    scratch_buf mag_coarse[ZVX_NDOM], mag_fc_c[ZVX_NDOM],
+        tail_coarse[ZVX_NDOM];
 } dec_arena;
 
 static void enc_arena_free(enc_arena *a)
@@ -5130,6 +5238,9 @@ static void dec_arena_free(dec_arena *a)
         free(a->bin_f0[dom].p);
         free(a->tail_stab[dom].p);
         free(a->tail_fc[dom].p);
+        free(a->mag_coarse[dom].p);
+        free(a->mag_fc_c[dom].p);
+        free(a->tail_coarse[dom].p);
     }
 }
 
@@ -5232,9 +5343,48 @@ static void tables_init(void)
                               8);
 }
 
-size_t zvx_codec13_encode_frame(const uint8_t *rgb, const uint8_t *ref,
-                               int keyframe, uint32_t w, uint32_t h,
-                               uint8_t *out, size_t out_cap)
+/* Entropy-mode policy (v0.27, ZVX_ENT_POLICY): check16
+ * (default) reuses the previous exact frame's winner on
+ * non-keyframes, histogramming/costing only that mode, plus
+ * a 1/16-sampled histogram of the other mode whose scaled
+ * estimate triggers an exact redo of the frame when it
+ * comes within ZVX_ENT_CHECK_PCT percent (default 2) of the
+ * hinted mode's exact total, plus an exact backstop every
+ * 16 frames. exact exact-costs both modes every frame as
+ * in v0.26; hint/hint8/hint16/check are the measured
+ * variants kept for comparison. Keyframes and the first
+ * frame always exact-cost. */
+enum {
+    ENT_POL_EXACT, ENT_POL_HINT, ENT_POL_HINT8, ENT_POL_HINT16,
+    ENT_POL_CHECK, ENT_POL_CHECK16
+};
+
+static int ent_policy(void)
+{
+    const char *e = getenv("ZVX_ENT_POLICY");
+    if (e == NULL)
+        return ENT_POL_CHECK16;
+    if (strcmp(e, "exact") == 0)
+        return ENT_POL_EXACT;
+    if (strcmp(e, "hint") == 0)
+        return ENT_POL_HINT;
+    if (strcmp(e, "hint8") == 0)
+        return ENT_POL_HINT8;
+    if (strcmp(e, "hint16") == 0)
+        return ENT_POL_HINT16;
+    if (strcmp(e, "check") == 0)
+        return ENT_POL_CHECK;
+    if (strcmp(e, "check16") == 0)
+        return ENT_POL_CHECK16;
+    return ENT_POL_CHECK16;
+}
+
+size_t zvx_codec13_encode_frame_hint(const uint8_t *rgb,
+                                     const uint8_t *ref,
+                                     int keyframe, uint32_t w,
+                                     uint32_t h, uint8_t *out,
+                                     size_t out_cap,
+                                     zvx_codec13_ent_state *state)
 {
     int predicted, scheme = 0, dom, ent_mode = 0;
     uint32_t bw, bh, nblocks;
@@ -5255,6 +5405,7 @@ size_t zvx_codec13_encode_frame(const uint8_t *rgb, const uint8_t *ref,
     uint64_t table_new[ZVX_NDOM] = { 0, 0, 0, 0 };
     int present[ZVX_NDOM] = { 0, 0, 0, 0 };
     size_t result = 0;
+    int want = -1, check = 0, policy = ent_policy();
     enc_arena local_arena;
     enc_arena *arena;
     int arena_cached = 0;
@@ -5278,6 +5429,15 @@ size_t zvx_codec13_encode_frame(const uint8_t *rgb, const uint8_t *ref,
     pthread_once(&tables_once, tables_init);
 
     predicted = (!keyframe && ref != NULL);
+    if (policy != ENT_POL_EXACT && state != NULL &&
+             state->mode >= 0 && keyframe == 0 &&
+             (policy == ENT_POL_HINT || policy == ENT_POL_CHECK ||
+              state->since_exact + 1 <
+                  (policy == ENT_POL_HINT8 ? 8 : 16))) {
+        want = state->mode;
+        check = policy == ENT_POL_CHECK ||
+                policy == ENT_POL_CHECK16;
+    }
     bw = (w + BLOCK_SIZE - 1) / BLOCK_SIZE;
     bh = (h + BLOCK_SIZE - 1) / BLOCK_SIZE;
     nblocks = bw * bh;
@@ -5416,36 +5576,51 @@ size_t zvx_codec13_encode_frame(const uint8_t *rgb, const uint8_t *ref,
             }
         }
     }
+    for (;;) {
+    int hist = want < 0 ? 3
+               : want == 0 ? (check ? 5 : 1)
+                           : (check ? 6 : 2);
+    uint64_t qent_sample = 0;
+    for (t = 0; t < ntiles; t++) {
+        jobs[t].want = want;
+        jobs[t].hist = hist;
+    }
     parallel_jobs(jobs, sizeof(tile_enc_job), ntiles, tile_phase_a);
     for (t = 0; t < ntiles; t++)
         if (jobs[t].failed)
             goto done;
 
-    /* Pool the tile histograms per transform. */
+    /* Pool the tile histograms per transform (only the
+     * modes being costed: the hinted mode in full, plus the
+     * sampled other mode under check). */
     for (t = 0; t < ntiles; t++) {
         int d = jobs[t].dom;
         size_t i, total = (size_t)ZVX_NCTX234 * 1024;
-        if (pool[d] == NULL) {
-            pool[d] = (uint32_t *)scratch_get(
-                &arena->pool[d], total * sizeof(uint32_t));
-            if (pool[d] == NULL)
-                goto done;
-            memset(pool[d], 0, total * sizeof(uint32_t));
+        if (!present[d]) {
             present[d] = 1;
+            if (want != 1 || check) {
+                pool[d] = (uint32_t *)scratch_get(
+                    &arena->pool[d], total * sizeof(uint32_t));
+                if (pool[d] == NULL)
+                    goto done;
+                memset(pool[d], 0, total * sizeof(uint32_t));
+            }
+            if (want != 0 || check) {
+                pool_new[d] = (uint32_t *)scratch_get(
+                    &arena->pool_new[d],
+                    (size_t)NC_TOTAL * sizeof(uint32_t));
+                if (pool_new[d] == NULL)
+                    goto done;
+                memset(pool_new[d], 0,
+                       (size_t)NC_TOTAL * sizeof(uint32_t));
+            }
         }
-        for (i = 0; i < total; i++)
-            pool[d][i] += jobs[t].counts[i];
-        if (pool_new[d] == NULL) {
-            pool_new[d] = (uint32_t *)scratch_get(
-                &arena->pool_new[d],
-                (size_t)NC_TOTAL * sizeof(uint32_t));
-            if (pool_new[d] == NULL)
-                goto done;
-            memset(pool_new[d], 0,
-                   (size_t)NC_TOTAL * sizeof(uint32_t));
-        }
-        for (i = 0; i < (size_t)NC_TOTAL; i++)
-            pool_new[d][i] += jobs[t].newcounts[i];
+        if (want != 1 || check)
+            for (i = 0; i < total; i++)
+                pool[d][i] += jobs[t].counts[i];
+        if (want != 0 || check)
+            for (i = 0; i < (size_t)NC_TOTAL; i++)
+                pool_new[d][i] += jobs[t].newcounts[i];
     }
 
     /* Exact pooled costing per transform, in parallel
@@ -5469,30 +5644,39 @@ size_t zvx_codec13_encode_frame(const uint8_t *rgb, const uint8_t *ref,
         for (dom = 0; dom < ZVX_NDOM; dom++) {
             if (!present[dom])
                 continue;
-            freq[dom] = (uint16_t *)scratch_get(
-                &arena->freq[dom],
-                (size_t)ZVX_NCTX234 * dom_nsyms(dom) *
-                    sizeof(uint16_t));
-            freq_new[dom] = (uint16_t *)scratch_get(
-                &arena->freq_new[dom],
-                (size_t)NC_TOTAL * sizeof(uint16_t));
-            if (freq[dom] == NULL || freq_new[dom] == NULL)
-                goto done;
-            if (scheme60_ok) {
-                freq60[dom] = (uint16_t *)scratch_get(
-                    &arena->freq60[dom],
-                    (size_t)ZVX_NCTX60 * dom_nsyms(dom) *
+            if (want != 1) {
+                freq[dom] = (uint16_t *)scratch_get(
+                    &arena->freq[dom],
+                    (size_t)ZVX_NCTX234 * dom_nsyms(dom) *
                         sizeof(uint16_t));
+                if (freq[dom] == NULL)
+                    goto done;
+            }
+            if (want != 0) {
+                freq_new[dom] = (uint16_t *)scratch_get(
+                    &arena->freq_new[dom],
+                    (size_t)NC_TOTAL * sizeof(uint16_t));
+                if (freq_new[dom] == NULL)
+                    goto done;
+            }
+            if (scheme60_ok && (want != 1 || check)) {
+                if (want != 1)
+                    freq60[dom] = (uint16_t *)scratch_get(
+                        &arena->freq60[dom],
+                        (size_t)ZVX_NCTX60 * dom_nsyms(dom) *
+                            sizeof(uint16_t));
                 cjobs[njobs].counts60 =
                     (uint32_t *)scratch_get(
                         &arena->counts60[dom],
                         (size_t)ZVX_NCTX60 * 1024 *
                             sizeof(uint32_t));
-                if (freq60[dom] == NULL ||
+                if ((want != 1 && freq60[dom] == NULL) ||
                     cjobs[njobs].counts60 == NULL)
                     scheme60_ok = 0;
             }
             cjobs[njobs].dom = dom;
+            cjobs[njobs].want = want;
+            cjobs[njobs].check = check;
             cjobs[njobs].pool = pool[dom];
             cjobs[njobs].pool_new = pool_new[dom];
             cjobs[njobs].freq = freq[dom];
@@ -5517,6 +5701,9 @@ size_t zvx_codec13_encode_frame(const uint8_t *rgb, const uint8_t *ref,
             table234[cjobs[ji].dom] = cjobs[ji].table234;
             table60[cjobs[ji].dom] = cjobs[ji].table60;
             table_new[cjobs[ji].dom] = cjobs[ji].table_new;
+            qent_sample += want == 0
+                               ? cjobs[ji].qent_new_sample
+                               : cjobs[ji].qent_old_sample;
         }
         scheme = (!scheme60_ok || cost234 < cost60) ? 1 : 0;
         for (dom = 0; dom < ZVX_NDOM; dom++)
@@ -5532,16 +5719,23 @@ size_t zvx_codec13_encode_frame(const uint8_t *rgb, const uint8_t *ref,
             if (!present[dom])
                 continue;
             freq_used[dom] = scheme ? freq[dom] : freq60[dom];
-            packed_fc[dom] = (uint32_t *)scratch_get(
-                &arena->pfc[dom],
-                (size_t)nctx * 1024 * sizeof(uint32_t));
-            pfc_new[dom] = (uint32_t *)scratch_get(
-                &arena->pfc_new[dom],
-                (size_t)PFC_TOTAL * sizeof(uint32_t));
-            if (packed_fc[dom] == NULL || pfc_new[dom] == NULL)
-                goto done;
+            if (want != 1) {
+                packed_fc[dom] = (uint32_t *)scratch_get(
+                    &arena->pfc[dom],
+                    (size_t)nctx * 1024 * sizeof(uint32_t));
+                if (packed_fc[dom] == NULL)
+                    goto done;
+            }
+            if (want != 0) {
+                pfc_new[dom] = (uint32_t *)scratch_get(
+                    &arena->pfc_new[dom],
+                    (size_t)PFC_TOTAL * sizeof(uint32_t));
+                if (pfc_new[dom] == NULL)
+                    goto done;
+            }
             pjobs[njobs].dom = dom;
             pjobs[njobs].scheme = scheme;
+            pjobs[njobs].want = want;
             pjobs[njobs].freq_used = freq_used[dom];
             pjobs[njobs].freq_new = freq_new[dom];
             pjobs[njobs].packed_fc = packed_fc[dom];
@@ -5590,7 +5784,90 @@ size_t zvx_codec13_encode_frame(const uint8_t *rgb, const uint8_t *ref,
             if (coded_new[dom])
                 total_new += table_new[dom] / (8 * COST_SCALE);
         }
-        ent_mode = total_new < total_old ? 1 : 0;
+        if (want >= 0) {
+            uint64_t total_hint = want ? total_new : total_old;
+            uint64_t est_other = 0;
+            int trigger = 0;
+            ent_mode = want;
+            if (check && state != NULL) {
+                uint64_t raw_total = 0;
+                const char *pe = getenv("ZVX_ENT_CHECK_PCT");
+                long pct = pe ? atol(pe) : 2;
+                if (pct < 0)
+                    pct = 0;
+                if (pct > 50)
+                    pct = 50;
+                for (t = 0; t < ntiles; t++)
+                    raw_total += (uint64_t)jobs[t].tw *
+                                 jobs[t].th * 3;
+                est_other = qent_sample / (8 * COST_SCALE) +
+                    (uint64_t)ntiles *
+                        (want ? TILE_STREAM_OLD : TILE_STREAM_NEW);
+                /* No trigger when the estimate reaches the
+                 * raw size AND the hinted total is already
+                 * at/below raw: the other mode would fall
+                 * back to raw tiles too (noise), so an exact
+                 * redo cannot win anything. But if the
+                 * hinted total exceeds raw (its pooled
+                 * tables dominate on small frames) while the
+                 * other mode would go raw with no tables,
+                 * the redo can win -- trigger then too. */
+                trigger = (est_other < raw_total &&
+                           est_other * 100 <
+                               total_hint *
+                                   (uint64_t)(100 + pct)) ||
+                          (raw_total < total_hint &&
+                           est_other >= raw_total);
+                if (est_other > raw_total)
+                    est_other = raw_total;
+            }
+            if (getenv("ZVX_ENT_LOG") != NULL)
+                fprintf(stderr,
+                        "ent key=%d want=%d check=%d total_old=%llu "
+                        "total_new=%llu est_other=%llu trigger=%d "
+                        "ent=%d scheme=%d\n",
+                        keyframe, want, check,
+                        (unsigned long long)total_old,
+                        (unsigned long long)total_new,
+                        (unsigned long long)est_other, trigger,
+                        ent_mode, scheme);
+            if (trigger) {
+                /* Sampled estimate says the other mode may
+                 * win: redo the frame exact-costing both. */
+                want = -1;
+                check = 0;
+                scheme = 0;
+                for (dom = 0; dom < ZVX_NDOM; dom++) {
+                    present[dom] = 0;
+                    pool[dom] = NULL;
+                    pool_new[dom] = NULL;
+                    table_old[dom] = 0;
+                    table_new[dom] = 0;
+                }
+                continue;
+            }
+        } else {
+            ent_mode = total_new < total_old ? 1 : 0;
+            if (getenv("ZVX_ENT_LOG") != NULL)
+                fprintf(stderr,
+                        "ent key=%d want=-1 check=0 total_old=%llu "
+                        "total_new=%llu est_other=0 trigger=0 "
+                        "ent=%d scheme=%d\n",
+                        keyframe,
+                        (unsigned long long)total_old,
+                        (unsigned long long)total_new, ent_mode,
+                        scheme);
+        }
+    }
+    break;
+    } /* redo loop */
+    if (state != NULL) {
+        if (want < 0) {
+            state->mode = ent_mode;
+            state->since_exact = 0;
+        } else {
+            state->since_exact++;
+        }
     }
 
     /* Phase B: rANS encode per tile in the chosen mode. */
@@ -5768,6 +6045,14 @@ done:
     return result;
 }
 
+size_t zvx_codec13_encode_frame(const uint8_t *rgb, const uint8_t *ref,
+                               int keyframe, uint32_t w, uint32_t h,
+                               uint8_t *out, size_t out_cap)
+{
+    return zvx_codec13_encode_frame_hint(rgb, ref, keyframe, w, h,
+                                         out, out_cap, NULL);
+}
+
 int zvx_codec13_decode_frame(const uint8_t *data, size_t len,
                             const uint8_t *ref, uint8_t *rgb,
                             uint32_t w, uint32_t h)
@@ -5784,6 +6069,9 @@ int zvx_codec13_decode_frame(const uint8_t *data, size_t len,
     uint16_t *bin_f0[ZVX_NDOM] = { NULL, NULL, NULL, NULL };
     uint16_t *tail_stab[ZVX_NDOM] = { NULL, NULL, NULL, NULL };
     uint32_t *tail_fc[ZVX_NDOM] = { NULL, NULL, NULL, NULL };
+    uint8_t *mag_coarse[ZVX_NDOM] = { NULL, NULL, NULL, NULL };
+    uint32_t *mag_fc_c[ZVX_NDOM] = { NULL, NULL, NULL, NULL };
+    uint16_t *tail_coarse[ZVX_NDOM] = { NULL, NULL, NULL, NULL };
     size_t ntiles, t = 0;
     uint32_t ty, tx;
     int rc = -1;
@@ -5924,8 +6212,18 @@ int zvx_codec13_decode_frame(const uint8_t *data, size_t len,
                 tail_fc[dom] = (uint32_t *)scratch_get(
                     &arena->tail_fc[dom],
                     (size_t)ZVX_NCTX_TAIL * 512 * sizeof(uint32_t));
+                mag_coarse[dom] = (uint8_t *)scratch_get(
+                    &arena->mag_coarse[dom],
+                    (size_t)ZVX_NCTX234 * 256);
+                mag_fc_c[dom] = (uint32_t *)scratch_get(
+                    &arena->mag_fc_c[dom],
+                    (size_t)ZVX_NCTX234 * 16 * sizeof(uint32_t));
+                tail_coarse[dom] = (uint16_t *)scratch_get(
+                    &arena->tail_coarse[dom],
+                    (size_t)ZVX_NCTX_TAIL * 1024 * sizeof(uint16_t));
                 if (bin_f0[dom] == NULL || tail_stab[dom] == NULL ||
-                    tail_fc[dom] == NULL)
+                    tail_fc[dom] == NULL || mag_coarse[dom] == NULL ||
+                    mag_fc_c[dom] == NULL || tail_coarse[dom] == NULL)
                     goto done;
             }
             stab[dom] = (uint16_t *)scratch_get(
@@ -6040,6 +6338,39 @@ int zvx_codec13_decode_frame(const uint8_t *data, size_t len,
                                    sizeof(uint16_t));
                         fc_c[0] = 0;
                     }
+                    if (ent_mode && si == 1) {
+                        /* Compact mag decode tables: coarse
+                         * 256-bucket symbol map (0xff =
+                         * bucket straddles a boundary, fall
+                         * back to the full stab) + fc at
+                         * stride 16. Same symbols/freqs. */
+                        uint8_t *co = mag_coarse[dom] +
+                                      (size_t)c * 256;
+                        uint32_t *fcc = mag_fc_c[dom] +
+                                        (size_t)c * 16;
+                        int b2;
+                        for (b2 = 0; b2 < 256; b2++) {
+                            uint16_t s0 = stab_c[b2 * 16];
+                            co[b2] = s0 == stab_c[b2 * 16 + 15]
+                                         ? (uint8_t)s0
+                                         : 0xffu;
+                        }
+                        memset(fcc, 0, 16 * sizeof(uint32_t));
+                        memcpy(fcc, fc_c,
+                               ZVX_MAG_SYMS * sizeof(uint32_t));
+                        if (count == 0)
+                            fcc[0] = 0;
+                    } else if (ent_mode && si == 3) {
+                        uint16_t *co = tail_coarse[dom] +
+                                       (size_t)c * 1024;
+                        int b2;
+                        for (b2 = 0; b2 < 1024; b2++) {
+                            uint16_t s0 = stab_c[b2 * 4];
+                            co[b2] = s0 == stab_c[b2 * 4 + 3]
+                                         ? s0
+                                         : 0xffffu;
+                        }
+                    }
                 }
             }
         }
@@ -6107,6 +6438,9 @@ int zvx_codec13_decode_frame(const uint8_t *data, size_t len,
                     jobs[t].bin_f0[dom] = bin_f0[dom];
                     jobs[t].tail_stab[dom] = tail_stab[dom];
                     jobs[t].tail_fc[dom] = tail_fc[dom];
+                    jobs[t].mag_coarse[dom] = mag_coarse[dom];
+                    jobs[t].mag_fc_c[dom] = mag_fc_c[dom];
+                    jobs[t].tail_coarse[dom] = tail_coarse[dom];
                 }
                 jobs[t].result = -1;
                 pos += tlen;

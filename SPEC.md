@@ -1,6 +1,6 @@
 # ZVX — Zero-loss Video eXtended
 
-## Specification v0.26 (DRAFT)
+## Specification v0.27 (DRAFT)
 
 - **Format name:** ZVX — *Zero-loss Video eXtended*
 - **File extension:** `.zvx`
@@ -8,8 +8,11 @@
 - **Magic bytes:** `ZVX1` (`0x5A 0x56 0x58 0x31`) at offset 0
 - **License:** MIT (see LICENSE)
 - **Status:** DRAFT — open questions marked with [?]. Container v13
-  is implemented in libzvx 0.26.0 (per-frame entropy-mode
-  choice between the v12 60/234-context structure and a
+  is implemented in libzvx 0.27.0 (bitstream unchanged
+  from 0.26.0; encoder adds a previous-frame hint for the
+  per-frame entropy-mode choice, decoder uses compact
+  magnitude/tail tables. The v13 format: per-frame choice
+  between the v12 60/234-context structure and a
   flag/magnitude/sign/tail split, order-2 Exp-Golomb
   frequency tables with freq-opt allocation, AVG(W, N)
   predictor in the MED gradient branch; footage 32.98% ->
@@ -828,9 +831,34 @@ u32 tile_w, u32 tile_h, u8 tile_flags, then pixel data
     structure is ~2.1 rANS steps per symbol and the encoder
     exact-costs both modes every frame); pan/ball decode
     ~unchanged (old mode). Done (libzvx 0.26.0).
-27. **v0.27** — Next incremental release; scope set by the next
-    cycle run (candidates: encode/decode speed recovery for
-    the v13 entropy structure, planar+SSE2 residuals;
+27. **v0.27** — Speed recovery for the v13 entropy
+    structure, bitstream unchanged (container stays v13).
+    Encoder: previous-frame entropy-mode hint — keyframes
+    and the first frame exact-cost both modes; later frames
+    histogram/cost only the previous winner, with a
+    1/16-sampled histogram of the other mode whose scaled
+    estimate triggers an exact redo when within 2% of the
+    hinted total, and an exact backstop every 16 frames
+    (ZVX_ENT_POLICY=exact restores v0.26 behaviour). Mode
+    choice never flipped mid-clip on any bench clip
+    (footage new 30/30, ball/pan/demo old every frame), so
+    sizes are byte-identical to v0.26 on every bench clip
+    and on both measured scene-change clips (the sampled
+    check fires on the transition frame); encode CPU
+    -18-23% on old-mode content (pan/ball/noise/demo),
+    -2-4% on footage (hinting new only skips the old
+    counts/costing; the new mode's own emit remains), so
+    the footage encode gap vs v0.25 is mostly still open.
+    Decoder: compact coarse magnitude/tail lookup tables
+    (234x256 B bucket table + stride-16 fc, 12x1024 tail
+    buckets, full-table fallback) replacing lookups into
+    the 1.9 MB magnitude slot table; footage decode -6%
+    single-thread, -4% at 16 threads, byte-identical.
+    Done (libzvx 0.27.0).
+28. **v0.28** — Next incremental release; scope set by the next
+    cycle run (candidates: Ylift transform + gate redesign
+    (~-0.5% footage, measured in v0.26 scouting), further
+    new-mode emit/rANS speed, planar+SSE2 residuals;
     §9 open questions).
 
 ## 9. Open questions [?]

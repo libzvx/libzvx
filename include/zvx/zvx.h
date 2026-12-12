@@ -11,7 +11,7 @@ extern "C" {
 #endif
 
 #define ZVX_VERSION_MAJOR 0
-#define ZVX_VERSION_MINOR 26
+#define ZVX_VERSION_MINOR 27
 #define ZVX_VERSION_PATCH 0
 
 /* Magic bytes at the start of every .zvx file: "ZVX1" */
@@ -78,11 +78,12 @@ typedef struct {
 typedef struct zvx_encoder zvx_encoder;
 typedef struct zvx_decoder zvx_decoder;
 
-/* Library version as "0.26.0". */
+/* Library version as "0.27.0". */
 const char *zvx_version_string(void);
 
-/* --- Encoder (v0.26: container v13 -- per-frame
- * entropy-mode choice, order-2 frequency tables with
+/* --- Encoder (v0.27: container v13 -- per-frame
+ * entropy-mode choice with previous-frame hint, order-2
+ * frequency tables with
  * freq-opt allocation, AVG gradient-branch predictor;
  * interleaved 4-state rANS on top of the v0.18
  * frame-pooled tables and four per-tile colour
@@ -114,7 +115,7 @@ int zvx_encode_keyframe(zvx_encoder *enc, const zvx_frame *frame,
 zvx_decoder *zvx_decoder_create(void);
 void zvx_decoder_destroy(zvx_decoder *dec);
 /* Container version of the files this decoder reads: 13
- * (current, v0.26 8-bit RGB), 12 (v0.19-v0.25 files), 11
+ * (current, v0.26/v0.27 8-bit RGB), 12 (v0.19-v0.25 files), 11
  * (v0.18 files), 10
  * (v0.16/v0.17 files), 9
  * (v0.15 files), 8 (v0.13/v0.14 files), 7 (v0.12 files), 6

@@ -1,11 +1,16 @@
-/* codec13.h - v13 frame codec (ZVX v0.26): the v12 frame
- * codec (frame-pooled rANS frequency tables, per-tile
- * choice among four reversible colour transforms,
- * interleaved 4-state rANS tile streams) with a per-frame
- * entropy-mode choice, order-2 Exp-Golomb frequency-table
- * coding with freq-opt allocation, and an AVG(W, N) intra
- * predictor in the MED gradient branch. Measured in
- * hidden_files/v026-size (exact costing) and v026-speed.
+/* codec13.h - v13 frame codec (ZVX v0.26, speed recovery
+ * in v0.27): the v12 frame codec (frame-pooled rANS
+ * frequency tables, per-tile choice among four reversible
+ * colour transforms, interleaved 4-state rANS tile
+ * streams) with a per-frame entropy-mode choice, order-2
+ * Exp-Golomb frequency-table coding with freq-opt
+ * allocation, and an AVG(W, N) intra predictor in the MED
+ * gradient branch. v0.27 keeps the bitstream and adds a
+ * previous-frame mode hint in the encoder (exact costing
+ * on keyframes/first frame, sampled check + 16-frame
+ * backstop after) and compact magnitude/tail decode
+ * tables. Measured in hidden_files/v026-size (exact
+ * costing), v026-speed and v027-enc/v027-dec.
  *
  * Container v13 frame payload (all integers little-endian):
  *
@@ -135,6 +140,31 @@
 size_t zvx_codec13_encode_frame(const uint8_t *rgb, const uint8_t *ref,
                                int keyframe, uint32_t w, uint32_t h,
                                uint8_t *out, size_t out_cap);
+
+/* Previous-frame entropy-mode hint state (v0.27). mode is
+ * the entropy mode (0 old, 1 new) chosen by the last
+ * exact-costed frame, or -1 when no exact frame has run yet;
+ * since_exact counts frames since that exact frame. The
+ * caller owns one state per encoder stream and
+ * mode=-1-initialises it. With a state, non-keyframes may
+ * skip histogramming and costing the non-hinted mode
+ * (policy via ZVX_ENT_POLICY, default check16: hint +
+ * 1/16-sampled other-mode check + exact backstop every 16
+ * frames; exact restores v0.26 behaviour); keyframes and
+ * the first frame always exact-cost. Output is a valid v13
+ * frame either way and does not depend on the thread
+ * count. */
+typedef struct {
+    int mode;
+    int since_exact;
+} zvx_codec13_ent_state;
+
+size_t zvx_codec13_encode_frame_hint(const uint8_t *rgb,
+                                     const uint8_t *ref,
+                                     int keyframe, uint32_t w,
+                                     uint32_t h, uint8_t *out,
+                                     size_t out_cap,
+                                     zvx_codec13_ent_state *state);
 
 /* Worst-case coded size of one v13 frame: the v12 bound
  * (frame header + mask, mode/MV allowance, pooled-table
