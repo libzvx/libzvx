@@ -1,4 +1,4 @@
-/* test_roundtrip.c - bit-exact round-trip tests for the v0.26 codec.
+/* test_roundtrip.c - bit-exact round-trip tests for the v0.28 codec.
  *
  * Encodes synthetic frames with the library, decodes them back and
  * byte-compares against the source. Any single differing pixel is
@@ -6,7 +6,7 @@
  * context-adaptive), intra round-trips, inter (predicted)
  * sequences, keyframe-only mode, error paths, decoding of v0.2
  * (container v1) and v0.3 (container v2) payloads, HDR bit depths
- * (10/12/16-bit), alpha, and container v2..v13 I/O.
+ * (10/12/16-bit), alpha, and container v2..v14 I/O.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -615,9 +615,9 @@ static void test_inter_sequence(void)
         CHECK(0, "inter sequence setup");
         return;
     }
-    /* The 8-bit frames below are v13 payloads; the decoder must be
+    /* The 8-bit frames below are v14 payloads; the decoder must be
      * told (in real use the version comes from the file header). */
-    zvx_decoder_set_container_version(dec, 13);
+    zvx_decoder_set_container_version(dec, 14);
     r = (uint16_t *)malloc(n * sizeof(uint16_t));
     g = (uint16_t *)malloc(n * sizeof(uint16_t));
     b = (uint16_t *)malloc(n * sizeof(uint16_t));
@@ -729,7 +729,7 @@ static void test_predicted_without_ref(void)
     vi.transfer = ZVX_TRANSFER_SDR;
     enc = zvx_encoder_create(&vi, NULL);
     dec = zvx_decoder_create();
-    zvx_decoder_set_container_version(dec, 13);
+    zvx_decoder_set_container_version(dec, 14);
     r = (uint16_t *)malloc(n * sizeof(uint16_t));
     g = (uint16_t *)malloc(n * sizeof(uint16_t));
     b = (uint16_t *)malloc(n * sizeof(uint16_t));
@@ -865,6 +865,7 @@ out:
 #include "codec11.h"
 #include "codec12.h"
 #include "codec13.h"
+#include "codec14.h"
 
 /* Gradient scaled to the bit depth, shifted by `shift` pixels. */
 static void fill_gradient_depth(uint16_t *r, uint16_t *g, uint16_t *b,
@@ -3884,6 +3885,413 @@ static void test_codec13_frames(void)
     free(prev);
 }
 
+static size_t codec14_roundtrip(const uint8_t *packed,
+                                const uint8_t *ref,
+                                int keyframe, uint32_t w, uint32_t h,
+                                uint8_t *decoded, const char *name)
+{
+    size_t max_coded = zvx_codec14_max_size(w, h);
+    uint8_t *coded = (uint8_t *)malloc(max_coded);
+    size_t len = 0;
+    int rc;
+    char buf[128];
+
+    if (coded == NULL) {
+        CHECK(0, name);
+        return 0;
+    }
+    len = zvx_codec14_encode_frame(packed, ref, keyframe, w, h, coded,
+                                   max_coded);
+    snprintf(buf, sizeof(buf), "%s: v14 encode ok", name);
+    CHECK(len > 0, buf);
+    if (len == 0) {
+        free(coded);
+        return 0;
+    }
+    rc = zvx_codec14_decode_frame(coded, len, ref, decoded, w, h);
+    snprintf(buf, sizeof(buf), "%s: v14 decode ok", name);
+    CHECK(rc == 0, buf);
+    snprintf(buf, sizeof(buf), "%s: v14 bit-exact", name);
+    CHECK(rc == 0 &&
+              memcmp(packed, decoded, (size_t)w * h * 3) == 0,
+          buf);
+    free(coded);
+    return len;
+}
+
+/* Content built in the Ylift domain: channel 0 (Y) is a
+ * smooth gradient while u = R-G and v = B-G carry a
+ * high-frequency pattern (multiples of 8, so G = Y-(u+v)/4
+ * is exact). Gdiff's channel 0 inherits the pattern, so
+ * the per-frame policy must pick Ylift (transform 4). */
+static void fill_ylift_content(uint16_t *r, uint16_t *g, uint16_t *b,
+                               uint32_t w, uint32_t h, int f)
+{
+    uint32_t x, y;
+    for (y = 0; y < h; y++) {
+        for (x = 0; x < w; x++) {
+            size_t d = (size_t)y * w + x;
+            int yy = 90 + (int)(x / 4) + (int)(y / 8) + f;
+            int u = ((int)((x * 7 + y * 13 + (uint32_t)f * 3) % 9) -
+                     4) * 8;
+            int v = ((int)((x * 3 + y * 11 + (uint32_t)f * 5) % 9) -
+                     4) * 8;
+            int gg = yy - (u + v) / 4;
+            r[d] = (uint16_t)(gg + u);
+            g[d] = (uint16_t)gg;
+            b[d] = (uint16_t)(gg + v);
+        }
+    }
+}
+
+static void test_codec14_frames(void)
+{
+    const uint32_t w = 320, h = 240;
+    size_t n = (size_t)w * h, raw = n * 3;
+    uint16_t *r, *g, *b;
+    uint8_t *packed, *decoded, *prev;
+    size_t len;
+
+    r = (uint16_t *)malloc(n * sizeof(uint16_t));
+    g = (uint16_t *)malloc(n * sizeof(uint16_t));
+    b = (uint16_t *)malloc(n * sizeof(uint16_t));
+    packed = (uint8_t *)malloc(raw);
+    decoded = (uint8_t *)malloc(raw);
+    prev = (uint8_t *)malloc(raw);
+    CHECK(r != NULL && g != NULL && b != NULL && packed != NULL &&
+              decoded != NULL && prev != NULL,
+          "v14 frames setup");
+    if (r == NULL || g == NULL || b == NULL || packed == NULL ||
+        decoded == NULL || prev == NULL) {
+        free(r);
+        free(g);
+        free(b);
+        free(packed);
+        free(decoded);
+        free(prev);
+        return;
+    }
+
+    /* Ylift content: keyframe + predicted frame round-trip,
+     * and the keyframe's transform mask (byte 9 of a keyframe
+     * payload) must carry bit 4 (Ylift tables) and no
+     * reserved bits. */
+    fill_ylift_content(r, g, b, w, h, 0);
+    pack_rgb8(r, g, b, packed, n);
+    {
+        size_t max_coded = zvx_codec14_max_size(w, h);
+        uint8_t *coded = (uint8_t *)malloc(max_coded);
+        size_t clen = 0;
+        if (coded != NULL)
+            clen = zvx_codec14_encode_frame(packed, NULL, 1, w, h,
+                                            coded, max_coded);
+        CHECK(clen > 9 && (coded[9] & 0x10) != 0,
+              "v14 ylift content sets mask bit 4");
+        CHECK(clen > 9 && (coded[9] & 0xe0) == 0,
+              "v14 mask reserved bits zero");
+        if (clen > 9) {
+            uint8_t saved = coded[9];
+            coded[9] = (uint8_t)(saved | 0x20);
+            CHECK(zvx_codec14_decode_frame(coded, clen, NULL,
+                                           decoded, w, h) != 0,
+                  "v14 mask reserved bit rejected");
+            coded[9] = saved;
+            CHECK(zvx_codec14_decode_frame(coded, clen, NULL,
+                                           decoded, w, h) == 0 &&
+                      memcmp(packed, decoded, raw) == 0,
+                  "v14 restored frame still bit-exact");
+        }
+        free(coded);
+    }
+    memcpy(prev, packed, raw);
+    fill_ylift_content(r, g, b, w, h, 1);
+    pack_rgb8(r, g, b, packed, n);
+    codec14_roundtrip(packed, prev, 0, w, h, decoded,
+                      "v14 ylift predicted 320x240");
+
+    /* Ordinary content still round-trips through v14. */
+    fill_gradient(r, g, b, w, h);
+    pack_rgb8(r, g, b, packed, n);
+    len = codec14_roundtrip(packed, NULL, 1, w, h, decoded,
+                            "v14 gradient 320x240");
+    CHECK(len > 0 && len < raw, "v14 gradient compresses below raw");
+
+    fill_noise(r, g, b, w, h);
+    pack_rgb8(r, g, b, packed, n);
+    len = codec14_roundtrip(packed, NULL, 1, w, h, decoded,
+                            "v14 noise 320x240");
+    CHECK(len > 0 && len <= raw + 64,
+          "v14 noise never exceeds raw + 64 bytes");
+
+    {
+        uint8_t tiny[3 * 3 * 2] = { 10, 20, 30, 40, 50, 60,
+                                    70, 80, 90, 15, 25, 35,
+                                    45, 55, 65, 75, 85, 95 };
+        uint8_t tiny_dec[3 * 3 * 2];
+        codec14_roundtrip(tiny, NULL, 1, 1, 1, tiny_dec, "v14 1x1");
+        codec14_roundtrip(tiny, NULL, 1, 3, 2, tiny_dec, "v14 3x2");
+        codec14_roundtrip(tiny, tiny, 0, 3, 2, tiny_dec,
+                          "v14 3x2 predicted");
+    }
+
+    /* Handcrafted corrupt v14 payloads (1x1 keyframe:
+     * u32 w, u32 h, u8 flags, u8 mask, then tiles as
+     * u32 tile_len + u32 tw + u32 th + u8 tile_flags + body). */
+    {
+        uint8_t buf[64];
+        uint8_t out1[3];
+        size_t pos;
+        int i;
+        /* mask reserved bit 5, nothing after it. */
+        memset(buf, 0, sizeof(buf));
+        buf[0] = 1;
+        buf[4] = 1;
+        buf[9] = 0x20;
+        CHECK(zvx_codec14_decode_frame(buf, 10, NULL, out1, 1, 1) != 0,
+              "v14 mask bit 5 rejected");
+        /* Mask bit 4 (Ylift) with no table bytes following. */
+        buf[9] = 0x10;
+        CHECK(zvx_codec14_decode_frame(buf, 10, NULL, out1, 1, 1) != 0,
+              "v14 mask bit 4 without tables rejected");
+        /* Tile-level cases with mask 0 (no tables). */
+        for (i = 0; i < 5; i++) {
+            static const uint8_t bad_flags[5] = {
+                10, /* transform 5 (invalid) */
+                14, /* transform 7 (invalid) */
+                0x10, /* reserved bit 4 */
+                8, /* transform 4 but mask bit clear */
+                0x09 /* raw tile with transform bits set */
+            };
+            static const char *bad_names[5] = {
+                "v14 tile transform 5 rejected",
+                "v14 tile transform 7 rejected",
+                "v14 tile_flags reserved bit rejected",
+                "v14 ylift tile without mask bit rejected",
+                "v14 raw tile with transform bits rejected"
+            };
+            memset(buf, 0, sizeof(buf));
+            buf[0] = 1;
+            buf[4] = 1;
+            buf[9] = 0; /* mask */
+            pos = 10;
+            buf[pos] = 12; /* tile_len = 9 header + 3 body */
+            pos += 4;
+            buf[pos] = 1; /* tw */
+            buf[pos + 4] = 1; /* th */
+            buf[pos + 8] = bad_flags[i];
+            buf[pos + 9] = 200;
+            buf[pos + 10] = 100;
+            buf[pos + 11] = 50;
+            CHECK(zvx_codec14_decode_frame(buf, pos + 12, NULL, out1,
+                                           1, 1) != 0,
+                  bad_names[i]);
+        }
+        /* Sanity: the same handcrafted frame with a raw tile
+         * decodes bit-exact, so the rejections above are the
+         * flags/mask checks and not a broken harness. */
+        memset(buf, 0, sizeof(buf));
+        buf[0] = 1;
+        buf[4] = 1;
+        buf[9] = 0;
+        pos = 10;
+        buf[pos] = 12;
+        pos += 4;
+        buf[pos] = 1;
+        buf[pos + 4] = 1;
+        buf[pos + 8] = 0x01; /* raw */
+        buf[pos + 9] = 200;
+        buf[pos + 10] = 100;
+        buf[pos + 11] = 50;
+        CHECK(zvx_codec14_decode_frame(buf, pos + 12, NULL, out1, 1,
+                                       1) == 0 &&
+                  out1[0] == 200 && out1[1] == 100 && out1[2] == 50,
+              "v14 handcrafted raw tile decodes bit-exact");
+    }
+
+    free(r);
+    free(g);
+    free(b);
+    free(packed);
+    free(decoded);
+    free(prev);
+}
+
+/* Per-frame transform policy (v0.28): on a multi-tile frame
+ * Ylift content must take the forced-Ylift policy (mask
+ * exactly bit 4: every coded tile Ylift, no gate4 table
+ * sets) and smooth RGB gradient content must stay on the
+ * gate4 policy (mask bit 4 clear), both bit-exact. */
+static void test_codec14_tpolicy(void)
+{
+    const uint32_t w = 1024, h = 512;
+    size_t raw = (size_t)w * h * 3;
+    uint8_t *packed = (uint8_t *)malloc(raw);
+    uint8_t *decoded = (uint8_t *)malloc(raw);
+    uint8_t *coded = (uint8_t *)malloc(zvx_codec14_max_size(w, h));
+    uint32_t x, y;
+    size_t len;
+
+    CHECK(packed != NULL && decoded != NULL && coded != NULL,
+          "v14 tpolicy setup");
+    if (packed == NULL || decoded == NULL || coded == NULL) {
+        free(packed);
+        free(decoded);
+        free(coded);
+        return;
+    }
+
+    /* Ylift-domain content (bounded version of
+     * fill_ylift_content for a 1024x512 frame). */
+    for (y = 0; y < h; y++) {
+        for (x = 0; x < w; x++) {
+            size_t d = ((size_t)y * w + x) * 3;
+            int yy = 100 + (int)((x / 4) % 60) +
+                     (int)((y / 8) % 30);
+            int u = ((int)((x * 7 + y * 13) % 9) - 4) * 8;
+            int v = ((int)((x * 3 + y * 11) % 9) - 4) * 8;
+            int gg = yy - (u + v) / 4;
+            packed[d + 0] = (uint8_t)(gg + u);
+            packed[d + 1] = (uint8_t)gg;
+            packed[d + 2] = (uint8_t)(gg + v);
+        }
+    }
+    len = zvx_codec14_encode_frame(packed, NULL, 1, w, h, coded,
+                                   zvx_codec14_max_size(w, h));
+    CHECK(len > 9 && coded[9] == 0x10,
+          "v14 tpolicy ylift content mask is exactly bit 4");
+    CHECK(len > 0 &&
+              zvx_codec14_decode_frame(coded, len, NULL, decoded,
+                                       w, h) == 0 &&
+              memcmp(packed, decoded, raw) == 0,
+          "v14 tpolicy ylift content bit-exact");
+
+    /* Smooth RGB gradient: gate4 policy, no Ylift tables. */
+    for (y = 0; y < h; y++) {
+        for (x = 0; x < w; x++) {
+            size_t d = ((size_t)y * w + x) * 3;
+            packed[d + 0] = (uint8_t)(x * 255 / (w - 1));
+            packed[d + 1] = (uint8_t)((x + y) * 255 / (w + h - 2));
+            packed[d + 2] = (uint8_t)(255 - x * 255 / (w - 1));
+        }
+    }
+    len = zvx_codec14_encode_frame(packed, NULL, 1, w, h, coded,
+                                   zvx_codec14_max_size(w, h));
+    CHECK(len > 9 && (coded[9] & 0x10) == 0,
+          "v14 tpolicy gradient mask bit 4 clear");
+    CHECK(len > 0 &&
+              zvx_codec14_decode_frame(coded, len, NULL, decoded,
+                                       w, h) == 0 &&
+              memcmp(packed, decoded, raw) == 0,
+          "v14 tpolicy gradient bit-exact");
+
+    /* New entropy mode + Ylift: textured content (smooth base
+     * with sparse deterministic perturbation, footage-like
+     * nonzero-residual rate) under forced Ylift must pick the
+     * new entropy mode (flags bit 2) with mask exactly bit 4,
+     * exercising the dom-4 new-mode decode tables in ctest. */
+    for (y = 0; y < h; y++) {
+        for (x = 0; x < w; x++) {
+            size_t d = ((size_t)y * w + x) * 3;
+            uint32_t s = (x * 2654435761u) ^ (y * 40503u);
+            int base = 90 + (int)(x * 60 / w) + (int)(y * 30 / h);
+            int ch;
+            for (ch = 0; ch < 3; ch++) {
+                s = s * 1664525u + 1013904223u;
+                int pert = ((s >> 16) % 4 == 0)
+                               ? (int)((s >> 8) % 17) - 8
+                               : 0;
+                int val = base + ch * 7 + pert;
+                packed[d + ch] =
+                    (uint8_t)(val < 0 ? 0 : val > 255 ? 255 : val);
+            }
+        }
+    }
+    setenv("ZVX_TPOLICY", "ylift", 1);
+    len = zvx_codec14_encode_frame(packed, NULL, 1, w, h, coded,
+                                   zvx_codec14_max_size(w, h));
+    unsetenv("ZVX_TPOLICY");
+    CHECK(len > 9 && (coded[8] & 0x04) != 0 && coded[9] == 0x10,
+          "v14 new entropy mode + ylift flags/mask");
+    CHECK(len > 0 &&
+              zvx_codec14_decode_frame(coded, len, NULL, decoded,
+                                       w, h) == 0 &&
+              memcmp(packed, decoded, raw) == 0,
+          "v14 new entropy mode + ylift bit-exact");
+
+    free(packed);
+    free(decoded);
+    free(coded);
+}
+
+/* Backward compatibility: v0.26/v0.27 (container v13) payloads
+ * still decode through the public decoder. */
+static void test_v13_backward_compat(void)
+{
+    const uint32_t w = 64, h = 48;
+    size_t n = (size_t)w * h, raw = n * 3;
+    uint16_t *r, *g, *b, *dr, *dg, *db;
+    uint8_t *packed, *prev, *coded;
+    size_t max_coded = zvx_codec13_max_size(w, h);
+    zvx_decoder *dec;
+    int f, ok = 1;
+
+    r = (uint16_t *)malloc(n * sizeof(uint16_t));
+    g = (uint16_t *)malloc(n * sizeof(uint16_t));
+    b = (uint16_t *)malloc(n * sizeof(uint16_t));
+    dr = (uint16_t *)malloc(n * sizeof(uint16_t));
+    dg = (uint16_t *)malloc(n * sizeof(uint16_t));
+    db = (uint16_t *)malloc(n * sizeof(uint16_t));
+    packed = (uint8_t *)malloc(raw);
+    prev = (uint8_t *)malloc(raw);
+    coded = (uint8_t *)malloc(max_coded);
+    dec = zvx_decoder_create();
+    CHECK(r != NULL && g != NULL && b != NULL && dr != NULL &&
+              dg != NULL && db != NULL && packed != NULL &&
+              prev != NULL && coded != NULL && dec != NULL,
+          "v13 compat setup");
+    if (r == NULL || g == NULL || b == NULL || dr == NULL ||
+        dg == NULL || db == NULL || packed == NULL || prev == NULL ||
+        coded == NULL || dec == NULL) {
+        ok = 0;
+    } else {
+        zvx_decoder_set_container_version(dec, 13);
+        for (f = 0; f < 4 && ok; f++) {
+            zvx_frame frame;
+            size_t len;
+            fill_moving(r, g, b, w, h, f);
+            pack_rgb8(r, g, b, packed, n);
+            len = zvx_codec13_encode_frame(
+                packed, f == 0 ? NULL : prev, f == 0, w, h, coded,
+                max_coded);
+            memset(&frame, 0, sizeof(frame));
+            frame.width = w;
+            frame.height = h;
+            frame.planes[0] = dr;
+            frame.planes[1] = dg;
+            frame.planes[2] = db;
+            frame.stride[0] = frame.stride[1] = frame.stride[2] = w;
+            if (len == 0 ||
+                zvx_decode_frame(dec, coded, len, &frame) != ZVX_OK ||
+                memcmp(r, dr, n * sizeof(uint16_t)) != 0 ||
+                memcmp(g, dg, n * sizeof(uint16_t)) != 0 ||
+                memcmp(b, db, n * sizeof(uint16_t)) != 0)
+                ok = 0;
+            memcpy(prev, packed, raw);
+        }
+    }
+    CHECK(ok, "v13 payloads decode bit-exact via public decoder");
+    zvx_decoder_destroy(dec);
+    free(r);
+    free(g);
+    free(b);
+    free(dr);
+    free(dg);
+    free(db);
+    free(packed);
+    free(prev);
+    free(coded);
+}
+
 /* Backward compatibility: v0.19-v0.25 (container v12) payloads
  * still decode through the public decoder. */
 static void test_v12_backward_compat(void)
@@ -4437,7 +4845,7 @@ static void test_v7_backward_compat(void)
 }
 
 /* Container round-trip: a 10-bit file is written as version 3, an
- * 8-bit file as version 13; both read back and decode. */
+ * 8-bit file as version 14; both read back and decode. */
 static void test_container_io(void)
 {
     const uint32_t w = 64, h = 48;
@@ -4542,7 +4950,7 @@ static void test_container_io(void)
     free(coded);
     zvx_encoder_destroy(enc);
 
-    /* 8-bit -> container v13. */
+    /* 8-bit -> container v14. */
     vi.bit_depth = 8;
     enc = zvx_encoder_create(&vi, NULL);
     max_coded = zvx_encode_frame_max_size(&vi);
@@ -4565,21 +4973,21 @@ static void test_container_io(void)
         goto out;
     }
     CHECK(zvx_write_header(f, &vi, NULL) == ZVX_OK,
-          "container io: v13 header written");
+          "container io: v14 header written");
     CHECK(zvx_write_frame_header(f, 'V', 0, (uint32_t)out_len) ==
               ZVX_OK,
-          "container io: v13 frame header written");
+          "container io: v14 frame header written");
     CHECK(fwrite(coded, 1, out_len, f) == out_len,
-          "container io: v13 payload written");
+          "container io: v14 payload written");
     rewind(f);
     rc = zvx_read_header_ex(f, &vi2, NULL, &has_audio, &version);
-    CHECK(rc == ZVX_OK && version == 13,
-          "container io: 8-bit file reads back as version 13");
+    CHECK(rc == ZVX_OK && version == 14,
+          "container io: 8-bit file reads back as version 14");
     rc = zvx_read_frame(f, &type, &frame_no, &payload, &payload_len);
     CHECK(rc == ZVX_OK && type == 'V',
-          "container io: v13 frame read back");
+          "container io: v14 frame read back");
     dec = zvx_decoder_create();
-    zvx_decoder_set_container_version(dec, 13);
+    zvx_decoder_set_container_version(dec, 14);
     memset(&frame, 0, sizeof(frame));
     frame.width = w;
     frame.height = h;
@@ -4592,7 +5000,7 @@ static void test_container_io(void)
               memcmp(r, dr, n * sizeof(uint16_t)) == 0 &&
               memcmp(g, dg, n * sizeof(uint16_t)) == 0 &&
               memcmp(b, db, n * sizeof(uint16_t)) == 0,
-          "container io: v13 frame bit-exact");
+          "container io: v14 frame bit-exact");
     zvx_decoder_destroy(dec);
     free(payload);
     fclose(f);
@@ -4647,9 +5055,9 @@ int main(void)
     vi.transfer = ZVX_TRANSFER_SDR;
     enc = zvx_encoder_create(&vi, NULL);
     dec = zvx_decoder_create();
-    /* The 8-bit frames below are v13 payloads; the decoder must be
+    /* The 8-bit frames below are v14 payloads; the decoder must be
      * told (in real use the version comes from the file header). */
-    zvx_decoder_set_container_version(dec, 13);
+    zvx_decoder_set_container_version(dec, 14);
     CHECK(enc != NULL, "encoder context created");
     CHECK(dec != NULL, "decoder context created");
     if (enc == NULL || dec == NULL)
@@ -4785,6 +5193,9 @@ int main(void)
     test_codec11_beats_v10();
     test_codec12_frames();
     test_codec13_frames();
+    test_codec14_frames();
+    test_codec14_tpolicy();
+    test_v13_backward_compat();
     test_v12_backward_compat();
     test_v11_backward_compat();
     test_v10_backward_compat();
