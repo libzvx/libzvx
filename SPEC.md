@@ -1,17 +1,20 @@
 # ZVX — Zero-loss Video eXtended
 
-## Specification v0.27 (DRAFT)
+## Specification v0.28 (DRAFT)
 
 - **Format name:** ZVX — *Zero-loss Video eXtended*
 - **File extension:** `.zvx`
 - **MIME type:** `video/x-zvx` (proposed)
 - **Magic bytes:** `ZVX1` (`0x5A 0x56 0x58 0x31`) at offset 0
 - **License:** MIT (see LICENSE)
-- **Status:** DRAFT — open questions marked with [?]. Container v13
-  is implemented in libzvx 0.27.0 (bitstream unchanged
-  from 0.26.0; encoder adds a previous-frame hint for the
-  per-frame entropy-mode choice, decoder uses compact
-  magnitude/tail tables. The v13 format: per-frame choice
+- **Status:** DRAFT — open questions marked with [?]. Container v14
+  is implemented in libzvx 0.28.0 (adds the Ylift colour
+  transform as transform 4 — tile_flags bits 1..3, mask
+  bit 4 — chosen per frame against the per-tile four-way
+  gate by aggregated sampled gate estimates; footage
+  31.60% -> 31.42% of raw, 0.90x -> 0.89x FFV1, other
+  bench clips unchanged; frame format in src/codec14.h,
+  otherwise identical to v13. The v13 format: per-frame choice
   between the v12 60/234-context structure and a
   flag/magnitude/sign/tail split, order-2 Exp-Golomb
   frequency tables with freq-opt allocation, AVG(W, N)
@@ -855,11 +858,26 @@ u32 tile_w, u32 tile_h, u8 tile_flags, then pixel data
     the 1.9 MB magnitude slot table; footage decode -6%
     single-thread, -4% at 16 threads, byte-identical.
     Done (libzvx 0.27.0).
-28. **v0.28** — Next incremental release; scope set by the next
-    cycle run (candidates: Ylift transform + gate redesign
-    (~-0.5% footage, measured in v0.26 scouting), further
-    new-mode emit/rANS speed, planar+SSE2 residuals;
-    §9 open questions).
+28. **v0.28** — Ylift colour transform (G + floor((R-G+B-G)/4),
+    R-G, B-G), container v14 (transform 4: tile_flags bits
+    1..3, transform-mask bit 4; otherwise identical to v13,
+    frame format in src/codec14.h). A per-tile five-candidate
+    gate measured +0.499% on footage (per-tile picks split
+    across pooled table sets) while forced Ylift measured
+    -0.557%, so the encoder chooses per frame between the
+    v13 per-tile gate4 and forced Ylift from aggregated
+    sampled gate estimates (estimate biased ~0.94% against
+    Ylift on textured content; threshold ratio 1.010 plus an
+    absolute estimate floor so tiny/near-static frames stay
+    on gate4; ZVX_TPOLICY=gate|ylift forces a policy).
+    Footage 31.60% -> 31.42% of raw (0.89x FFV1, 0.56x
+    x264rgb), pan/ball/noise/demo sizes unchanged; a
+    pan->footage scene-change clip flips policy at the cut
+    and beats both fixed policies. Done (libzvx 0.28.0).
+29. **v0.29** — Next incremental release; scope set by the next
+    cycle run (candidates: further new-mode emit/rANS
+    encode speed — footage encode still ~+50% vs v0.25;
+    planar+SSE2 residuals; §9 open questions).
 
 ## 9. Open questions [?]
 

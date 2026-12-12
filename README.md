@@ -11,7 +11,7 @@ decodes faster.
 
 | | |
 |---|---|
-| **Version** | v0.27 (container v13) |
+| **Version** | v0.28 (container v14) |
 | **Extension / magic** | `.zvx` / `ZVX1` |
 | **Implementation** | C11, no dependencies |
 | **License** | MIT |
@@ -38,8 +38,13 @@ decodes faster.
   (with a sampled check of the other mode and an exact
   backstop every 16 frames), so it stops paying to cost
   both structures on every frame.
-- **Per-tile colour-transform selection** — each tile is coded in
-  whichever of RGB, YCoCg-R, Gdiff or Rdiff estimates smallest.
+- **Colour-transform selection** — each tile is coded in
+  whichever of RGB, YCoCg-R, Gdiff or Rdiff estimates smallest,
+  or the whole frame switches to the Ylift transform
+  (G + (R−2G+B)/4, R−G, B−G) when the aggregated gate
+  estimates say it wins — it does on real footage, where a
+  per-tile five-way gate measured worse (split pooled table
+  sets) and forced Ylift measured -0.56%.
 - **Tiled and multithreaded.** Independent 512×512 tiles for
   parallel encode and decode; output is byte-identical at any
   thread count (`ZVX_THREADS`, 1–64).
@@ -62,12 +67,12 @@ shot on 65 mm film). Full method and numbers in
 
 | Clip | ZVX | FFV1 | x264rgb lossless | ZVX enc / dec | FFV1 enc / dec |
 |------|-----|------|------------------|---------------|----------------|
-| footage 1280×720×30 | **31.60%** | 35.23% | 56.59% | 5.21 / 3.71 | 2.10 / 2.22 |
-| pan 1280×720×30 | **0.07%** | 7.60% | 4.57% | 1.73 / 0.90 | — |
-| ball 320×240×60 | **0.35%** | 15.13% | 1.04% | 0.38 / 0.22 | — |
-| noise 320×240×30 | **100.34%** | 110.96% | 100.29% | 0.33 / 0.05 | — |
+| footage 1280×720×30 | **31.42%** | 35.23% | 56.59% | 5.50 / 3.67 | 2.18 / 2.18 |
+| pan 1280×720×30 | **0.07%** | 7.60% | 4.57% | 1.73 / 0.86 | — |
+| ball 320×240×60 | **0.35%** | 15.13% | 1.04% | 0.44 / 0.21 | — |
+| noise 320×240×30 | **100.34%** | 110.96% | 100.29% | 0.36 / 0.08 | — |
 
-On real footage ZVX is **0.90× the size of FFV1** and **0.56×
+On real footage ZVX is **0.89× the size of FFV1** and **0.56×
 lossless x264rgb**. That was not always true: the first honest
 measurement (v0.7) put ZVX at 61.44% of raw, 1.74× FFV1. Every
 release since has been measured against that number, and the
@@ -120,7 +125,7 @@ gcc -std=c11 -O2 -Wall -Wextra -Iinclude -o zvxinfo tools/zvxinfo.c src/*.c -lm 
 
 ### Demo clip
 
-`demo/gradient-ball.zvx` is a 320×240, 30-frame clip (27,528
+`demo/gradient-ball.zvx` is a 320×240, 30-frame clip (23,819
 bytes). Decode and play it:
 
 ```sh
@@ -146,13 +151,13 @@ ideas that were measured and rejected, is in [SPEC.md](SPEC.md).
 
 ZVX is developed in small, measured, incremental releases
 (v0.2, v0.3, …), each one benchmarked against FFV1 and lossless
-x264rgb before it ships. Current state: **v0.27** — smaller than
-FFV1 on real footage (0.90×), still slower; closing the speed
-gap is the active work. (v0.27 is speed recovery for the
-v0.26 entropy structure: previous-frame mode hint with
-sampled check for the encoder, compact magnitude/tail
-decode tables; sizes byte-identical to v0.26, encode
--18-23% on smooth content, footage decode -6%.)
+x264rgb before it ships. Current state: **v0.28** — smaller than
+FFV1 on real footage (0.89×), still slower; closing the speed
+gap is the active work. (v0.28 adds the Ylift colour
+transform, container v14, chosen per frame against the
+per-tile gate by aggregated gate estimates; footage
+31.60% -> 31.42% of raw, pan/ball/noise/demo unchanged.
+v0.27 was speed recovery for the v0.26 entropy structure.)
 Known limitations: audio is PCM only, and playback is via the
 command-line tools (no player/ffmpeg integration yet).
 
