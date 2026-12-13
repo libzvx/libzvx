@@ -1,11 +1,12 @@
-/* zvx.c - libzvx implementation (v0.29: container v15 --
- * neighbour-feature contexts for the new entropy mode and
- * the blended MED gradient-branch predictor, on top of
- * the v14 codec's fifth colour transform (Ylift, chosen
- * by a per-frame policy decision), the per-frame
- * entropy-mode choice, order-2 Exp-Golomb frequency
- * tables with freq-opt allocation, interleaved 4-state
- * rANS tile streams and frame-pooled tables).
+/* zvx.c - libzvx implementation (v0.30: container v16 --
+ * packed table bitstreams, rich new-mode contexts chosen
+ * per frame by exact costing (frame flag bit 3) and the
+ * (3*AVG + (W+N-NW) + 1)/4 + (NE-N)/8 gradient-branch
+ * predictor, on top of the v15 codec's neighbour-feature
+ * contexts, fifth colour transform (Ylift, chosen by a
+ * per-frame policy decision), per-frame entropy-mode
+ * choice, freq-opt allocation, interleaved 4-state rANS
+ * tile streams and frame-pooled tables).
  *
  * The v1 tile codec (MED + Rice) lives in codec.c and is kept for
  * reading v0.2 files. The v2 frame codec (tiles, inter prediction,
@@ -35,7 +36,8 @@
  * v0.19-v0.25 files. The v13 frame codec (v0.26/v0.27
  * files) lives in codec13.c. The v14 frame codec lives in
  * codec14.c and is kept for v0.28 files. The v15 frame
- * codec lives in codec15.c. This file
+ * codec lives in codec15.c and is kept for v0.29 files.
+ * The v16 frame codec lives in codec16.c. This file
  * holds the public API: version, magic
  * check, encoder / decoder contexts, frame encode / decode, and
  * container I/O.
@@ -56,6 +58,7 @@
 #include "codec13.h"
 #include "codec14.h"
 #include "codec15.h"
+#include "codec16.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -155,7 +158,7 @@ struct zvx_encoder {
     int have_prev;
     uint16_t *prev_planes[4]; /* previous frame, planar (v3) */
     int have_prev_planes;
-    zvx_codec15_ent_state ent_state; /* v0.27 mode hint */
+    zvx_codec16_ent_state ent_state; /* v0.27 mode hint */
 };
 
 struct zvx_decoder {
@@ -165,10 +168,10 @@ struct zvx_decoder {
     uint16_t *ref_planes[4]; /* last decoded frame, planar (v3) */
     uint32_t ref_planes_w, ref_planes_h;
     int have_ref_planes;
-    int container_version; /* 1..15, default 15 */
+    int container_version; /* 1..16, default 16 */
 };
 
-/* Container version for a stream: v15 for 8-bit RGB without
+/* Container version for a stream: v16 for 8-bit RGB without
  * alpha (per-frame transform policy + frame-pooled
  * frequency tables + per-frame entropy-mode choice +
  * bit-packed mode/MV section + mode-shift intra bias), v3
@@ -176,7 +179,7 @@ struct zvx_decoder {
  * read, never written. */
 static int container_version_for(const zvx_video_info *video)
 {
-    return (video->bit_depth > 8 || video->has_alpha) ? 3 : 15;
+    return (video->bit_depth > 8 || video->has_alpha) ? 3 : 16;
 }
 
 /* Free a planar reference and null the pointers. */
@@ -277,7 +280,7 @@ void zvx_decoder_set_container_version(zvx_decoder *dec, int version)
 {
     if (dec == NULL)
         return;
-    if (version >= 1 && version <= 15)
+    if (version >= 1 && version <= 16)
         dec->container_version = version;
 }
 
@@ -288,7 +291,7 @@ size_t zvx_encode_frame_max_size(const zvx_video_info *video)
     if (!video_info_valid(video))
         return 0;
     if (video->bit_depth == 8 && !video->has_alpha)
-        return zvx_codec15_max_size(video->width, video->height);
+        return zvx_codec16_max_size(video->width, video->height);
     return zvx_codec3_max_size(video->width, video->height,
                                video->has_alpha);
 }
@@ -332,7 +335,7 @@ static void unpack_frame(const uint8_t *packed, zvx_frame *frame,
     }
 }
 
-static int encode_frame_v15(zvx_encoder *enc, const zvx_frame *frame,
+static int encode_frame_v16(zvx_encoder *enc, const zvx_frame *frame,
                            int keyframe, uint8_t *out, size_t out_cap,
                            size_t *out_len);
 static int encode_frame_v3(zvx_encoder *enc, const zvx_frame *frame,
@@ -366,22 +369,23 @@ static int encode_frame_inner(zvx_encoder *enc, const zvx_frame *frame,
         return ZVX_ERR_BAD_PARAM;
 
     if (enc->video.bit_depth == 8 && !enc->video.has_alpha)
-        return encode_frame_v15(enc, frame, keyframe, out, out_cap,
+        return encode_frame_v16(enc, frame, keyframe, out, out_cap,
                                out_len);
     return encode_frame_v3(enc, frame, keyframe, out, out_cap, out_len);
 }
 
-/* 8-bit RGB, no alpha: v15 codec (per-frame transform
- * policy decision + MED/blended-gradient-branch prediction
- * + frame-pooled
- * frequency tables, per-frame exact-costed choice between
- * the 60/234-context structure and the flag/magnitude/sign/
- * tail structure, interleaved 4-state rANS, entropy mode
- * decision, bit-packed mode/MV section, mode-shift intra
- * bias, codec15.c). The packed-RGB24
+/* 8-bit RGB, no alpha: v16 codec (per-frame transform
+ * policy decision + MED/gradient-branch prediction +
+ * frame-pooled packed-bitstream frequency tables,
+ * per-frame exact-costed choice between the
+ * 60/234-context structure and the flag/magnitude/sign/
+ * tail structure (rich contexts when flag bit 3 is set),
+ * interleaved 4-state rANS, entropy mode decision,
+ * bit-packed mode/MV section, mode-shift intra bias,
+ * codec16.c). The packed-RGB24
  * reference handling is the same as the old v2 path; only the
  * frame codec changed. */
-static int encode_frame_v15(zvx_encoder *enc, const zvx_frame *frame,
+static int encode_frame_v16(zvx_encoder *enc, const zvx_frame *frame,
                            int keyframe, uint8_t *out, size_t out_cap,
                            size_t *out_len)
 {
@@ -389,14 +393,14 @@ static int encode_frame_v15(zvx_encoder *enc, const zvx_frame *frame,
     uint32_t w = enc->video.width, h = enc->video.height;
     size_t need, got;
 
-    need = zvx_codec15_max_size(w, h);
+    need = zvx_codec16_max_size(w, h);
     if (need == 0 || out_cap < need)
         return ZVX_ERR_BUFFER;
 
     packed = pack_frame(frame, w, h);
     if (packed == NULL)
         return ZVX_ERR_IO;
-    got = zvx_codec15_encode_frame_hint(packed,
+    got = zvx_codec16_encode_frame_hint(packed,
                                   keyframe ? NULL
                                            : (enc->have_prev ? enc->prev
                                                              : NULL),
@@ -508,6 +512,8 @@ static int decode_frame_v12(zvx_decoder *dec, const uint8_t *data,
                             size_t len, zvx_frame *frame);
 static int decode_frame_v13(zvx_decoder *dec, const uint8_t *data,
                             size_t len, zvx_frame *frame);
+static int decode_frame_v16(zvx_decoder *dec, const uint8_t *data,
+                           size_t len, zvx_frame *frame);
 static int decode_frame_v15(zvx_decoder *dec, const uint8_t *data,
                            size_t len, zvx_frame *frame);
 static int decode_frame_v14(zvx_decoder *dec, const uint8_t *data,
@@ -555,6 +561,8 @@ int zvx_decode_frame(zvx_decoder *dec, const uint8_t *data, size_t len,
         return decode_frame_v12(dec, data, len, frame);
     if (dec->container_version == 13)
         return decode_frame_v13(dec, data, len, frame);
+    if (dec->container_version == 16)
+        return decode_frame_v16(dec, data, len, frame);
     if (dec->container_version == 15)
         return decode_frame_v15(dec, data, len, frame);
     if (dec->container_version == 14)
@@ -1037,6 +1045,42 @@ static int decode_frame_v14(zvx_decoder *dec, const uint8_t *data,
     return ZVX_OK;
 }
 
+static int decode_frame_v16(zvx_decoder *dec, const uint8_t *data,
+                            size_t len, zvx_frame *frame)
+{
+    uint8_t *packed;
+    uint32_t w = frame->width, h = frame->height;
+    int rc;
+
+    packed = (uint8_t *)malloc((size_t)w * h * 3);
+    if (packed == NULL)
+        return ZVX_ERR_IO;
+    rc = zvx_codec16_decode_frame(data, len,
+                                  dec->have_ref ? dec->ref : NULL,
+                                  packed, w, h);
+    if (rc != 0) {
+        free(packed);
+        return ZVX_ERR_CORRUPT;
+    }
+    unpack_frame(packed, frame, w, h);
+    /* Keep this frame as the reference for the next one. */
+    if (dec->ref == NULL || dec->ref_w != w || dec->ref_h != h) {
+        free(dec->ref);
+        dec->ref = (uint8_t *)malloc((size_t)w * h * 3);
+        if (dec->ref == NULL) {
+            free(packed);
+            return ZVX_ERR_IO;
+        }
+        dec->ref_w = w;
+        dec->ref_h = h;
+    }
+    memcpy(dec->ref, packed, (size_t)w * h * 3);
+    dec->have_ref = 1;
+    free(packed);
+    return ZVX_OK;
+}
+
+/* Container v15 file (v0.29): codec15.c, 8-bit RGB. */
 static int decode_frame_v15(zvx_decoder *dec, const uint8_t *data,
                             size_t len, zvx_frame *frame)
 {
@@ -1211,7 +1255,7 @@ int zvx_read_header_ex(FILE *f, zvx_video_info *video,
         return rc == ZVX_ERR_EOF ? ZVX_ERR_CORRUPT : rc;
     if (zvx_check_magic(hdr, ZVX_MAGIC_LEN) != ZVX_OK)
         return ZVX_ERR_BAD_MAGIC;
-    if (hdr[4] < 1 || hdr[4] > 15)
+    if (hdr[4] < 1 || hdr[4] > 16)
         return ZVX_ERR_CORRUPT;
     if (read_u16le(hdr + 6) != ZVX_HEADER_LEN)
         return ZVX_ERR_CORRUPT;

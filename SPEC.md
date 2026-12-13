@@ -1,14 +1,25 @@
 # ZVX — Zero-loss Video eXtended
 
-## Specification v0.29 (DRAFT)
+## Specification v0.30 (DRAFT)
 
 - **Format name:** ZVX — *Zero-loss Video eXtended*
 - **File extension:** `.zvx`
 - **MIME type:** `video/x-zvx` (proposed)
 - **Magic bytes:** `ZVX1` (`0x5A 0x56 0x58 0x31`) at offset 0
 - **License:** MIT (see LICENSE)
-- **Status:** DRAFT — open questions marked with [?]. Container v15
-  is implemented in libzvx 0.29.0 (reallocates the new entropy
+- **Status:** DRAFT — open questions marked with [?]. Container v16
+  is implemented in libzvx 0.30.0 (stores the frame-pooled
+  frequency tables as packed bitstreams — escape-min binary
+  codes, magnitude bitmaps, generic Exp-Golomb gaps/freqs
+  with the last frequency derived from the 4096 sum — and,
+  in the new entropy mode, exact-costs a richer context set
+  per frame (flag 2322, sign 3240) against the v15 base set
+  under frame flag bit 3; gradient-branch predictor gains
+  a (NE-N)/8 correction; footage 30.83% -> 30.48% of raw,
+  0.88x -> 0.87x FFV1, pan -6.1%, ball -13.7%, demo -13.5%,
+  noise unchanged; frame format in src/codec16.h, otherwise
+  identical to v15. Container v15 was implemented in libzvx
+  0.29.0 (reallocates the new entropy
   mode's contexts to decoder-known neighbour-residual features
   — flag 402 contexts on the W/N/NN/NE/WW/NW residual-zero
   pattern, sign 270 on the previous symbol's sign class,
@@ -205,6 +216,15 @@ Each frame starts with a 12-byte header:
 | payload_len | u32 |
 | reserved | u16 (0) |
 
+- Video payload (v16, container version 16): as v15
+  (below), except the pooled frequency tables are packed
+  bitstreams (one per transform/set, byte-aligned only at
+  set end; §4.2), frame flag bit 3 selects the rich
+  new-mode context set (flag 2322 / sign 3240 contexts,
+  §4.2) over the v15 base set, and the gradient-branch
+  predictor adds the (NE - N) / 8 correction (§4.1). Full
+  format in src/codec16.h. Always 8-bit RGB; HDR and alpha
+  still use v3.
 - Video payload (v15, container version 15): as v14
   (below), except the new entropy mode's contexts are the
   neighbour-feature ones (§4.2: flag 402, magnitude 252,
@@ -370,6 +390,13 @@ Pipeline per tile: **predict → residual → entropy-code**.
   division): exact costing measured footage a further
   -5,312 bytes vs plain AVG, pan/ball/demo unchanged;
   (AVG+MED)/2 and (AVG+3MED)/4 both measured worse.
+  Since v0.30 (container v16) it predicts
+  (3*AVG(a, b) + (a + b - c) + 1) / 4 + (NE - b) / 8
+  (truncating division; NE is the north-east neighbour):
+  real re-encodes measured footage -30,318 bytes vs the
+  v15 blend, pan/ball/demo unchanged. Blending the other
+  MED branches toward AVG measured catastrophically worse
+  (+6.07 MB footage) and is not done.
 - **Inter prediction:** block-based motion compensation, 16x16
   blocks, integer search range ±32 pixels (diamond search) plus
   half-pel refinement (bilinear interpolation). The first frame
@@ -421,7 +448,7 @@ Pipeline per tile: **predict → residual → entropy-code**.
   with the inter predictor defined as the transform of the RGB
   motion-compensated pixel (half-pel averaging in RGB first).
 
-### 4.2 Entropy coding (implemented in v0.3, extended in v0.4, v0.8, v0.11, v0.12, v0.13, v0.16, v0.26, v0.29)
+### 4.2 Entropy coding (implemented in v0.3, extended in v0.4, v0.8, v0.11, v0.12, v0.13, v0.16, v0.26, v0.29, v0.30)
 
 - Residuals are zigzag-mapped to unsigned values 0..2*(2^bit_depth
   - 1) (0..510 at 8-bit, 0..131070 at 16-bit) and coded with
@@ -580,6 +607,47 @@ Pipeline per tile: **predict → residual → entropy-code**.
   band-3 intra, 84 + (act > 32)*3 + ch on inter, and
   signctx = base*3 + prev-sign class (0 zero, 1 positive,
   2 negative); tailctx = band*3 + ch, as in v13.
+- **Packed tables + rich contexts (v0.30, container v16):**
+  v15 stored each pooled table as a uvarint count plus
+  byte-aligned Exp-Golomb gap/freq fields (224 KB of the
+  footage file). v16 packs each (transform, set) into one
+  bitstream, byte-aligned only at set end. Binary
+  (flag/sign) contexts use an escape-min code on
+  v = min(f1, 4096-f1): v = 0 (including empty) is 2 bits
+  (escape + side bit; side 0 means f1 = 0, side 1 means
+  f1 = 4096), otherwise 1 escape bit + EG4(v-1) + side bit
+  (side omitted at v = 2048). Magnitude contexts: 1-bit
+  empty escape, else 1 + an 8-bit bitmap over symbols 1..8
+  (bit i-1 set iff symbol i is present) + EG4(freq-1) for
+  each present symbol except the last, whose frequency is
+  derived from the 4096 sum. Generic (tail / old-mode)
+  contexts: 1-bit empty escape, else 1 + EG count + EG0
+  symbol gaps + EGk(freq-1) except the last present
+  (derived); k = 3 for tail, k = 4 for old mode. Empty
+  contexts cost 2 bits (binary) or 1 bit (magnitude/
+  generic). Freq-opt costing prices this format exactly.
+  Exact-costed deltas vs the v15 format: footage -97,201
+  bytes, pan -3,578, ball -6,431, demo -3,187. (Binary
+  probability precision 2048/8192 and order-3 EG alone
+  measured worse/smaller; adaptive binary probabilities
+  lose to the static tables even at the KT ideal-bits
+  bound.) Cheap tables unlock richer contexts: frame flag
+  bit 3 selects, in the new entropy mode, a rich set
+  exact-costed per frame against the v15 base set (base
+  counts derived by summation from the rich histogram).
+  Flag rich: base contexts < 384 split by grad x branch
+  (6), band-3/inter unsplit — 384*6 + 18 = 2,322 contexts
+  (footage -120,065 bytes). Sign rich: base split by
+  channel-0 sign class (channel 0 constant 0; channels
+  1/2 use channel 0's sign class of the same pixel) x
+  current-magnitude class (1 / 2-3 / 4-7 / >= 8) —
+  270*12 = 3,240 contexts (footage -44,309). Magnitude
+  and tail contexts are unchanged (every split measured
+  worse). The per-frame choice protects content where the
+  rich set regresses (a synthetic texture clip measured
+  +8,844 bytes if forced rich; the choice keeps it on
+  base). Pan/ball/demo stay on the old entropy mode and
+  gain from the packed tables alone.
 - **Raw fallback:** if the coded form is larger than the raw pixels,
   the tile is stored raw instead. A tile therefore never grows
   beyond raw size + 9 bytes. Pure noise hits this fallback. A tile
@@ -957,12 +1025,31 @@ u32 tile_w, u32 tile_h, u8 tile_flags, then pixel data
     -11% (the richer contexts alone cost +12%/+11%; the
     speed work more than pays for them). Done (libzvx
     0.29.0).
-30. **v0.30** — Next incremental release; scope set by the next
-    cycle run (candidates: table-coding refinements measured
-    in v0.29 scouting — binary prob 2048 and order-3 EG freq
-    fields, ~-9 KB footage combined; gate-sample / mode-decide
-    vectorisation; inter-prediction layout for pan; §9 open
-    questions).
+30. **v0.30** — Packed table bitstreams + rich new-mode
+    contexts exact-costed per frame (flag 2322 / sign 3240,
+    frame flag bit 3) + gradient-branch predictor NE
+    correction (§4.1/§4.2), container v16 (frame format in
+    src/codec16.h; otherwise identical to v15), plus
+    byte-identical speed work (two-pixel SSE2 intra
+    prediction, present-symbol scan skipping, zero-row
+    rotation, rotating flag rANS lanes). Chosen by exact
+    costing on real residuals (baseline within 0.12%;
+    projection sum -291,893 vs measured -291,509 bytes on
+    footage). Footage 30.83% -> 30.48% of raw (-1.14%;
+    0.87x FFV1, 0.54x x264rgb), pan -6.1%, ball -13.7%,
+    demo -13.5%, noise unchanged; speed roughly v0.29
+    (official bench footage enc 4.92 dec 3.61 vs FFV1
+    2.22/2.13). Independent review caught a fused-encode
+    lane-state permutation for tiles whose symbol count
+    is not a multiple of 4 (undecodable stream; bench
+    geometries never hit it) — fixed before release, with
+    regression tests. Done (libzvx 0.30.0).
+31. **v0.31** — Next incremental release; scope set by the next
+    cycle run (candidates: texture-oriented context scheme
+    from v0.30 scouting — sign ech_wsign / flag grad_wmag3
+    as a third exact-costed scheme; gate-sample /
+    mode-decide vectorisation; decode-loop layout;
+    §9 open questions).
 
 ## 9. Open questions [?]
 

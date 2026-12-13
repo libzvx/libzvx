@@ -617,7 +617,7 @@ static void test_inter_sequence(void)
     }
     /* The 8-bit frames below are v14 payloads; the decoder must be
      * told (in real use the version comes from the file header). */
-    zvx_decoder_set_container_version(dec, 14);
+    zvx_decoder_set_container_version(dec, 16);
     r = (uint16_t *)malloc(n * sizeof(uint16_t));
     g = (uint16_t *)malloc(n * sizeof(uint16_t));
     b = (uint16_t *)malloc(n * sizeof(uint16_t));
@@ -729,7 +729,7 @@ static void test_predicted_without_ref(void)
     vi.transfer = ZVX_TRANSFER_SDR;
     enc = zvx_encoder_create(&vi, NULL);
     dec = zvx_decoder_create();
-    zvx_decoder_set_container_version(dec, 14);
+    zvx_decoder_set_container_version(dec, 16);
     r = (uint16_t *)malloc(n * sizeof(uint16_t));
     g = (uint16_t *)malloc(n * sizeof(uint16_t));
     b = (uint16_t *)malloc(n * sizeof(uint16_t));
@@ -866,6 +866,7 @@ out:
 #include "codec12.h"
 #include "codec13.h"
 #include "codec14.h"
+#include "codec16.h"
 
 /* Gradient scaled to the bit depth, shifted by `shift` pixels. */
 static void fill_gradient_depth(uint16_t *r, uint16_t *g, uint16_t *b,
@@ -4223,6 +4224,173 @@ static void test_codec14_tpolicy(void)
     free(coded);
 }
 
+/* Container v16 (v0.30): packed table bitstreams, rich
+ * new-mode contexts (frame flag bit 3, exact-costed per
+ * frame against the v15 base contexts), gradient-branch
+ * predictor with NE correction. */
+static void fill_v16_content(uint8_t *px, uint32_t w, uint32_t h,
+                             int pattern, int shift)
+{
+    uint32_t x, y;
+    for (y = 0; y < h; y++) {
+        for (x = 0; x < w; x++) {
+            size_t d = ((size_t)y * w + x) * 3;
+            int base = 40 + (int)(x * 160 / w) / 2 +
+                       (int)(y * 80 / h) / 2 + shift;
+            int n0 = 0, n1 = 0, n2 = 0;
+            int r, g, b;
+            if (pattern) {
+                n0 = (int)((x * 7 + y * 13) % 9) - 4;
+                n1 = (int)((x * 3 + y * 11) % 9) - 4;
+                n2 = (int)((x * 5 + y * 7) % 9) - 4;
+            }
+            r = base + 30 + n0;
+            g = base + n1;
+            b = base - 20 + n2;
+            px[d] = (uint8_t)(r < 0 ? 0 : r > 255 ? 255 : r);
+            px[d + 1] = (uint8_t)(g < 0 ? 0 : g > 255 ? 255 : g);
+            px[d + 2] = (uint8_t)(b < 0 ? 0 : b > 255 ? 255 : b);
+        }
+    }
+}
+
+static size_t codec16_roundtrip(const uint8_t *packed,
+                                const uint8_t *ref, int keyframe,
+                                uint32_t w, uint32_t h,
+                                uint8_t *decoded, const char *name)
+{
+    size_t max_coded = zvx_codec16_max_size(w, h);
+    uint8_t *coded = (uint8_t *)malloc(max_coded);
+    size_t len = 0;
+    int rc;
+    char buf[128];
+
+    if (coded == NULL) {
+        CHECK(0, name);
+        return 0;
+    }
+    len = zvx_codec16_encode_frame(packed, ref, keyframe, w, h,
+                                   coded, max_coded);
+    snprintf(buf, sizeof(buf), "%s: v16 encode ok", name);
+    CHECK(len > 0, buf);
+    if (len == 0) {
+        free(coded);
+        return 0;
+    }
+    rc = zvx_codec16_decode_frame(coded, len, ref, decoded, w, h);
+    snprintf(buf, sizeof(buf), "%s: v16 decode ok", name);
+    CHECK(rc == 0, buf);
+    snprintf(buf, sizeof(buf), "%s: v16 bit-exact", name);
+    CHECK(rc == 0 &&
+              memcmp(packed, decoded, (size_t)w * h * 3) == 0,
+          buf);
+    free(coded);
+    return len;
+}
+
+static void test_codec16_frames(void)
+{
+    /* Regression: fused new-mode encode with tile symbol
+     * count n % 4 != 0 (127x65 smooth picks new mode, flag
+     * bit 2). The rotating flag-lane locals once wrote the
+     * final rANS states permuted for such tiles, producing
+     * an undecodable stream; bench geometries all have
+     * n % 4 == 0 and never caught it. */
+    {
+        const uint32_t w = 127, h = 65;
+        size_t raw = (size_t)w * h * 3;
+        uint8_t *px = (uint8_t *)malloc(raw);
+        uint8_t *prev = (uint8_t *)malloc(raw);
+        uint8_t *dec = (uint8_t *)malloc(raw);
+        size_t max_coded = zvx_codec16_max_size(w, h);
+        uint8_t *coded = (uint8_t *)malloc(max_coded);
+        size_t len = 0;
+        CHECK(px != NULL && prev != NULL && dec != NULL &&
+                  coded != NULL,
+              "v16 127x65 setup");
+        if (px != NULL && prev != NULL && dec != NULL &&
+            coded != NULL) {
+            fill_v16_content(px, w, h, 0, 0);
+            len = zvx_codec16_encode_frame(px, NULL, 1, w, h,
+                                           coded, max_coded);
+            CHECK(len > 9 && (coded[8] & 0x04) != 0,
+                  "v16 127x65 smooth picks new entropy mode");
+            CHECK(len > 0 &&
+                      zvx_codec16_decode_frame(coded, len, NULL,
+                                               dec, w, h) == 0 &&
+                      memcmp(px, dec, raw) == 0,
+                  "v16 127x65 n%4!=0 fused bit-exact");
+            memcpy(prev, px, raw);
+            fill_v16_content(px, w, h, 0, 1);
+            codec16_roundtrip(px, prev, 0, w, h, dec,
+                              "v16 127x65 predicted");
+        }
+        free(px);
+        free(prev);
+        free(dec);
+        free(coded);
+    }
+
+    /* Rich contexts: fine-pattern content must pick new
+     * mode + rich scheme (flag bits 2 and 3) and round-trip;
+     * reserved flag/mask bits and truncation are rejected. */
+    {
+        const uint32_t w = 320, h = 240;
+        size_t raw = (size_t)w * h * 3;
+        uint8_t *px = (uint8_t *)malloc(raw);
+        uint8_t *prev = (uint8_t *)malloc(raw);
+        uint8_t *dec = (uint8_t *)malloc(raw);
+        size_t max_coded = zvx_codec16_max_size(w, h);
+        uint8_t *coded = (uint8_t *)malloc(max_coded);
+        size_t len = 0;
+        CHECK(px != NULL && prev != NULL && dec != NULL &&
+                  coded != NULL,
+              "v16 rich setup");
+        if (px != NULL && prev != NULL && dec != NULL &&
+            coded != NULL) {
+            fill_v16_content(px, w, h, 1, 0);
+            len = zvx_codec16_encode_frame(px, NULL, 1, w, h,
+                                           coded, max_coded);
+            CHECK(len > 9 && (coded[8] & 0x0c) == 0x0c,
+                  "v16 pattern picks new mode + rich contexts");
+            CHECK(len > 0 &&
+                      zvx_codec16_decode_frame(coded, len, NULL,
+                                               dec, w, h) == 0 &&
+                      memcmp(px, dec, raw) == 0,
+                  "v16 rich keyframe bit-exact");
+            if (len > 9) {
+                uint8_t saved = coded[8];
+                coded[8] = (uint8_t)(saved | 0x10);
+                CHECK(zvx_codec16_decode_frame(coded, len, NULL,
+                                               dec, w, h) != 0,
+                      "v16 reserved flag bit rejected");
+                coded[8] = saved;
+                saved = coded[9];
+                coded[9] = (uint8_t)(saved | 0x20);
+                CHECK(zvx_codec16_decode_frame(coded, len, NULL,
+                                               dec, w, h) != 0,
+                      "v16 reserved mask bit rejected");
+                coded[9] = saved;
+                CHECK(zvx_codec16_decode_frame(coded, len / 2,
+                                               NULL, dec, w,
+                                               h) != 0,
+                      "v16 truncated frame rejected");
+                CHECK(zvx_codec16_decode_frame(coded, 10, NULL,
+                                               dec, w, h) != 0,
+                      "v16 header-only frame rejected");
+            }
+            memcpy(prev, px, raw);
+            fill_v16_content(px, w, h, 1, 1);
+            codec16_roundtrip(px, prev, 0, w, h, dec,
+                              "v16 pattern predicted");
+        }
+        free(px);
+        free(prev);
+        free(dec);
+        free(coded);
+    }
+}
+
 /* Backward compatibility: v0.26/v0.27 (container v13) payloads
  * still decode through the public decoder. */
 static void test_v13_backward_compat(void)
@@ -4981,13 +5149,13 @@ static void test_container_io(void)
           "container io: v14 payload written");
     rewind(f);
     rc = zvx_read_header_ex(f, &vi2, NULL, &has_audio, &version);
-    CHECK(rc == ZVX_OK && version == 15,
-          "container io: 8-bit file reads back as version 15");
+    CHECK(rc == ZVX_OK && version == 16,
+          "container io: 8-bit file reads back as version 16");
     rc = zvx_read_frame(f, &type, &frame_no, &payload, &payload_len);
     CHECK(rc == ZVX_OK && type == 'V',
           "container io: v14 frame read back");
     dec = zvx_decoder_create();
-    zvx_decoder_set_container_version(dec, 15);
+    zvx_decoder_set_container_version(dec, 16);
     memset(&frame, 0, sizeof(frame));
     frame.width = w;
     frame.height = h;
@@ -5057,7 +5225,7 @@ int main(void)
     dec = zvx_decoder_create();
     /* The 8-bit frames below are v14 payloads; the decoder must be
      * told (in real use the version comes from the file header). */
-    zvx_decoder_set_container_version(dec, 14);
+    zvx_decoder_set_container_version(dec, 16);
     CHECK(enc != NULL, "encoder context created");
     CHECK(dec != NULL, "decoder context created");
     if (enc == NULL || dec == NULL)
@@ -5195,6 +5363,7 @@ int main(void)
     test_codec13_frames();
     test_codec14_frames();
     test_codec14_tpolicy();
+    test_codec16_frames();
     test_v13_backward_compat();
     test_v12_backward_compat();
     test_v11_backward_compat();
