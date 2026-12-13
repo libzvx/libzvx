@@ -1,4 +1,4 @@
-/* zvx.c - libzvx implementation (v0.31: container v17 --
+/* zvx.c - libzvx implementation (v0.32: container v17 --
  * per-stream new-mode context schemes over the v16
  * packed table bitstreams, rich new-mode contexts chosen
  * per frame by exact costing (frame flag bit 3) and the

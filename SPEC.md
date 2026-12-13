@@ -1,6 +1,6 @@
 # ZVX — Zero-loss Video eXtended
 
-## Specification v0.31 (DRAFT)
+## Specification v0.32 (DRAFT)
 
 - **Format name:** ZVX — *Zero-loss Video eXtended*
 - **File extension:** `.zvx`
@@ -8,13 +8,15 @@
 - **Magic bytes:** `ZVX1` (`0x5A 0x56 0x58 0x31`) at offset 0
 - **License:** MIT (see LICENSE)
 - **Status:** DRAFT — open questions marked with [?]. Container v17
-  is implemented in libzvx 0.31.0 (per-stream new-mode
+  is implemented in libzvx 0.32.0 (speed recovery over
+  v0.31, byte-identical output; per-stream new-mode
   context schemes exact-costed independently per frame,
   signalled in one scheme byte present iff frame flag
   bit 3 is set; footage 30.48% -> 30.47% of raw, a
   synthetic texture clip -16.7%, pan/ball/demo/noise
-  unchanged, footage encode/decode slower as measured
-  in BENCHMARKS.md; frame format in src/codec17.h,
+  unchanged; v0.32 recovers part of v0.31's speed cost
+  with byte-identical output; frame format in
+  src/codec17.h,
   otherwise identical to v16. Container v16 was
   implemented in libzvx 0.30.0 (stores the frame-pooled
   frequency tables as packed bitstreams — escape-min binary
@@ -1109,10 +1111,32 @@ u32 tile_w, u32 tile_h, u8 tile_flags, then pixel data
     (2,454 vs the 2,430 ids actually generated; 24 dead
     table contexts per frame) — fixed before release,
     with v17 regression tests. Done (libzvx 0.31.0).
-32. **v0.32** — Next incremental release; scope set by the next
-    cycle run (candidates: speed recovery for scheme
-    costing/histogramming and mag/tail decode table
-    build; mag wmag8 scheme; §9 open questions).
+32. **v0.32** — Speed recovery, bitstream unchanged
+    (container stays v17, output byte-identical to
+    v0.31). Encode: symbol-indexed class tables
+    (wmag7/prevmag6), magnitude scheme-context tables,
+    hoisted winning-scheme state in the fused phase B,
+    flag scheme-1 fast path. Decode: magnitude slot
+    table eliminated (coarse bucket map + stride-16
+    cumulative table + branchless cumulative search
+    over the 9-symbol alphabet), tail slot table filled
+    only in ambiguous buckets, old-mode coarse bucket
+    map, lazy wmag7. Profiling showed scheme
+    histogramming/costing is only ~3% of footage encode
+    (the v0.31 regression is per-symbol context
+    derivation) and table build only ~0.6% of decode
+    (the cost was cache eviction from multi-MB slot
+    tables). Interleaved A/B vs v0.31, median of 5:
+    footage encode -3.3% single-thread / -2.1% default
+    threads, decode -6.3% / -8.3%; ball decode -3.0%,
+    pan decode -1.7%, pan encode +1.3% (layout
+    sensitivity). Sizes unchanged (footage 30.47% of
+    raw, 0.86x FFV1, 0.54x x264rgb). Done (libzvx
+    0.32.0).
+33. **v0.33** — Next incremental release; scope set by the next
+    cycle run (candidates: further speed recovery —
+    residuals/phase-B context derivation, decode-loop
+    layout; mag wmag8 scheme; §9 open questions).
 
 ## 9. Open questions [?]
 

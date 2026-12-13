@@ -283,6 +283,24 @@ static inline int prevmag6_class(int prev_mag)
     return (prev_mag > 0) + (prev_mag > 1) + (prev_mag > 2) +
            (prev_mag > 5) + (prev_mag > 7);
 }
+/* Class of a zigzag symbol directly (v0.32): magnitude
+ * classes saturate at magnitude 8 (symbol 15), so a
+ * 16-entry table indexed by min(sym, 15) replaces the
+ * (sym + 1) >> 1 plus class-table chain on hot paths.
+ * Values are wmag7_class / prevmag6_class of the symbol's
+ * magnitude for every symbol. */
+static inline int wmag7_of_sym(uint32_t sym)
+{
+    static const int8_t m[16] = { 0, 1, 1, 2, 2, 3, 3, 4,
+                                  4, 4, 4, 5, 5, 5, 5, 6 };
+    return m[sym < 15 ? sym : 15];
+}
+static inline int prevmag6_of_sym(uint32_t sym)
+{
+    static const int8_t m[16] = { 0, 1, 1, 2, 2, 3, 3, 3,
+                                  3, 3, 3, 4, 4, 4, 4, 5 };
+    return m[sym < 15 ? sym : 15];
+}
 static inline int pmc_from_prevmag6(int p6)
 {
     static const int8_t m[6] = { 0, 1, 1, 2, 3, 3 };
@@ -373,37 +391,95 @@ static inline int tail_scheme_ctx_from_union(int u, int scheme)
     return scheme == 0 ? u / 10 : u;
 }
 
+/* Magnitude scheme-context tables (v0.32 encode speed):
+ * mag_s0_tab[magbase * 6 + prevmag6] is the scheme-0 mag
+ * context (magbase * 4 + pmc_from_prevmag6(prevmag6)) and
+ * mag_s2_tab[...] is that times 7 (the scheme-2 base
+ * before + wmag7), generated from mag_scheme_ctx_comp's
+ * formula over all 63 * 6 inputs, so contexts, costs and
+ * bytes are unchanged. (Flag/sign context tables were
+ * measured and dropped: no footage gain over the formulas
+ * once the other changes were in, and ball regressed.) */
+static const uint16_t mag_s0_tab[378] = {
+    0, 1, 1, 2, 3, 3, 4, 5, 5, 6, 7, 7, 8, 9, 9, 10,
+    11, 11, 12, 13, 13, 14, 15, 15, 16, 17, 17, 18, 19, 19, 20, 21,
+    21, 22, 23, 23, 24, 25, 25, 26, 27, 27, 28, 29, 29, 30, 31, 31,
+    32, 33, 33, 34, 35, 35, 36, 37, 37, 38, 39, 39, 40, 41, 41, 42,
+    43, 43, 44, 45, 45, 46, 47, 47, 48, 49, 49, 50, 51, 51, 52, 53,
+    53, 54, 55, 55, 56, 57, 57, 58, 59, 59, 60, 61, 61, 62, 63, 63,
+    64, 65, 65, 66, 67, 67, 68, 69, 69, 70, 71, 71, 72, 73, 73, 74,
+    75, 75, 76, 77, 77, 78, 79, 79, 80, 81, 81, 82, 83, 83, 84, 85,
+    85, 86, 87, 87, 88, 89, 89, 90, 91, 91, 92, 93, 93, 94, 95, 95,
+    96, 97, 97, 98, 99, 99, 100, 101, 101, 102, 103, 103, 104, 105, 105, 106,
+    107, 107, 108, 109, 109, 110, 111, 111, 112, 113, 113, 114, 115, 115, 116, 117,
+    117, 118, 119, 119, 120, 121, 121, 122, 123, 123, 124, 125, 125, 126, 127, 127,
+    128, 129, 129, 130, 131, 131, 132, 133, 133, 134, 135, 135, 136, 137, 137, 138,
+    139, 139, 140, 141, 141, 142, 143, 143, 144, 145, 145, 146, 147, 147, 148, 149,
+    149, 150, 151, 151, 152, 153, 153, 154, 155, 155, 156, 157, 157, 158, 159, 159,
+    160, 161, 161, 162, 163, 163, 164, 165, 165, 166, 167, 167, 168, 169, 169, 170,
+    171, 171, 172, 173, 173, 174, 175, 175, 176, 177, 177, 178, 179, 179, 180, 181,
+    181, 182, 183, 183, 184, 185, 185, 186, 187, 187, 188, 189, 189, 190, 191, 191,
+    192, 193, 193, 194, 195, 195, 196, 197, 197, 198, 199, 199, 200, 201, 201, 202,
+    203, 203, 204, 205, 205, 206, 207, 207, 208, 209, 209, 210, 211, 211, 212, 213,
+    213, 214, 215, 215, 216, 217, 217, 218, 219, 219, 220, 221, 221, 222, 223, 223,
+    224, 225, 225, 226, 227, 227, 228, 229, 229, 230, 231, 231, 232, 233, 233, 234,
+    235, 235, 236, 237, 237, 238, 239, 239, 240, 241, 241, 242, 243, 243, 244, 245,
+    245, 246, 247, 247, 248, 249, 249, 250, 251, 251,
+};
+static const uint16_t mag_s2_tab[378] = {
+    0, 7, 7, 14, 21, 21, 28, 35, 35, 42, 49, 49, 56, 63, 63, 70,
+    77, 77, 84, 91, 91, 98, 105, 105, 112, 119, 119, 126, 133, 133, 140, 147,
+    147, 154, 161, 161, 168, 175, 175, 182, 189, 189, 196, 203, 203, 210, 217, 217,
+    224, 231, 231, 238, 245, 245, 252, 259, 259, 266, 273, 273, 280, 287, 287, 294,
+    301, 301, 308, 315, 315, 322, 329, 329, 336, 343, 343, 350, 357, 357, 364, 371,
+    371, 378, 385, 385, 392, 399, 399, 406, 413, 413, 420, 427, 427, 434, 441, 441,
+    448, 455, 455, 462, 469, 469, 476, 483, 483, 490, 497, 497, 504, 511, 511, 518,
+    525, 525, 532, 539, 539, 546, 553, 553, 560, 567, 567, 574, 581, 581, 588, 595,
+    595, 602, 609, 609, 616, 623, 623, 630, 637, 637, 644, 651, 651, 658, 665, 665,
+    672, 679, 679, 686, 693, 693, 700, 707, 707, 714, 721, 721, 728, 735, 735, 742,
+    749, 749, 756, 763, 763, 770, 777, 777, 784, 791, 791, 798, 805, 805, 812, 819,
+    819, 826, 833, 833, 840, 847, 847, 854, 861, 861, 868, 875, 875, 882, 889, 889,
+    896, 903, 903, 910, 917, 917, 924, 931, 931, 938, 945, 945, 952, 959, 959, 966,
+    973, 973, 980, 987, 987, 994, 1001, 1001, 1008, 1015, 1015, 1022, 1029, 1029, 1036, 1043,
+    1043, 1050, 1057, 1057, 1064, 1071, 1071, 1078, 1085, 1085, 1092, 1099, 1099, 1106, 1113, 1113,
+    1120, 1127, 1127, 1134, 1141, 1141, 1148, 1155, 1155, 1162, 1169, 1169, 1176, 1183, 1183, 1190,
+    1197, 1197, 1204, 1211, 1211, 1218, 1225, 1225, 1232, 1239, 1239, 1246, 1253, 1253, 1260, 1267,
+    1267, 1274, 1281, 1281, 1288, 1295, 1295, 1302, 1309, 1309, 1316, 1323, 1323, 1330, 1337, 1337,
+    1344, 1351, 1351, 1358, 1365, 1365, 1372, 1379, 1379, 1386, 1393, 1393, 1400, 1407, 1407, 1414,
+    1421, 1421, 1428, 1435, 1435, 1442, 1449, 1449, 1456, 1463, 1463, 1470, 1477, 1477, 1484, 1491,
+    1491, 1498, 1505, 1505, 1512, 1519, 1519, 1526, 1533, 1533, 1540, 1547, 1547, 1554, 1561, 1561,
+    1568, 1575, 1575, 1582, 1589, 1589, 1596, 1603, 1603, 1610, 1617, 1617, 1624, 1631, 1631, 1638,
+    1645, 1645, 1652, 1659, 1659, 1666, 1673, 1673, 1680, 1687, 1687, 1694, 1701, 1701, 1708, 1715,
+    1715, 1722, 1729, 1729, 1736, 1743, 1743, 1750, 1757, 1757,
+};
+
 /* Scheme context from the aux-packed rich contexts plus
  * the W features (phase B / small-tile qent / staged). */
 static inline int flag_scheme_ctx_aux(int flagrich, int wmag7,
                                       int scheme)
 {
-    if (scheme == 1 && flagrich < 2304)
-        return flagrich;
-    if (flagrich < 2304) {
-        int base = flagrich / 6;
-        return scheme == 0 ? base : base * 7 + wmag7;
-    }
+    if (scheme == 1)
+        return flagrich < 2304
+                   ? flagrich
+                   : 2304 + (flagrich - 2304) * 7 + wmag7;
     {
-        int hi = flagrich - 2304;
-        if (scheme == 0)
-            return 384 + hi;
-        if (scheme == 1)
-            return 2304 + hi * 7 + wmag7;
-        return (384 + hi) * 7 + wmag7;
+        int base = flagrich < 2304 ? flagrich / 6
+                                   : 384 + (flagrich - 2304);
+        return scheme == 0 ? base : base * 7 + wmag7;
     }
 }
 static inline int sign_scheme_ctx_aux(int signrich, int wsign3,
                                       int scheme)
 {
-    int base = signrich / 12;
-    if (scheme == 0)
-        return base;
-    if (scheme == 1) {
-        int ech = (signrich % 12) / 4, curmag4 = signrich % 4;
-        return base * 9 + ech * 3 + curmag3_from4(curmag4);
+    {
+        int base = signrich / 12;
+        if (scheme == 0)
+            return base;
+        if (scheme == 1)
+            return base * 9 + ((signrich % 12) / 4) * 3 +
+                   curmag3_from4(signrich % 4);
+        return base * 6 + wsign3 * 2 + ((signrich % 4) == 3);
     }
-    return base * 6 + wsign3 * 2 + ((signrich % 4) == 3);
 }
 static inline int mag_scheme_ctx_comp(int magbase, int prevmag6,
                                       int wmag7, int scheme)
@@ -411,8 +487,8 @@ static inline int mag_scheme_ctx_comp(int magbase, int prevmag6,
     if (scheme == 1)
         return magbase * 6 + prevmag6;
     if (scheme == 0)
-        return magbase * 4 + pmc_from_prevmag6(prevmag6);
-    return (magbase * 4 + pmc_from_prevmag6(prevmag6)) * 7 + wmag7;
+        return mag_s0_tab[magbase * 6 + prevmag6];
+    return mag_s2_tab[magbase * 6 + prevmag6] + wmag7;
 }
 static inline int tail_scheme_ctx_comp(int tailctx, int grad,
                                        int wmag7, int scheme)
@@ -431,13 +507,13 @@ static inline void w_features(const uint32_t *packed, size_t i,
                               int *wsign3)
 {
     uint32_t wsym = lx > 0 ? packed[i - 3] & 0xffffu : 0;
-    *wmag7 = wmag7_class((int)((wsym + 1) >> 1));
+    *wmag7 = wmag7_of_sym(wsym);
     *wsign3 = wsym == 0 ? 0 : 1 + (int)(wsym & 1u);
 }
 static inline int prevmag6_at(const uint32_t *packed, size_t i)
 {
     uint32_t psym = i > 0 ? packed[i - 1] & 0xffffu : 0;
-    return prevmag6_class((int)((psym + 1) >> 1));
+    return prevmag6_of_sym(psym);
 }
 
 /* Magnitude base from the packed 234 context and channel
@@ -5137,6 +5213,17 @@ static size_t encode_new_fused(tile_enc_job *job, size_t n,
          * (v17): symbol n-1 is channel 2 of column tw-1. */
         uint32_t lx = job->tw - 1;
         int ch = 2;
+        /* Hoisted scheme ids / table bases (v0.32): job may
+         * alias pf in the compiler's view, so win_scheme
+         * was reloaded per symbol. */
+        int fscheme = job->win_scheme[0];
+        int mscheme = job->win_scheme[1];
+        int sscheme = job->win_scheme[2];
+        int tscheme = job->win_scheme[3];
+        const uint32_t *pf_flag = pf + PFC_FLAG_OFF;
+        const uint32_t *pf_mag = pf + PFC_MAG_OFF;
+        const uint32_t *pf_sign = pf + PFC_SIGN_OFF;
+        const uint32_t *pf_tail = pf + PFC_TAIL_OFF;
     for (i = n; i-- > 0;) {
         uint32_t pk = job->packed[i];
         uint32_t sym = pk & 0xffffu;
@@ -5145,11 +5232,10 @@ static size_t encode_new_fused(tile_enc_job *job, size_t n,
         int wmag7, wsign3;
         w_features(job->packed, i, lx, &wmag7, &wsign3);
         FUSED_STEP(fst0, buf[0], fwpos,
-                   pf[PFC_FLAG_OFF +
-                      flag_scheme_ctx_aux(fr, wmag7,
-                                          job->win_scheme[0]) *
-                              2 +
-                          (sym != 0)]);
+                   pf_flag[flag_scheme_ctx_aux(fr, wmag7,
+                                               fscheme) *
+                               2 +
+                           (sym != 0)]);
         {
             uint32_t rot = fst0;
             fst0 = fst1;
@@ -5164,32 +5250,29 @@ static size_t encode_new_fused(tile_enc_job *job, size_t n,
             nz_idx--;
             lane = nz_idx & 3;
             FUSED_STEP(st[1][lane], buf[1], wpos[1],
-                       pf[PFC_MAG_OFF +
-                          mag_scheme_ctx_comp(
-                              mag_base_from234(pk >> 16, ch),
-                              prevmag6_at(job->packed, i), wmag7,
-                              job->win_scheme[1]) *
+                       pf_mag[mag_scheme_ctx_comp(
+                                  mag_base_from234(pk >> 16, ch),
+                                  prevmag6_at(job->packed, i),
+                                  wmag7, mscheme) *
                                   16 +
                               (mag < ZVX_MAG_CAP ? mag
                                                  : ZVX_MAG_CAP)]);
             FUSED_STEP(st[2][lane], buf[2], wpos[2],
-                       pf[PFC_SIGN_OFF +
-                          sign_scheme_ctx_aux(sr, wsign3,
-                                              job->win_scheme[2]) *
-                                  2 +
-                              (sym & 1u)]);
+                       pf_sign[sign_scheme_ctx_aux(sr, wsign3,
+                                                   sscheme) *
+                                   2 +
+                               (sym & 1u)]);
             if (mag >= ZVX_MAG_CAP) {
                 tail_idx--;
                 FUSED_STEP(st[3][tail_idx & 3], buf[3], wpos[3],
-                           pf[PFC_TAIL_OFF +
-                              tail_scheme_ctx_comp(
-                                  (int)((aux >> 24) & 0xfu),
-                                  (pk >> 16) < 216
-                                      ? (int)((pk >> 16) & 1u)
-                                      : 0,
-                                  wmag7, job->win_scheme[3]) *
-                                      512 +
-                                  (mag - ZVX_MAG_CAP)]);
+                           pf_tail[tail_scheme_ctx_comp(
+                                       (int)((aux >> 24) & 0xfu),
+                                       (pk >> 16) < 216
+                                           ? (int)((pk >> 16) & 1u)
+                                           : 0,
+                                       wmag7, tscheme) *
+                                       512 +
+                                   (mag - ZVX_MAG_CAP)]);
             }
         }
         if (--ch < 0) {
@@ -5455,14 +5538,15 @@ typedef struct {
     int scheme;
     int win_scheme[4]; /* v17: stream schemes */
     int ent_mode; /* 0 old, 1 new (v13) */
-    const uint16_t *stab[ZVX_NDOM]; /* old tables / mag tables */
+    const uint16_t *stab[ZVX_NDOM]; /* old-mode tables (NULL new) */
     const uint32_t *fc[ZVX_NDOM];
     const uint16_t *bin_f0[ZVX_NDOM];   /* flag+sign f0 (new) */
     const uint16_t *tail_stab[ZVX_NDOM];
     const uint32_t *tail_fc[ZVX_NDOM];
-    const uint8_t *mag_coarse[ZVX_NDOM];  /* 252x256 (new) */
-    const uint32_t *mag_fc_c[ZVX_NDOM];   /* 234x16 (new) */
-    const uint16_t *tail_coarse[ZVX_NDOM]; /* 12x1024 (new) */
+    const uint8_t *mag_coarse[ZVX_NDOM];  /* nctx x 256 (new) */
+    const uint32_t *mag_fc_c[ZVX_NDOM];   /* nctx x 16 (new) */
+    const uint16_t *tail_coarse[ZVX_NDOM]; /* nctx x 1024 (new) */
+    const uint16_t *old_coarse[ZVX_NDOM]; /* nctx x 256 (old) */
     int16_t *trec; /* arena slot, tw*th*3 int16 (v0.20);
                     * NULL over the arena cap / on arena OOM,
                     * then the tile mallocs its own */
@@ -5507,7 +5591,9 @@ typedef struct {
         uint32_t sym, slot, f, c, packed_fc;                            \
         int px;                                                        \
         slot = (XVAR) & (ZVX_RANS_PROB_SIZE - 1);                      \
-        sym = stab[(size_t)ctx * ZVX_RANS_PROB_SIZE + slot];           \
+        sym = coarse[((size_t)ctx << 8) + (slot >> 4)];               \
+        if (ZVX_UNLIKELY(sym == 0xffffu))                              \
+            sym = stab[(size_t)ctx * ZVX_RANS_PROB_SIZE + slot];       \
         packed_fc = fc[((size_t)ctx << 10) + sym];                     \
         f = packed_fc & 0x1fffu;                                       \
         c = packed_fc >> 13;                                           \
@@ -5544,6 +5630,7 @@ typedef struct {
 #define DECODE_CODED_LOOP(NAME, MODE, SCHEME, DOM)                     \
     static int ZVX_DECODE_ATTR NAME(                                   \
         tile_job *job, const uint16_t *stab,                           \
+        const uint16_t *coarse,                                        \
         const uint32_t *fc, int16_t *trec, uint32_t st[4],             \
         const uint8_t **rptr_io, const uint8_t *rend)                  \
     {                                                                  \
@@ -5837,6 +5924,7 @@ DECODE_CODED_LOOP(decode_coded_sparse234_ylift, 3, 1, 4)
  * match the MODE template values (0 mixed, 1 intra, 2 inter,
  * 3 sparse). One indirect call per tile. */
 typedef int (*decode_coded_fn)(tile_job *, const uint16_t *,
+                               const uint16_t *,
                                const uint32_t *, int16_t *,
                                uint32_t[4], const uint8_t **,
                                const uint8_t *);
@@ -5893,7 +5981,7 @@ typedef struct {
         int ctx = ctxbase3[CH] + prev_nz * ctxstep3[CH];               \
         int flagctx, signctx, magctx = 0;                              \
         int signbase = 0;                                          \
-        int wmag7 = wmag7_class(wr[CH] < 0 ? -wr[CH] : wr[CH]);    \
+        int wmag7 = -1; /* lazy: wmag7_of() below (v0.32) */       \
         int wsign3 = wr[CH] == 0 ? 0 : wr[CH] < 0 ? 2 : 1;         \
         int r = 0, px;                                                 \
         uint32_t slot, f, f0;                                          \
@@ -5906,13 +5994,20 @@ typedef struct {
                       (wwz[CH] << 1) | pnz[CH];                        \
         else                                                           \
             flagctx = 384 + (ctx - 216);                               \
-        if (flag_scheme == 1)                                      \
-            flagctx = flagctx < 384                                \
-                          ? flagctx * 6 + (ctx & 1) * 3 +          \
-                                ((auxbase >> 2) & 3)               \
-                          : 2304 + (flagctx - 384) * 7 + wmag7;    \
-        else if (flag_scheme == 2)                                 \
+        if (flag_scheme == 1) {                                    \
+            if (flagctx < 384)                                     \
+                flagctx = flagctx * 6 + (ctx & 1) * 3 +            \
+                          ((auxbase >> 2) & 3);                    \
+            else {                                                 \
+                if (wmag7 < 0)                                     \
+                    wmag7 = wmag7_class(                           \
+                        wr[CH] < 0 ? -wr[CH] : wr[CH]);            \
+                flagctx = 2304 + (flagctx - 384) * 7 + wmag7;      \
+            }                                                      \
+        } else if (flag_scheme == 2) {                             \
+            wmag7 = wmag7_class(wr[CH] < 0 ? -wr[CH] : wr[CH]);    \
             flagctx = flagctx * 7 + wmag7;                         \
+        }                                                          \
         f0 = bin_f0[flagctx];                                          \
         if (ZVX_UNLIKELY(f0 == 0xffffu))                               \
             return -1;                                                 \
@@ -5947,9 +6042,12 @@ typedef struct {
                     signbase = (band * 3 + CH) * 3 +                   \
                                ((auxbase >> 2) & 3);                   \
                 }                                                      \
+                if (mag_scheme == 2 && wmag7 < 0)                  \
+                    wmag7 = wmag7_class(                           \
+                        wr[CH] < 0 ? -wr[CH] : wr[CH]);            \
                 magctx = mag_scheme_ctx_comp(                      \
-                    magbase, prevmag6_class(prev_mag), wmag7,      \
-                    mag_scheme);                                   \
+                    magbase, prevmag6_class(prev_mag),             \
+                    wmag7 < 0 ? 0 : wmag7, mag_scheme);            \
                 signctx = signbase * 3 + prev_sign3;                   \
             }                                                          \
             uint32_t mst, sst;                                         \
@@ -5960,9 +6058,22 @@ typedef struct {
             }                                                          \
             slot = mst & (ZVX_RANS_PROB_SIZE - 1);                     \
             msym = mag_coarse[((size_t)magctx << 8) + (slot >> 4)];    \
-            if (ZVX_UNLIKELY(msym == 0xffu))                           \
-                msym = mag_stab[(size_t)magctx * ZVX_RANS_PROB_SIZE +  \
-                                slot];                                 \
+            if (ZVX_UNLIKELY(msym == 0xffu)) {                         \
+                /* Ambiguous bucket: branchless cumulative search     \
+                 * over the 8 magnitude thresholds in the fc row     \
+                 * (absent symbols carry the next present symbol's   \
+                 * cum, so the count is exact; v0.32, replaces the  \
+                 * 4096-entry stab fallback). */                     \
+                const uint32_t *mfc =                                  \
+                    mag_fc + ((size_t)magctx << 4);                    \
+                msym = 1u + (slot >= (mfc[2] >> 13)) +                 \
+                       (slot >= (mfc[3] >> 13)) +                      \
+                       (slot >= (mfc[4] >> 13)) +                      \
+                       (slot >= (mfc[5] >> 13)) +                      \
+                       (slot >= (mfc[6] >> 13)) +                      \
+                       (slot >= (mfc[7] >> 13)) +                      \
+                       (slot >= (mfc[8] >> 13));                       \
+            }                                                          \
             pfc = mag_fc[((size_t)magctx << 4) + msym];                \
             f = pfc & 0x1fffu;                                         \
             if (ZVX_UNLIKELY(f == 0 || msym == 0))                     \
@@ -5975,10 +6086,13 @@ typedef struct {
                 mst = (mst << 8) | *mrptr++;                           \
             }                                                          \
             if (ZVX_UNLIKELY(msym == ZVX_MAG_CAP)) {                   \
+                if (tail_scheme == 1 && wmag7 < 0)                 \
+                    wmag7 = wmag7_class(                           \
+                        wr[CH] < 0 ? -wr[CH] : wr[CH]);            \
                 int tctx = tail_scheme_ctx_comp(                   \
                     band * 3 + CH,                                 \
                     (!inter && band < 3) ? (ctx & 1) : 0,          \
-                    wmag7, tail_scheme);                           \
+                    wmag7 < 0 ? 0 : wmag7, tail_scheme);           \
                 uint32_t tst;                                          \
                 switch (tailcnt) {                                     \
                 case 0: tst = tst0; break;                             \
@@ -6076,6 +6190,7 @@ typedef struct {
     {                                                                  \
         uint32_t tw = job->tw, th = job->th, lx, ly;                   \
         int ch;                                                        \
+        (void)mag_stab; /* v0.32: fallback is cum search */            \
         uint32_t xst0 = streams[0].st[0], xst1 = streams[0].st[1];     \
         uint32_t xst2 = streams[0].st[2], xst3 = streams[0].st[3];     \
         const uint8_t *frptr = streams[0].rptr;                        \
@@ -6764,7 +6879,9 @@ static void ZVX_DECODE_ATTR decode_tile_job(void *arg)
         rans_stream4 streams[4];
         int li, si;
 
-        if (stab == NULL || fc == NULL)
+        if (!job->ent_mode &&
+            (stab == NULL || fc == NULL ||
+             job->old_coarse[dom] == NULL))
             return;
         if (job->ent_mode &&
             (job->bin_f0[dom] == NULL ||
@@ -6872,7 +6989,8 @@ static void ZVX_DECODE_ATTR decode_tile_job(void *arg)
             else
                 rc = decode_coded_table[job->scheme ? 1 : 0][dom]
                                        [tile_mode](
-                    job, stab, fc, trec, st, &rptr, rend);
+                    job, stab, job->old_coarse[dom], fc, trec,
+                    st, &rptr, rend);
             if (rc != 0)
                 goto coded_fail;
         }
@@ -7729,18 +7847,20 @@ typedef struct {
     int busy;
     scratch_buf modes, mvs, jobs, trec;
     scratch_buf stab[ZVX_NDOM], fc[ZVX_NDOM];
-    /* New-mode decode tables: bin_f0 holds the flag
-     * (402) then sign (270) symbol-0 frequencies (0xffff =
-     * empty context); tail_stab/tail_fc are the 12 tail
-     * contexts. The mag tables reuse stab/fc (252 contexts);
-     * mag_coarse/mag_fc_c/tail_coarse are the compact
-     * decode tables built from them per frame (coarse
-     * bucket symbol maps + stride-16 mag fc; the full
-     * stab rows are only the ambiguous-bucket fallback). */
+    /* New-mode decode tables: bin_f0 holds the flag then
+     * sign symbol-0 frequencies (0xffff = empty context);
+     * tail_stab/tail_fc are the tail contexts (stab filled
+     * only in ambiguous coarse buckets, v0.32);
+     * mag_coarse/mag_fc_c are the magnitude coarse bucket
+     * map + stride-16 fc (no magnitude stab at all since
+     * v0.32: ambiguous buckets resolve by cumulative
+     * search over the fc row). old_coarse is the old-mode
+     * coarse bucket map (stab/fc then hold only the
+     * ambiguous-bucket fallback / packed freqs). */
     scratch_buf bin_f0[ZVX_NDOM], tail_stab[ZVX_NDOM],
         tail_fc[ZVX_NDOM];
     scratch_buf mag_coarse[ZVX_NDOM], mag_fc_c[ZVX_NDOM],
-        tail_coarse[ZVX_NDOM];
+        tail_coarse[ZVX_NDOM], old_coarse[ZVX_NDOM];
 } dec_arena;
 
 static void enc_arena_free(enc_arena *a)
@@ -7787,6 +7907,7 @@ static void dec_arena_free(dec_arena *a)
         free(a->mag_coarse[dom].p);
         free(a->mag_fc_c[dom].p);
         free(a->tail_coarse[dom].p);
+        free(a->old_coarse[dom].p);
     }
 }
 
@@ -8939,6 +9060,7 @@ int zvx_codec17_decode_frame(const uint8_t *data, size_t len,
     uint8_t *mag_coarse[ZVX_NDOM] = { NULL, NULL, NULL, NULL, NULL };
     uint32_t *mag_fc_c[ZVX_NDOM] = { NULL, NULL, NULL, NULL, NULL };
     uint16_t *tail_coarse[ZVX_NDOM] = { NULL, NULL, NULL, NULL, NULL };
+    uint16_t *old_coarse[ZVX_NDOM] = { NULL, NULL, NULL, NULL, NULL };
     size_t ntiles, t = 0;
     uint32_t ty, tx;
     int rc = -1;
@@ -9067,25 +9189,28 @@ int zvx_codec17_decode_frame(const uint8_t *data, size_t len,
     }
 
     /* Transform mask + pooled tables, parsed once and shared
-     * read-only across the tile threads. stab maps (ctx,
-     * slot) -> symbol; fc packs freq | cum << 13 at a padded
-     * stride of 1024. Both are built directly while parsing
-     * the Exp-Golomb entries (symbol order, so cum is the
-     * running sum). An empty context gets a zeroed stab row
-     * and fc[..][0] = 0, so decoding from it fails on the
-     * zero frequency. fc entries for absent symbols keep
-     * stale arena values and are never read: stab only
-     * yields present symbols (or 0 in an empty context). */
+     * read-only across the tile threads. Old mode: coarse
+     * bucket map (slot >> 4) plus a slot table filled only
+     * in ambiguous buckets; fc packs freq | cum << 13 at a
+     * padded stride of 1024. New mode: binary f0 arrays for
+     * flag/sign; magnitude has no slot table (coarse bucket
+     * map + stride-16 cumulative table + cumulative search
+     * over the 9-symbol alphabet, absent symbols storing the
+     * next present symbol's cum); tail keeps a slot table
+     * filled only in ambiguous 4-slot buckets. All built
+     * directly while parsing the table bitstreams. An empty
+     * context fails cleanly on a zero frequency. */
     if (pos >= len)
         goto done;
     {
         uint8_t mask = data[pos++];
         /* Table sets to parse per transform: old mode one
-         * set (60/234 contexts, dom alphabet, stab/fc at
-         * stride 1024); new mode flag (binary, f0 array),
-         * mag (234 contexts, 9 symbols, stab/fc), sign
-         * (binary), tail (12 contexts, 511 symbols,
-         * tail_stab/tail_fc at fc stride 512). */
+         * set (60/234 contexts, dom alphabet, coarse +
+         * ambiguous-bucket stab, fc at stride 1024); new
+         * mode flag (binary, f0 array), mag (9 symbols,
+         * coarse + stride-16 fc, no stab), sign (binary),
+         * tail (511 symbols, coarse + ambiguous-bucket
+         * tail_stab, tail_fc at fc stride 512). */
         int si, nsets = ent_mode ? 4 : 1;
         if (mask & (uint8_t)~0x1fu)
             goto done;
@@ -9119,20 +9244,32 @@ int zvx_codec17_decode_frame(const uint8_t *data, size_t len,
                     mag_fc_c[dom] == NULL || tail_coarse[dom] == NULL)
                     goto done;
             }
-            stab[dom] = (uint16_t *)scratch_get(
-                &arena->stab[dom],
-                (size_t)(ent_mode ? mag_nctx
-                                  : (scheme ? ZVX_NCTX234
-                                            : ZVX_NCTX60)) *
-                    ZVX_RANS_PROB_SIZE * sizeof(uint16_t));
-            fc[dom] = (uint32_t *)scratch_get(
-                &arena->fc[dom],
-                (size_t)(ent_mode ? mag_nctx
-                                  : (scheme ? ZVX_NCTX234
-                                            : ZVX_NCTX60)) *
-                    1024 * sizeof(uint32_t));
-            if (stab[dom] == NULL || fc[dom] == NULL)
-                goto done;
+            if (!ent_mode) {
+                old_coarse[dom] = (uint16_t *)scratch_get(
+                    &arena->old_coarse[dom],
+                    (size_t)(scheme ? ZVX_NCTX234
+                                     : ZVX_NCTX60) *
+                        256 * sizeof(uint16_t));
+                if (old_coarse[dom] == NULL)
+                    goto done;
+            }
+            if (!ent_mode) {
+                /* Old-mode stab/fc. New mode needs neither:
+                 * magnitude resolves through mag_coarse +
+                 * mag_fc_c (v0.32). */
+                stab[dom] = (uint16_t *)scratch_get(
+                    &arena->stab[dom],
+                    (size_t)(scheme ? ZVX_NCTX234
+                                     : ZVX_NCTX60) *
+                        ZVX_RANS_PROB_SIZE * sizeof(uint16_t));
+                fc[dom] = (uint32_t *)scratch_get(
+                    &arena->fc[dom],
+                    (size_t)(scheme ? ZVX_NCTX234
+                                     : ZVX_NCTX60) *
+                        1024 * sizeof(uint32_t));
+                if (stab[dom] == NULL || fc[dom] == NULL)
+                    goto done;
+            }
             for (si = 0; si < nsets; si++) {
                 int nctx, nsyms, fc_stride;
                 int kind, eg_order, count_order;
@@ -9303,51 +9440,153 @@ int zvx_codec17_decode_frame(const uint8_t *data, size_t len,
                             freqs[count - 1] =
                                 ZVX_RANS_PROB_SIZE - sum;
                         }
-                        if (count > 0) {
-                            uint32_t run = 0;
-                            for (e = 0; e < count; e++) {
-                                uint32_t slot;
-                                fc_c[syms[e]] =
-                                    freqs[e] | (run << 13);
-                                for (slot = run;
-                                     slot < run + freqs[e];
-                                     slot++)
-                                    stab_c[slot] = syms[e];
-                                run += freqs[e];
+                        if (ent_mode && si == 1) {
+                            /* Magnitude (v0.32): build the
+                             * coarse bucket map and the
+                             * stride-16 fc row directly from
+                             * the (sym, freq) ranges; the
+                             * 4096-entry stab row is never
+                             * filled (ambiguous buckets are
+                             * resolved by cumulative search
+                             * over the fc row in the decode
+                             * loop). Absent symbols get f = 0
+                             * and the cum of the next present
+                             * symbol, which makes that search
+                             * a branchless threshold count.
+                             * An empty context gets coarse 0
+                             * (symbol 0, f = 0: decode fails
+                             * on the zero frequency). */
+                            uint8_t *co = mag_coarse[dom] +
+                                          (size_t)c * 256;
+                            uint32_t *fcc = mag_fc_c[dom] +
+                                            (size_t)c * 16;
+                            if (count == 0) {
+                                memset(co, 0, 256);
+                                memset(fcc, 0,
+                                       16 * sizeof(uint32_t));
+                            } else {
+                                uint32_t run = 0;
+                                int k = 1;
+                                memset(co, 0xff, 256);
+                                fcc[0] = 0;
+                                for (e = 0; e < count; e++) {
+                                    uint32_t b0, b1;
+                                    while (k < syms[e])
+                                        fcc[k++] = run << 13;
+                                    fcc[k++] = freqs[e] |
+                                               (run << 13);
+                                    b0 = (run + 15) >> 4;
+                                    b1 = (run + freqs[e]) >> 4;
+                                    if (b1 > b0)
+                                        memset(co + b0,
+                                               (int)syms[e],
+                                               b1 - b0);
+                                    run += freqs[e];
+                                }
+                                while (k <= 8)
+                                    fcc[k++] = run << 13;
+                            }
+                        } else if (ent_mode && si == 3) {
+                            /* Tail (v0.32): coarse bucket map
+                             * from the ranges as above; the
+                             * stab row is filled only in the
+                             * at most two ambiguous buckets
+                             * per symbol (the decode loop's
+                             * fallback reads nothing else). */
+                            uint16_t *co = tail_coarse[dom] +
+                                           (size_t)c * 1024;
+                            if (count == 0) {
+                                memset(stab_c, 0,
+                                       (size_t)ZVX_RANS_PROB_SIZE *
+                                           sizeof(uint16_t));
+                                fc_c[0] = 0;
+                                memset(co, 0,
+                                       1024 * sizeof(uint16_t));
+                            } else {
+                                uint32_t run = 0;
+                                memset(co, 0xff,
+                                       1024 * sizeof(uint16_t));
+                                for (e = 0; e < count; e++) {
+                                    uint32_t end =
+                                        run + freqs[e];
+                                    uint32_t b0 = (run + 3) >> 2;
+                                    uint32_t b1 = end >> 2;
+                                    uint32_t b, slot;
+                                    fc_c[syms[e]] =
+                                        freqs[e] | (run << 13);
+                                    for (b = b0; b < b1; b++)
+                                        co[b] = syms[e];
+                                    if (run & 3u) {
+                                        uint32_t lim =
+                                            (run & ~3u) + 4;
+                                        if (lim > end)
+                                            lim = end;
+                                        for (slot = run;
+                                             slot < lim; slot++)
+                                            stab_c[slot] =
+                                                syms[e];
+                                    }
+                                    if ((end & 3u) &&
+                                        ((end - 1) >> 2 !=
+                                             run >> 2 ||
+                                         !(run & 3u))) {
+                                        for (slot = end & ~3u;
+                                             slot < end; slot++)
+                                            stab_c[slot] =
+                                                syms[e];
+                                    }
+                                    run = end;
+                                }
                             }
                         } else {
-                            memset(stab_c, 0,
-                                   (size_t)ZVX_RANS_PROB_SIZE *
-                                       sizeof(uint16_t));
-                            fc_c[0] = 0;
-                        }
-                    }
-                    if (ent_mode && si == 1) {
-                        uint8_t *co = mag_coarse[dom] +
-                                      (size_t)c * 256;
-                        uint32_t *fcc = mag_fc_c[dom] +
-                                        (size_t)c * 16;
-                        int b2;
-                        for (b2 = 0; b2 < 256; b2++) {
-                            uint16_t s0 = stab_c[b2 * 16];
-                            co[b2] = s0 == stab_c[b2 * 16 + 15]
-                                         ? (uint8_t)s0
-                                         : 0xffu;
-                        }
-                        memset(fcc, 0, 16 * sizeof(uint32_t));
-                        memcpy(fcc, fc_c,
-                               ZVX_MAG_SYMS * sizeof(uint32_t));
-                        if (count == 0)
-                            fcc[0] = 0;
-                    } else if (ent_mode && si == 3) {
-                        uint16_t *co = tail_coarse[dom] +
-                                       (size_t)c * 1024;
-                        int b2;
-                        for (b2 = 0; b2 < 1024; b2++) {
-                            uint16_t s0 = stab_c[b2 * 4];
-                            co[b2] = s0 == stab_c[b2 * 4 + 3]
-                                         ? s0
-                                         : 0xffffu;
+                            /* Old mode (v0.32): coarse
+                             * 16-slot bucket map (256
+                             * uint16 per context) from the
+                             * ranges; stab filled only in
+                             * ambiguous buckets, as tail. */
+                            uint16_t *co = old_coarse[dom] +
+                                           (size_t)c * 256;
+                            if (count == 0) {
+                                memset(co, 0,
+                                       256 * sizeof(uint16_t));
+                                fc_c[0] = 0;
+                            } else {
+                                uint32_t run = 0;
+                                memset(co, 0xff,
+                                       256 * sizeof(uint16_t));
+                                for (e = 0; e < count; e++) {
+                                    uint32_t end =
+                                        run + freqs[e];
+                                    uint32_t b0 =
+                                        (run + 15) >> 4;
+                                    uint32_t b1 = end >> 4;
+                                    uint32_t b, slot;
+                                    fc_c[syms[e]] =
+                                        freqs[e] | (run << 13);
+                                    for (b = b0; b < b1; b++)
+                                        co[b] = syms[e];
+                                    if (run & 15u) {
+                                        uint32_t lim =
+                                            (run & ~15u) + 16;
+                                        if (lim > end)
+                                            lim = end;
+                                        for (slot = run;
+                                             slot < lim; slot++)
+                                            stab_c[slot] =
+                                                syms[e];
+                                    }
+                                    if ((end & 15u) &&
+                                        ((end - 1) >> 4 !=
+                                             run >> 4 ||
+                                         !(run & 15u))) {
+                                        for (slot = end & ~15u;
+                                             slot < end; slot++)
+                                            stab_c[slot] =
+                                                syms[e];
+                                    }
+                                    run = end;
+                                }
+                            }
                         }
                     }
                 }
@@ -9429,6 +9668,7 @@ int zvx_codec17_decode_frame(const uint8_t *data, size_t len,
                     jobs[t].mag_coarse[dom] = mag_coarse[dom];
                     jobs[t].mag_fc_c[dom] = mag_fc_c[dom];
                     jobs[t].tail_coarse[dom] = tail_coarse[dom];
+                    jobs[t].old_coarse[dom] = old_coarse[dom];
                 }
                 jobs[t].result = -1;
                 pos += tlen;
