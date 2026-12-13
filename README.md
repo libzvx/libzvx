@@ -11,7 +11,7 @@ decodes faster.
 
 | | |
 |---|---|
-| **Version** | v0.30 (container v16) |
+| **Version** | v0.31 (container v17) |
 | **Extension / magic** | `.zvx` / `ZVX1` |
 | **Implementation** | C11, no dependencies |
 | **License** | MIT |
@@ -37,13 +37,19 @@ decodes faster.
   pattern, sign/magnitude on the previous symbol's class) —
   the split wins on real footage, the old structure on
   smooth content where its tables would dominate. In the
-  split mode each frame also exact-costs a richer context
-  set (flag split by gradient/branch, sign by channel-0
-  sign and magnitude class) against the base set, and the
-  pooled frequency tables are stored as packed bitstreams
-  (escape-min binary codes, magnitude bitmaps, derived last
-  frequency) — cheap tables are what make the richer
-  contexts pay. After the
+  split mode each of the four streams (flag, magnitude,
+  sign, tail) independently exact-costs a small set of
+  context schemes per frame — splits by gradient/branch,
+  channel-0 sign, current/previous magnitude class and
+  the left neighbour's residual magnitude/sign class —
+  signalled in one scheme byte, with the base scheme
+  always included so a frame never costs more than the
+  base set. The pooled frequency tables are stored as
+  packed bitstreams (escape-min binary codes, magnitude
+  bitmaps, derived last frequency) — cheap tables are
+  what make the richer contexts pay, especially on
+  textured content, where the left-neighbour schemes
+  measured -16.7% on a synthetic texture clip. After the
   first frame the encoder hints the previous frame's winner
   (with a sampled check of the other mode and an exact
   backstop every 16 frames), so it stops paying to cost
@@ -77,12 +83,12 @@ shot on 65 mm film). Full method and numbers in
 
 | Clip | ZVX | FFV1 | x264rgb lossless | ZVX enc / dec | FFV1 enc / dec |
 |------|-----|------|------------------|---------------|----------------|
-| footage 1280×720×30 | **30.48%** | 35.23% | 56.59% | 4.92 / 3.61 | 2.22 / 2.13 |
-| pan 1280×720×30 | **0.07%** | 7.60% | 4.57% | 1.83 / 0.95 | — |
-| ball 320×240×60 | **0.30%** | 15.13% | 1.04% | 0.59 / 0.24 | — |
-| noise 320×240×30 | **100.34%** | 110.96% | 100.29% | 0.33 / 0.04 | — |
+| footage 1280×720×30 | **30.47%** | 35.23% | 56.59% | 6.00 / 4.02 | 2.15 / 2.19 |
+| pan 1280×720×30 | **0.07%** | 7.60% | 4.57% | 2.11 / 1.05 | — |
+| ball 320×240×60 | **0.30%** | 15.13% | 1.04% | 0.68 / 0.21 | — |
+| noise 320×240×30 | **100.34%** | 110.96% | 100.29% | 0.35 / 0.03 | — |
 
-On real footage ZVX is **0.87× the size of FFV1** and **0.54×
+On real footage ZVX is **0.86× the size of FFV1** and **0.54×
 lossless x264rgb**. That was not always true: the first honest
 measurement (v0.7) put ZVX at 61.44% of raw, 1.74× FFV1. Every
 release since has been measured against that number, and the
@@ -98,6 +104,15 @@ encode -7%, decode -11% vs v0.28). v0.30 (packed table
 bitstreams + richer exact-costed contexts) is smaller
 again on every compressible clip — footage -1.14%, pan
 -6.1%, ball -13.7% vs v0.29 — at roughly v0.29 speed.
+v0.31 generalises the rich set into per-stream context
+schemes exact-costed independently per frame: footage
+-0.05% more (30.47% of raw), a synthetic texture clip
+-16.7%, other bench clips unchanged — at a real speed
+cost (interleaved A/B vs v0.30, median of 5: footage
+encode +14% single-thread / +11% default threads,
+decode +7-8%; byte-identical AVX2/SSSE3 speed work
+merged in the same release recovered about half of
+the encode regression the scheme costing introduced).
 Closing the remaining
 speed gap vs FFV1 is ongoing work.
 
@@ -166,15 +181,16 @@ ideas that were measured and rejected, is in [SPEC.md](SPEC.md).
 
 ZVX is developed in small, measured, incremental releases
 (v0.2, v0.3, …), each one benchmarked against FFV1 and lossless
-x264rgb before it ships. Current state: **v0.30** — smaller than
-FFV1 on real footage (0.87×), still slower; closing the speed
-gap is the active work. (v0.30, container v16, stores the
-pooled frequency tables as packed bitstreams and exact-costs
-a richer new-mode context set per frame; footage 30.83% ->
-30.48% of raw, pan -6.1%, ball -13.7%, demo -13.5%, noise
-unchanged. v0.29 reallocated the new entropy mode's contexts
-to neighbour-residual features; v0.28 added the Ylift colour
-transform.)
+x264rgb before it ships. Current state: **v0.31** — smaller than
+FFV1 on real footage (0.86×), still slower; closing the speed
+gap is the active work. (v0.31, container v17, exact-costs
+per-stream new-mode context schemes per frame, signalled in
+one scheme byte; footage 30.48% -> 30.47% of raw, synthetic
+texture -16.7%, pan/ball/demo/noise unchanged, encode/decode
+slower on footage as measured above. v0.30 stored the pooled
+frequency tables as packed bitstreams; v0.29 reallocated the
+new entropy mode's contexts to neighbour-residual features;
+v0.28 added the Ylift colour transform.)
 Known limitations: audio is PCM only, and playback is via the
 command-line tools (no player/ffmpeg integration yet).
 

@@ -11,16 +11,16 @@ extern "C" {
 #endif
 
 #define ZVX_VERSION_MAJOR 0
-#define ZVX_VERSION_MINOR 30
+#define ZVX_VERSION_MINOR 31
 #define ZVX_VERSION_PATCH 0
 
 /* Magic bytes at the start of every .zvx file: "ZVX1" */
 #define ZVX_MAGIC "ZVX1"
 #define ZVX_MAGIC_LEN 4
 
-/* Container version written in the file header (v16 for 8-bit
+/* Container version written in the file header (v17 for 8-bit
  * RGB, v3 when the stream needs HDR or alpha). */
-#define ZVX_CONTAINER_VERSION 16
+#define ZVX_CONTAINER_VERSION 17
 
 /* Error codes (0 = ok, negative = error). */
 #define ZVX_OK 0
@@ -78,10 +78,11 @@ typedef struct {
 typedef struct zvx_encoder zvx_encoder;
 typedef struct zvx_decoder zvx_decoder;
 
-/* Library version as "0.30.0". */
+/* Library version as "0.31.0". */
 const char *zvx_version_string(void);
 
-/* --- Encoder (v0.30: container v16 -- packed table
+/* --- Encoder (v0.31: container v17 -- per-stream
+ * new-mode context schemes over the v16 packed table
  * bitstreams, rich new-mode contexts chosen per frame by
  * exact costing (frame flag bit 3) and the
  * (3*AVG + (W+N-NW) + 1)/4 + (NE-N)/8 gradient-branch
@@ -100,7 +101,7 @@ size_t zvx_encode_frame_max_size(const zvx_video_info *video);
  * The first frame, or one encoded without a previous frame, is
  * automatically a keyframe. RGB only, 8/10/12/16-bit, with or
  * without alpha; YCbCr is still rejected. 8-bit RGB without
- * alpha uses the v16 codec (per-tile gate among RGB /
+ * alpha uses the v17 codec (per-tile gate among RGB /
  * YCoCg-R / Gdiff / Rdiff, or per-frame forced Ylift
  * transform, + MED/gradient-branch prediction +
  * frame-pooled packed-bitstream frequency tables with a
@@ -118,7 +119,8 @@ int zvx_encode_keyframe(zvx_encoder *enc, const zvx_frame *frame,
 zvx_decoder *zvx_decoder_create(void);
 void zvx_decoder_destroy(zvx_decoder *dec);
 /* Container version of the files this decoder reads: 16
- * (current, v0.30 8-bit RGB), 15 (v0.29 files), 14
+ * (current, v0.31 8-bit RGB), 16 (v0.30 files),
+ * 15 (v0.29 files), 14
  * (v0.28 files), 13
  * (v0.26/v0.27 files), 12
  * (v0.19-v0.25 files), 11

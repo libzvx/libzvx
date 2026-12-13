@@ -1,14 +1,22 @@
 # ZVX — Zero-loss Video eXtended
 
-## Specification v0.30 (DRAFT)
+## Specification v0.31 (DRAFT)
 
 - **Format name:** ZVX — *Zero-loss Video eXtended*
 - **File extension:** `.zvx`
 - **MIME type:** `video/x-zvx` (proposed)
 - **Magic bytes:** `ZVX1` (`0x5A 0x56 0x58 0x31`) at offset 0
 - **License:** MIT (see LICENSE)
-- **Status:** DRAFT — open questions marked with [?]. Container v16
-  is implemented in libzvx 0.30.0 (stores the frame-pooled
+- **Status:** DRAFT — open questions marked with [?]. Container v17
+  is implemented in libzvx 0.31.0 (per-stream new-mode
+  context schemes exact-costed independently per frame,
+  signalled in one scheme byte present iff frame flag
+  bit 3 is set; footage 30.48% -> 30.47% of raw, a
+  synthetic texture clip -16.7%, pan/ball/demo/noise
+  unchanged, footage encode/decode slower as measured
+  in BENCHMARKS.md; frame format in src/codec17.h,
+  otherwise identical to v16. Container v16 was
+  implemented in libzvx 0.30.0 (stores the frame-pooled
   frequency tables as packed bitstreams — escape-min binary
   codes, magnitude bitmaps, generic Exp-Golomb gaps/freqs
   with the last frequency derived from the 4096 sum — and,
@@ -448,7 +456,7 @@ Pipeline per tile: **predict → residual → entropy-code**.
   with the inter predictor defined as the transform of the RGB
   motion-compensated pixel (half-pel averaging in RGB first).
 
-### 4.2 Entropy coding (implemented in v0.3, extended in v0.4, v0.8, v0.11, v0.12, v0.13, v0.16, v0.26, v0.29, v0.30)
+### 4.2 Entropy coding (implemented in v0.3, extended in v0.4, v0.8, v0.11, v0.12, v0.13, v0.16, v0.26, v0.29, v0.30, v0.31)
 
 - Residuals are zigzag-mapped to unsigned values 0..2*(2^bit_depth
   - 1) (0..510 at 8-bit, 0..131070 at 16-bit) and coded with
@@ -648,6 +656,48 @@ Pipeline per tile: **predict → residual → entropy-code**.
   +8,844 bytes if forced rich; the choice keeps it on
   base). Pan/ball/demo stay on the old entropy mode and
   gain from the packed tables alone.
+- **Per-stream context schemes (v0.31, container v17):**
+  v16 exact-costed one rich context set against the base
+  set for the whole new entropy mode. v17 generalises
+  this: each of the four streams (flag, magnitude, sign,
+  tail) independently exact-costs a small scheme set per
+  frame (pooled tables + cross-entropy, summed over the
+  frame's coded transforms; the base scheme is always
+  included, so new mode never costs more than v16's
+  base/rich choice on the same residuals). Schemes are
+  signalled in one scheme byte after the frame flags,
+  present iff frame flag bit 3 is set (new mode with at
+  least one non-base scheme; all-base frames omit it and
+  cost exactly the v16 base size): bits 0-1 flag, 2-3
+  sign, 4-5 magnitude, 6 tail, 7 reserved zero. With
+  wmag7 = left-neighbour (W, same channel) residual
+  magnitude class (cuts 1/2/3/4/6/8, 0 at the left tile
+  edge), wsign3 = W residual sign class, prevmag6 =
+  previous-symbol magnitude class (cuts 1/2/3/6/8),
+  echsign = channel-0 sign class (0 for channel 0):
+  flag {base 402; base<384 by grad x branch + band-3/
+  inter by wmag7 = 2,430; base x wmag7 = 2,814};
+  sign {base 270; base x echsign x current-magnitude
+  class (1 / 2-3 / >=4) = 2,430; base x wsign3 x
+  (mag>=8) = 1,620}; magnitude {base 252; magbase x
+  prevmag6 = 378; base x wmag7 = 1,764}; tail {base 12;
+  base x grad x wmag5 = 120}. All features are
+  decoder-known. Chosen by exact costing on real
+  residuals (baseline within 0.12%): stacking further
+  splits on the v16 rich set loses on footage; the
+  texture win lives in W-residual features, including
+  the band-3/inter flag split v16 skipped. Measured:
+  footage 25,282,556 -> 25,269,274 bytes (-0.05%,
+  30.47% of raw, 0.86x FFV1), synthetic texture
+  4,176,378 -> 3,481,239 (-16.7%), pan/ball/demo/noise
+  unchanged. Trade-off: union histogramming + costing
+  11 scheme sets costs encode/decode time (interleaved
+  A/B vs v0.30: footage encode +14% 1-thread, decode
+  +7%; byte-identical AVX2/SSSE3 speed work merged in
+  the same release recovered about half the encode
+  regression). Future context ideas plug in as new
+  schemes (at most 3 per stream, 2 for tail) without
+  another format break.
 - **Raw fallback:** if the coded form is larger than the raw pixels,
   the tile is stored raw instead. A tile therefore never grows
   beyond raw size + 9 bytes. Pure noise hits this fallback. A tile
@@ -1044,12 +1094,25 @@ u32 tile_w, u32 tile_h, u8 tile_flags, then pixel data
     is not a multiple of 4 (undecodable stream; bench
     geometries never hit it) — fixed before release, with
     regression tests. Done (libzvx 0.30.0).
-31. **v0.31** — Next incremental release; scope set by the next
-    cycle run (candidates: texture-oriented context scheme
-    from v0.30 scouting — sign ech_wsign / flag grad_wmag3
-    as a third exact-costed scheme; gate-sample /
-    mode-decide vectorisation; decode-loop layout;
-    §9 open questions).
+31. **v0.31** — Per-stream new-mode context schemes
+    exact-costed independently per frame (scheme byte,
+    §4.2), container v17 (frame format in src/codec17.h;
+    otherwise identical to v16), plus byte-identical
+    AVX2/SSSE3 speed work (five-pixel prediction,
+    mode-decide costing, MC plane rows, pack/unpack,
+    gate transform frame, decode clones). Footage
+    30.48% -> 30.47% of raw (-0.05%; 0.86x FFV1, 0.54x
+    x264rgb), synthetic texture -16.7%, pan/ball/demo/
+    noise unchanged; footage encode +14% / decode +7%
+    single-thread vs v0.30 (interleaved A/B). Independent
+    review caught a flag-scheme context-count error
+    (2,454 vs the 2,430 ids actually generated; 24 dead
+    table contexts per frame) — fixed before release,
+    with v17 regression tests. Done (libzvx 0.31.0).
+32. **v0.32** — Next incremental release; scope set by the next
+    cycle run (candidates: speed recovery for scheme
+    costing/histogramming and mag/tail decode table
+    build; mag wmag8 scheme; §9 open questions).
 
 ## 9. Open questions [?]
 

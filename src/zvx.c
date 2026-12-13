@@ -1,4 +1,5 @@
-/* zvx.c - libzvx implementation (v0.30: container v16 --
+/* zvx.c - libzvx implementation (v0.31: container v17 --
+ * per-stream new-mode context schemes over the v16
  * packed table bitstreams, rich new-mode contexts chosen
  * per frame by exact costing (frame flag bit 3) and the
  * (3*AVG + (W+N-NW) + 1)/4 + (NE-N)/8 gradient-branch
@@ -37,7 +38,9 @@
  * files) lives in codec13.c. The v14 frame codec lives in
  * codec14.c and is kept for v0.28 files. The v15 frame
  * codec lives in codec15.c and is kept for v0.29 files.
- * The v16 frame codec lives in codec16.c. This file
+ * The v16 frame codec lives in codec16.c and is kept for
+ * v0.30 files. The v17 frame codec lives in codec17.c.
+ * This file
  * holds the public API: version, magic
  * check, encoder / decoder contexts, frame encode / decode, and
  * container I/O.
@@ -59,9 +62,17 @@
 #include "codec14.h"
 #include "codec15.h"
 #include "codec16.h"
+#include "codec17.h"
 
 #include <stdlib.h>
 #include <string.h>
+#if (defined(__x86_64__) || defined(__i386__)) && \
+    (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#define ZVX_HAVE_SSSE3_RT 1
+#else
+#define ZVX_HAVE_SSSE3_RT 0
+#endif
 
 /* Container layout (SPEC.md §3), all integers little-endian:
  *   header:  "ZVX1" u8 version u8 flags u16 header_size (= 8)
@@ -158,7 +169,7 @@ struct zvx_encoder {
     int have_prev;
     uint16_t *prev_planes[4]; /* previous frame, planar (v3) */
     int have_prev_planes;
-    zvx_codec16_ent_state ent_state; /* v0.27 mode hint */
+    zvx_codec17_ent_state ent_state; /* v0.27 mode hint */
 };
 
 struct zvx_decoder {
@@ -168,10 +179,10 @@ struct zvx_decoder {
     uint16_t *ref_planes[4]; /* last decoded frame, planar (v3) */
     uint32_t ref_planes_w, ref_planes_h;
     int have_ref_planes;
-    int container_version; /* 1..16, default 16 */
+    int container_version; /* 1..17, default 17 */
 };
 
-/* Container version for a stream: v16 for 8-bit RGB without
+/* Container version for a stream: v17 for 8-bit RGB without
  * alpha (per-frame transform policy + frame-pooled
  * frequency tables + per-frame entropy-mode choice +
  * bit-packed mode/MV section + mode-shift intra bias), v3
@@ -179,7 +190,7 @@ struct zvx_decoder {
  * read, never written. */
 static int container_version_for(const zvx_video_info *video)
 {
-    return (video->bit_depth > 8 || video->has_alpha) ? 3 : 16;
+    return (video->bit_depth > 8 || video->has_alpha) ? 3 : 17;
 }
 
 /* Free a planar reference and null the pointers. */
@@ -280,7 +291,7 @@ void zvx_decoder_set_container_version(zvx_decoder *dec, int version)
 {
     if (dec == NULL)
         return;
-    if (version >= 1 && version <= 16)
+    if (version >= 1 && version <= 17)
         dec->container_version = version;
 }
 
@@ -291,22 +302,158 @@ size_t zvx_encode_frame_max_size(const zvx_video_info *video)
     if (!video_info_valid(video))
         return 0;
     if (video->bit_depth == 8 && !video->has_alpha)
-        return zvx_codec16_max_size(video->width, video->height);
+        return zvx_codec17_max_size(video->width, video->height);
     return zvx_codec3_max_size(video->width, video->height,
                                video->has_alpha);
 }
 
-/* Pack planar 16-bit planes into packed RGB24. Caller frees. */
+/* Pack planar 16-bit planes into packed RGB24 (low byte of
+ * each sample), and the inverse unpack. SSSE3 shuffle
+ * versions (v0.31 speed, runtime-dispatched; the scalar
+ * loops remain the fallback and handle the <16-pixel row
+ * tail): 16 pixels at a time, pshufb deinterleave /
+ * interleave. Same bytes as the scalar loops for every
+ * input (pack masks to the low byte via packus after an
+ * AND with 0xff, exactly the scalar & 0xff). */
+#if ZVX_HAVE_SSSE3_RT
+static __attribute__((target("ssse3"))) void
+unpack_row_ssse3(const uint8_t *src, uint16_t *dst0,
+                 uint16_t *dst1, uint16_t *dst2, uint32_t w)
+{
+    static const int8_t sh[3][3][16] = {
+        { { 0, 3, 6, 9, 12, 15, -1, -1, -1, -1, -1, -1, -1,
+            -1, -1, -1 },
+          { -1, -1, -1, -1, -1, -1, 2, 5, 8, 11, 14, -1, -1,
+            -1, -1, -1 },
+          { -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 1, 4,
+            7, 10, 13 } },
+        { { 1, 4, 7, 10, 13, -1, -1, -1, -1, -1, -1, -1, -1,
+            -1, -1, -1 },
+          { -1, -1, -1, -1, -1, 0, 3, 6, 9, 12, 15, -1, -1,
+            -1, -1, -1 },
+          { -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 2, 5,
+            8, 11, 14 } },
+        { { 2, 5, 8, 11, 14, -1, -1, -1, -1, -1, -1, -1, -1,
+            -1, -1, -1 },
+          { -1, -1, -1, -1, -1, 1, 4, 7, 10, 13, -1, -1, -1,
+            -1, -1, -1 },
+          { -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 0, 3, 6,
+            9, 12, 15 } }
+    };
+    uint32_t x;
+    __m128i zero = _mm_setzero_si128();
+    for (x = 0; x + 16 <= w; x += 16) {
+        const uint8_t *sp = src + (size_t)x * 3;
+        __m128i r0 = _mm_loadu_si128((const __m128i *)sp);
+        __m128i r1 = _mm_loadu_si128((const __m128i *)(sp + 16));
+        __m128i r2 = _mm_loadu_si128((const __m128i *)(sp + 32));
+        uint16_t *dst[3] = { dst0 + x, dst1 + x, dst2 + x };
+        int ch;
+        for (ch = 0; ch < 3; ch++) {
+            __m128i v = _mm_or_si128(
+                _mm_shuffle_epi8(
+                    r0, _mm_loadu_si128(
+                            (const __m128i *)sh[ch][0])),
+                _mm_or_si128(
+                    _mm_shuffle_epi8(
+                        r1, _mm_loadu_si128(
+                                (const __m128i *)sh[ch][1])),
+                    _mm_shuffle_epi8(
+                        r2, _mm_loadu_si128(
+                                (const __m128i *)sh[ch][2]))));
+            _mm_storeu_si128((__m128i *)dst[ch],
+                             _mm_unpacklo_epi8(v, zero));
+            _mm_storeu_si128((__m128i *)(dst[ch] + 8),
+                             _mm_unpackhi_epi8(v, zero));
+        }
+    }
+}
+static __attribute__((target("ssse3"))) void
+pack_row_ssse3(const uint16_t *src0, const uint16_t *src1,
+               const uint16_t *src2, uint8_t *dst, uint32_t w)
+{
+    static const int8_t sh[3][3][16] = {
+        { { 0, -1, -1, 1, -1, -1, 2, -1, -1, 3, -1, -1, 4,
+            -1, -1, 5 },
+          { -1, 0, -1, -1, 1, -1, -1, 2, -1, -1, 3, -1, -1,
+            4, -1, -1 },
+          { -1, -1, 0, -1, -1, 1, -1, -1, 2, -1, -1, 3, -1,
+            -1, 4, -1 } },
+        { { -1, -1, 6, -1, -1, 7, -1, -1, 8, -1, -1, 9, -1,
+            -1, 10, -1 },
+          { 5, -1, -1, 6, -1, -1, 7, -1, -1, 8, -1, -1, 9,
+            -1, -1, 10 },
+          { -1, 5, -1, -1, 6, -1, -1, 7, -1, -1, 8, -1, -1,
+            9, -1, -1 } },
+        { { -1, 11, -1, -1, 12, -1, -1, 13, -1, -1, 14, -1,
+            -1, 15, -1, -1 },
+          { -1, -1, 11, -1, -1, 12, -1, -1, 13, -1, -1, 14,
+            -1, -1, 15, -1 },
+          { 10, -1, -1, 11, -1, -1, 12, -1, -1, 13, -1, -1,
+            14, -1, -1, 15 } }
+    };
+    uint32_t x;
+    __m128i mask = _mm_set1_epi16(0xff);
+    for (x = 0; x + 16 <= w; x += 16) {
+        const uint16_t *src[3] = { src0 + x, src1 + x,
+                                   src2 + x };
+        __m128i v[3];
+        int ch, reg;
+        for (ch = 0; ch < 3; ch++) {
+            __m128i lo = _mm_and_si128(
+                _mm_loadu_si128((const __m128i *)src[ch]),
+                mask);
+            __m128i hi = _mm_and_si128(
+                _mm_loadu_si128(
+                    (const __m128i *)(src[ch] + 8)),
+                mask);
+            v[ch] = _mm_packus_epi16(lo, hi);
+        }
+        for (reg = 0; reg < 3; reg++) {
+            __m128i out = _mm_or_si128(
+                _mm_shuffle_epi8(
+                    v[0], _mm_loadu_si128(
+                              (const __m128i *)sh[reg][0])),
+                _mm_or_si128(
+                    _mm_shuffle_epi8(
+                        v[1], _mm_loadu_si128(
+                                  (const __m128i *)sh[reg][1])),
+                    _mm_shuffle_epi8(
+                        v[2], _mm_loadu_si128(
+                                  (const __m128i *)sh[reg][2]))));
+            _mm_storeu_si128(
+                (__m128i *)(dst + (size_t)x * 3 + 16 * reg),
+                out);
+        }
+    }
+}
+#endif /* ZVX_HAVE_SSSE3_RT */
+
 static uint8_t *pack_frame(const zvx_frame *frame, uint32_t w,
                            uint32_t h)
 {
     uint8_t *packed = (uint8_t *)malloc((size_t)w * h * 3);
-    uint32_t x, y;
+    uint32_t x, y, x0 = 0;
 
     if (packed == NULL)
         return NULL;
+#if ZVX_HAVE_SSSE3_RT
+    if (__builtin_cpu_supports("ssse3"))
+        x0 = w & ~15u;
+#endif
     for (y = 0; y < h; y++) {
-        for (x = 0; x < w; x++) {
+#if ZVX_HAVE_SSSE3_RT
+        if (x0 != 0)
+            pack_row_ssse3(
+                frame->planes[0] +
+                    (size_t)y * frame->stride[0],
+                frame->planes[1] +
+                    (size_t)y * frame->stride[1],
+                frame->planes[2] +
+                    (size_t)y * frame->stride[2],
+                packed + (size_t)y * w * 3, w);
+#endif
+        for (x = x0; x < w; x++) {
             size_t dst = ((size_t)y * w + x) * 3;
             packed[dst + 0] =
                 (uint8_t)(frame->planes[0][(size_t)y * frame->stride[0] + x] & 0xffu);
@@ -323,10 +470,26 @@ static uint8_t *pack_frame(const zvx_frame *frame, uint32_t w,
 static void unpack_frame(const uint8_t *packed, zvx_frame *frame,
                          uint32_t w, uint32_t h)
 {
-    uint32_t x, y;
+    uint32_t x, y, x0 = 0;
 
+#if ZVX_HAVE_SSSE3_RT
+    if (__builtin_cpu_supports("ssse3"))
+        x0 = w & ~15u;
+#endif
     for (y = 0; y < h; y++) {
-        for (x = 0; x < w; x++) {
+#if ZVX_HAVE_SSSE3_RT
+        if (x0 != 0)
+            unpack_row_ssse3(
+                packed + (size_t)y * w * 3,
+                frame->planes[0] +
+                    (size_t)y * frame->stride[0],
+                frame->planes[1] +
+                    (size_t)y * frame->stride[1],
+                frame->planes[2] +
+                    (size_t)y * frame->stride[2],
+                w);
+#endif
+        for (x = x0; x < w; x++) {
             size_t src = ((size_t)y * w + x) * 3;
             frame->planes[0][(size_t)y * frame->stride[0] + x] = packed[src + 0];
             frame->planes[1][(size_t)y * frame->stride[1] + x] = packed[src + 1];
@@ -335,7 +498,7 @@ static void unpack_frame(const uint8_t *packed, zvx_frame *frame,
     }
 }
 
-static int encode_frame_v16(zvx_encoder *enc, const zvx_frame *frame,
+static int encode_frame_v17(zvx_encoder *enc, const zvx_frame *frame,
                            int keyframe, uint8_t *out, size_t out_cap,
                            size_t *out_len);
 static int encode_frame_v3(zvx_encoder *enc, const zvx_frame *frame,
@@ -369,23 +532,24 @@ static int encode_frame_inner(zvx_encoder *enc, const zvx_frame *frame,
         return ZVX_ERR_BAD_PARAM;
 
     if (enc->video.bit_depth == 8 && !enc->video.has_alpha)
-        return encode_frame_v16(enc, frame, keyframe, out, out_cap,
+        return encode_frame_v17(enc, frame, keyframe, out, out_cap,
                                out_len);
     return encode_frame_v3(enc, frame, keyframe, out, out_cap, out_len);
 }
 
-/* 8-bit RGB, no alpha: v16 codec (per-frame transform
+/* 8-bit RGB, no alpha: v17 codec (per-frame transform
  * policy decision + MED/gradient-branch prediction +
  * frame-pooled packed-bitstream frequency tables,
  * per-frame exact-costed choice between the
  * 60/234-context structure and the flag/magnitude/sign/
- * tail structure (rich contexts when flag bit 3 is set),
+ * tail structure (per-stream context schemes chosen by
+ * exact costing, signalled in a scheme byte),
  * interleaved 4-state rANS, entropy mode decision,
  * bit-packed mode/MV section, mode-shift intra bias,
- * codec16.c). The packed-RGB24
+ * codec17.c). The packed-RGB24
  * reference handling is the same as the old v2 path; only the
  * frame codec changed. */
-static int encode_frame_v16(zvx_encoder *enc, const zvx_frame *frame,
+static int encode_frame_v17(zvx_encoder *enc, const zvx_frame *frame,
                            int keyframe, uint8_t *out, size_t out_cap,
                            size_t *out_len)
 {
@@ -393,14 +557,14 @@ static int encode_frame_v16(zvx_encoder *enc, const zvx_frame *frame,
     uint32_t w = enc->video.width, h = enc->video.height;
     size_t need, got;
 
-    need = zvx_codec16_max_size(w, h);
+    need = zvx_codec17_max_size(w, h);
     if (need == 0 || out_cap < need)
         return ZVX_ERR_BUFFER;
 
     packed = pack_frame(frame, w, h);
     if (packed == NULL)
         return ZVX_ERR_IO;
-    got = zvx_codec16_encode_frame_hint(packed,
+    got = zvx_codec17_encode_frame_hint(packed,
                                   keyframe ? NULL
                                            : (enc->have_prev ? enc->prev
                                                              : NULL),
@@ -512,6 +676,8 @@ static int decode_frame_v12(zvx_decoder *dec, const uint8_t *data,
                             size_t len, zvx_frame *frame);
 static int decode_frame_v13(zvx_decoder *dec, const uint8_t *data,
                             size_t len, zvx_frame *frame);
+static int decode_frame_v17(zvx_decoder *dec, const uint8_t *data,
+                           size_t len, zvx_frame *frame);
 static int decode_frame_v16(zvx_decoder *dec, const uint8_t *data,
                            size_t len, zvx_frame *frame);
 static int decode_frame_v15(zvx_decoder *dec, const uint8_t *data,
@@ -561,6 +727,8 @@ int zvx_decode_frame(zvx_decoder *dec, const uint8_t *data, size_t len,
         return decode_frame_v12(dec, data, len, frame);
     if (dec->container_version == 13)
         return decode_frame_v13(dec, data, len, frame);
+    if (dec->container_version == 17)
+        return decode_frame_v17(dec, data, len, frame);
     if (dec->container_version == 16)
         return decode_frame_v16(dec, data, len, frame);
     if (dec->container_version == 15)
@@ -1045,6 +1213,43 @@ static int decode_frame_v14(zvx_decoder *dec, const uint8_t *data,
     return ZVX_OK;
 }
 
+/* Container v17 file (v0.31): codec17.c, 8-bit RGB. */
+static int decode_frame_v17(zvx_decoder *dec, const uint8_t *data,
+                            size_t len, zvx_frame *frame)
+{
+    uint8_t *packed;
+    uint32_t w = frame->width, h = frame->height;
+    int rc;
+
+    packed = (uint8_t *)malloc((size_t)w * h * 3);
+    if (packed == NULL)
+        return ZVX_ERR_IO;
+    rc = zvx_codec17_decode_frame(data, len,
+                                  dec->have_ref ? dec->ref : NULL,
+                                  packed, w, h);
+    if (rc != 0) {
+        free(packed);
+        return ZVX_ERR_CORRUPT;
+    }
+    unpack_frame(packed, frame, w, h);
+    /* Keep this frame as the reference for the next one. */
+    if (dec->ref == NULL || dec->ref_w != w || dec->ref_h != h) {
+        free(dec->ref);
+        dec->ref = (uint8_t *)malloc((size_t)w * h * 3);
+        if (dec->ref == NULL) {
+            free(packed);
+            return ZVX_ERR_IO;
+        }
+        dec->ref_w = w;
+        dec->ref_h = h;
+    }
+    memcpy(dec->ref, packed, (size_t)w * h * 3);
+    dec->have_ref = 1;
+    free(packed);
+    return ZVX_OK;
+}
+
+/* Container v16 file (v0.30): codec16.c, 8-bit RGB. */
 static int decode_frame_v16(zvx_decoder *dec, const uint8_t *data,
                             size_t len, zvx_frame *frame)
 {
@@ -1255,7 +1460,7 @@ int zvx_read_header_ex(FILE *f, zvx_video_info *video,
         return rc == ZVX_ERR_EOF ? ZVX_ERR_CORRUPT : rc;
     if (zvx_check_magic(hdr, ZVX_MAGIC_LEN) != ZVX_OK)
         return ZVX_ERR_BAD_MAGIC;
-    if (hdr[4] < 1 || hdr[4] > 16)
+    if (hdr[4] < 1 || hdr[4] > 17)
         return ZVX_ERR_CORRUPT;
     if (read_u16le(hdr + 6) != ZVX_HEADER_LEN)
         return ZVX_ERR_CORRUPT;

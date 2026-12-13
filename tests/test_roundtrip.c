@@ -617,7 +617,7 @@ static void test_inter_sequence(void)
     }
     /* The 8-bit frames below are v14 payloads; the decoder must be
      * told (in real use the version comes from the file header). */
-    zvx_decoder_set_container_version(dec, 16);
+    zvx_decoder_set_container_version(dec, 17);
     r = (uint16_t *)malloc(n * sizeof(uint16_t));
     g = (uint16_t *)malloc(n * sizeof(uint16_t));
     b = (uint16_t *)malloc(n * sizeof(uint16_t));
@@ -729,7 +729,7 @@ static void test_predicted_without_ref(void)
     vi.transfer = ZVX_TRANSFER_SDR;
     enc = zvx_encoder_create(&vi, NULL);
     dec = zvx_decoder_create();
-    zvx_decoder_set_container_version(dec, 16);
+    zvx_decoder_set_container_version(dec, 17);
     r = (uint16_t *)malloc(n * sizeof(uint16_t));
     g = (uint16_t *)malloc(n * sizeof(uint16_t));
     b = (uint16_t *)malloc(n * sizeof(uint16_t));
@@ -867,6 +867,7 @@ out:
 #include "codec13.h"
 #include "codec14.h"
 #include "codec16.h"
+#include "codec17.h"
 
 /* Gradient scaled to the bit depth, shifted by `shift` pixels. */
 static void fill_gradient_depth(uint16_t *r, uint16_t *g, uint16_t *b,
@@ -4391,6 +4392,105 @@ static void test_codec16_frames(void)
     }
 }
 
+/* Container v17 (v0.31): per-stream new-mode context
+ * schemes exact-costed per frame, signalled in a scheme
+ * byte present iff frame flag bit 3 is set. */
+static void test_codec17_frames(void)
+{
+    /* Odd geometry, n % 4 != 0: round-trip keyframe and
+     * predicted frame (the v0.30 fused-lane lesson). */
+    {
+        const uint32_t w = 127, h = 65;
+        size_t raw = (size_t)w * h * 3;
+        uint8_t *px = (uint8_t *)malloc(raw);
+        uint8_t *prev = (uint8_t *)malloc(raw);
+        uint8_t *dec = (uint8_t *)malloc(raw);
+        size_t max_coded = zvx_codec17_max_size(w, h);
+        uint8_t *coded = (uint8_t *)malloc(max_coded);
+        size_t len = 0;
+        CHECK(px != NULL && prev != NULL && dec != NULL &&
+                  coded != NULL,
+              "v17 127x65 setup");
+        if (px != NULL && prev != NULL && dec != NULL &&
+            coded != NULL) {
+            fill_v16_content(px, w, h, 1, 0);
+            len = zvx_codec17_encode_frame(px, NULL, 1, w, h,
+                                           coded, max_coded);
+            CHECK(len > 0 &&
+                      zvx_codec17_decode_frame(coded, len, NULL,
+                                               dec, w, h) == 0 &&
+                      memcmp(px, dec, raw) == 0,
+                  "v17 127x65 keyframe bit-exact");
+            memcpy(prev, px, raw);
+            fill_v16_content(px, w, h, 1, 1);
+            len = zvx_codec17_encode_frame(px, prev, 0, w, h,
+                                           coded, max_coded);
+            CHECK(len > 0 &&
+                      zvx_codec17_decode_frame(coded, len, prev,
+                                               dec, w, h) == 0 &&
+                      memcmp(px, dec, raw) == 0,
+                  "v17 127x65 predicted bit-exact");
+        }
+        free(px);
+        free(prev);
+        free(dec);
+        free(coded);
+    }
+
+    /* Fine-pattern content picks the new entropy mode with
+     * a non-base scheme (flag bits 2 and 3, scheme byte at
+     * offset 9); invalid scheme values, the reserved scheme
+     * bit, reserved flag bits and truncation are rejected. */
+    {
+        const uint32_t w = 320, h = 240;
+        size_t raw = (size_t)w * h * 3;
+        uint8_t *px = (uint8_t *)malloc(raw);
+        uint8_t *dec = (uint8_t *)malloc(raw);
+        size_t max_coded = zvx_codec17_max_size(w, h);
+        uint8_t *coded = (uint8_t *)malloc(max_coded);
+        size_t len = 0;
+        CHECK(px != NULL && dec != NULL && coded != NULL,
+              "v17 scheme setup");
+        if (px != NULL && dec != NULL && coded != NULL) {
+            fill_v16_content(px, w, h, 1, 0);
+            len = zvx_codec17_encode_frame(px, NULL, 1, w, h,
+                                           coded, max_coded);
+            CHECK(len > 10 && (coded[8] & 0x0c) == 0x0c,
+                  "v17 pattern picks new mode + scheme byte");
+            CHECK(len > 0 &&
+                      zvx_codec17_decode_frame(coded, len, NULL,
+                                               dec, w, h) == 0 &&
+                      memcmp(px, dec, raw) == 0,
+                  "v17 scheme keyframe bit-exact");
+            if (len > 10 && (coded[8] & 0x08) != 0) {
+                uint8_t saved = coded[9];
+                coded[9] = (uint8_t)((saved & 0xfc) | 0x03);
+                CHECK(zvx_codec17_decode_frame(coded, len, NULL,
+                                               dec, w, h) != 0,
+                      "v17 invalid flag scheme rejected");
+                coded[9] = (uint8_t)(saved | 0x80);
+                CHECK(zvx_codec17_decode_frame(coded, len, NULL,
+                                               dec, w, h) != 0,
+                      "v17 reserved scheme bit rejected");
+                coded[9] = saved;
+                saved = coded[8];
+                coded[8] = (uint8_t)(saved | 0x10);
+                CHECK(zvx_codec17_decode_frame(coded, len, NULL,
+                                               dec, w, h) != 0,
+                      "v17 reserved flag bit rejected");
+                coded[8] = saved;
+                CHECK(zvx_codec17_decode_frame(coded, len / 2,
+                                               NULL, dec, w,
+                                               h) != 0,
+                      "v17 truncated frame rejected");
+            }
+        }
+        free(px);
+        free(dec);
+        free(coded);
+    }
+}
+
 /* Backward compatibility: v0.26/v0.27 (container v13) payloads
  * still decode through the public decoder. */
 static void test_v13_backward_compat(void)
@@ -5149,13 +5249,13 @@ static void test_container_io(void)
           "container io: v14 payload written");
     rewind(f);
     rc = zvx_read_header_ex(f, &vi2, NULL, &has_audio, &version);
-    CHECK(rc == ZVX_OK && version == 16,
-          "container io: 8-bit file reads back as version 16");
+    CHECK(rc == ZVX_OK && version == 17,
+          "container io: 8-bit file reads back as version 17");
     rc = zvx_read_frame(f, &type, &frame_no, &payload, &payload_len);
     CHECK(rc == ZVX_OK && type == 'V',
           "container io: v14 frame read back");
     dec = zvx_decoder_create();
-    zvx_decoder_set_container_version(dec, 16);
+    zvx_decoder_set_container_version(dec, 17);
     memset(&frame, 0, sizeof(frame));
     frame.width = w;
     frame.height = h;
@@ -5225,7 +5325,7 @@ int main(void)
     dec = zvx_decoder_create();
     /* The 8-bit frames below are v14 payloads; the decoder must be
      * told (in real use the version comes from the file header). */
-    zvx_decoder_set_container_version(dec, 16);
+    zvx_decoder_set_container_version(dec, 17);
     CHECK(enc != NULL, "encoder context created");
     CHECK(dec != NULL, "decoder context created");
     if (enc == NULL || dec == NULL)
@@ -5364,6 +5464,7 @@ int main(void)
     test_codec14_frames();
     test_codec14_tpolicy();
     test_codec16_frames();
+    test_codec17_frames();
     test_v13_backward_compat();
     test_v12_backward_compat();
     test_v11_backward_compat();
