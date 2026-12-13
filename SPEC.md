@@ -1,14 +1,25 @@
 # ZVX — Zero-loss Video eXtended
 
-## Specification v0.28 (DRAFT)
+## Specification v0.29 (DRAFT)
 
 - **Format name:** ZVX — *Zero-loss Video eXtended*
 - **File extension:** `.zvx`
 - **MIME type:** `video/x-zvx` (proposed)
 - **Magic bytes:** `ZVX1` (`0x5A 0x56 0x58 0x31`) at offset 0
 - **License:** MIT (see LICENSE)
-- **Status:** DRAFT — open questions marked with [?]. Container v14
-  is implemented in libzvx 0.28.0 (adds the Ylift colour
+- **Status:** DRAFT — open questions marked with [?]. Container v15
+  is implemented in libzvx 0.29.0 (reallocates the new entropy
+  mode's contexts to decoder-known neighbour-residual features
+  — flag 402 contexts on the W/N/NN/NE/WW/NW residual-zero
+  pattern, sign 270 on the previous symbol's sign class,
+  magnitude 252 on the previous-magnitude class — and blends
+  the MED gradient-branch predictor to (3*AVG(W,N)+W+N-NW)/4;
+  footage 31.42% -> 30.83% of raw, 0.89x -> 0.88x FFV1,
+  pan/ball/noise/demo unchanged, encode/decode faster than
+  v0.28 via SSE2 intra prediction and sampled-mode symbol
+  lists; frame format in src/codec15.h, otherwise identical
+  to v14. Container v14 was implemented in libzvx 0.28.0
+  (adds the Ylift colour
   transform as transform 4 — tile_flags bits 1..3, mask
   bit 4 — chosen per frame against the per-tile four-way
   gate by aggregated sampled gate estimates; footage
@@ -194,6 +205,18 @@ Each frame starts with a 12-byte header:
 | payload_len | u32 |
 | reserved | u16 (0) |
 
+- Video payload (v15, container version 15): as v14
+  (below), except the new entropy mode's contexts are the
+  neighbour-feature ones (§4.2: flag 402, magnitude 252,
+  sign 270, tail 12 contexts) and the intra predictor is
+  the (3*AVG(W, N) + W + N - NW) / 4 blend in the MED
+  gradient branch (§4.1). Full format in src/codec15.h.
+  Always 8-bit RGB; HDR and alpha still use v3.
+- Video payload (v14, container version 14): as v13
+  (below), except a fifth colour transform, Ylift
+  (transform 4: tile_flags bits 1..3, transform-mask
+  bit 4; §4.5). Full format in src/codec14.h. Always
+  8-bit RGB; HDR and alpha still use v3.
 - Video payload (v13, container version 13): as v12 (below),
   except the payload flags gain bit 2 (entropy mode), the
   frequency-table freq fields are order-2 Exp-Golomb, the
@@ -342,6 +365,11 @@ Pipeline per tile: **predict → residual → entropy-code**.
   bench clips measured footage -0.35% and pan/ball exactly
   neutral (the branch rarely fires there), and the mode
   decision / transform gate still cost with MED residuals.
+  Since v0.29 (container v15) the gradient branch predicts
+  the blend (3*AVG(a, b) + (a + b - c)) / 4 (C truncating
+  division): exact costing measured footage a further
+  -5,312 bytes vs plain AVG, pan/ball/demo unchanged;
+  (AVG+MED)/2 and (AVG+3MED)/4 both measured worse.
 - **Inter prediction:** block-based motion compensation, 16x16
   blocks, integer search range ±32 pixels (diamond search) plus
   half-pel refinement (bilinear interpolation). The first frame
@@ -393,7 +421,7 @@ Pipeline per tile: **predict → residual → entropy-code**.
   with the inter predictor defined as the transform of the RGB
   motion-compensated pixel (half-pel averaging in RGB first).
 
-### 4.2 Entropy coding (implemented in v0.3, extended in v0.4, v0.8, v0.11, v0.12, v0.13, v0.16, v0.26)
+### 4.2 Entropy coding (implemented in v0.3, extended in v0.4, v0.8, v0.11, v0.12, v0.13, v0.16, v0.26, v0.29)
 
 - Residuals are zigzag-mapped to unsigned values 0..2*(2^bit_depth
   - 1) (0..510 at 8-bit, 0..131070 at 16-bit) and coded with
@@ -510,6 +538,48 @@ Pipeline per tile: **predict → residual → entropy-code**.
   structure. Decode of new-mode frames costs ~2.1 rANS
   steps per symbol on footage (flag always, magnitude+sign
   on nonzero, tail on escape).
+- **Neighbour-feature contexts (v0.29, container v15):** the
+  v13 new-mode context allocation was far from optimal;
+  exact costing on the real encoder residuals (baseline
+  validated within 0.12% of the real file; projected delta
+  matched realized within 3 bytes) reallocates context bits
+  from ctx234 features (branch/sign/grad) to decoder-known
+  neighbour-residual features. Flag: 1746 -> 402 contexts —
+  (channel, prev-nonzero) base split by the residual-zero
+  pattern of the W/N/NN/NE/WW/NW neighbours (6 bits) on
+  band < 3 intra, unsplit on band 3 / inter (-301,494 bytes
+  on footage alone). Sign: 336 -> 270 — (band/channel/
+  branch) base x previous-symbol sign class (zero/pos/neg;
+  cross-channel sign agreement is the big term; W/N-sign
+  splits lose). Magnitude: 234 -> 252 — (band/channel/
+  branch/grad) base x previous-magnitude class
+  (0 / 1-2 / 3-5 / >=6). Tail unchanged (every split
+  measured worse); magnitude cap 8 re-measured optimal
+  (per-frame cap choice worth -2 bytes). Old mode,
+  transforms, table coding and the per-frame old/new choice
+  are unchanged, so smooth content keeps the old structure
+  and pan/ball/demo/noise sizes are unchanged; footage
+  -1.87% in total with the predictor blend (§4.1).
+  Exact derivations (ch = channel 0..2, band = activity
+  band 0..3, branch = MED branch 0..2, grad = the
+  gradient-size bit of the 234-context index, prev = the
+  previous symbol in tile raster order, channels
+  interleaved, reset to zero at the tile start; a
+  neighbour's residual-zero bit is 1 iff that neighbour's
+  coded residual was 0, and 0 for neighbours outside the
+  tile; inter pixels update the same state):
+  flag = ((ch*2 + (prev != 0)) << 6) | Wzero<<5 |
+  Nzero<<4 | NNzero<<3 | NEzero<<2 | WWzero<<1 | NWzero
+  on band < 3 intra, else 384 + (ctx234 - 216), where
+  ctx234 is the v13 234-context index (216..233 on band-3
+  intra and inter); magnitude base = band*18 + ch*6 +
+  branch*2 + grad on band < 3 intra, 54 + ch on band-3
+  intra, 57 + (act > 32)*3 + ch on inter, and
+  magctx = base*4 + prev-magnitude class; sign base =
+  (band*3 + ch)*3 + branch on band < 3 intra, 81 + ch on
+  band-3 intra, 84 + (act > 32)*3 + ch on inter, and
+  signctx = base*3 + prev-sign class (0 zero, 1 positive,
+  2 negative); tailctx = band*3 + ch, as in v13.
 - **Raw fallback:** if the coded form is larger than the raw pixels,
   the tile is stored raw instead. A tile therefore never grows
   beyond raw size + 9 bytes. Pure noise hits this fallback. A tile
@@ -874,10 +944,25 @@ u32 tile_w, u32 tile_h, u8 tile_flags, then pixel data
     x264rgb), pan/ball/noise/demo sizes unchanged; a
     pan->footage scene-change clip flips policy at the cut
     and beats both fixed policies. Done (libzvx 0.28.0).
-29. **v0.29** — Next incremental release; scope set by the next
-    cycle run (candidates: further new-mode emit/rANS
-    encode speed — footage encode still ~+50% vs v0.25;
-    planar+SSE2 residuals; §9 open questions).
+29. **v0.29** — Neighbour-feature contexts for the new
+    entropy mode (flag 402 / sign 270 / magnitude 252, §4.2)
+    + gradient-branch predictor blend (§4.1), container v15
+    (frame format in src/codec15.h; otherwise identical to
+    v14), plus SSE2 intra prediction, sampled-mode symbol
+    lists and zero-pattern registers/rows (speed, output
+    byte-identical to the size-only v15). Footage 31.42% ->
+    30.83% of raw (-1.87%; 0.88x FFV1, 0.54x x264rgb),
+    pan/ball/noise/demo sizes unchanged; single-thread
+    interleaved A/B vs v0.28: footage encode -7%, decode
+    -11% (the richer contexts alone cost +12%/+11%; the
+    speed work more than pays for them). Done (libzvx
+    0.29.0).
+30. **v0.30** — Next incremental release; scope set by the next
+    cycle run (candidates: table-coding refinements measured
+    in v0.29 scouting — binary prob 2048 and order-3 EG freq
+    fields, ~-9 KB footage combined; gate-sample / mode-decide
+    vectorisation; inter-prediction layout for pan; §9 open
+    questions).
 
 ## 9. Open questions [?]
 

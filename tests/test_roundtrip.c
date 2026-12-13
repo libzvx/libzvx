@@ -4981,13 +4981,13 @@ static void test_container_io(void)
           "container io: v14 payload written");
     rewind(f);
     rc = zvx_read_header_ex(f, &vi2, NULL, &has_audio, &version);
-    CHECK(rc == ZVX_OK && version == 14,
-          "container io: 8-bit file reads back as version 14");
+    CHECK(rc == ZVX_OK && version == 15,
+          "container io: 8-bit file reads back as version 15");
     rc = zvx_read_frame(f, &type, &frame_no, &payload, &payload_len);
     CHECK(rc == ZVX_OK && type == 'V',
           "container io: v14 frame read back");
     dec = zvx_decoder_create();
-    zvx_decoder_set_container_version(dec, 14);
+    zvx_decoder_set_container_version(dec, 15);
     memset(&frame, 0, sizeof(frame));
     frame.width = w;
     frame.height = h;

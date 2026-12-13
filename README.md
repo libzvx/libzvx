@@ -11,7 +11,7 @@ decodes faster.
 
 | | |
 |---|---|
-| **Version** | v0.28 (container v14) |
+| **Version** | v0.29 (container v15) |
 | **Extension / magic** | `.zvx` / `ZVX1` |
 | **Implementation** | C11, no dependencies |
 | **License** | MIT |
@@ -22,7 +22,8 @@ decodes faster.
   bit-exact by the test suite. Incompressible frames fall back to
   raw storage, so a frame never grows beyond its raw size.
 - **Intra + inter prediction.** MED intra prediction (with
-  an AVG(W, N) predictor in the MED gradient branch) and
+  a (3·AVG(W, N) + W + N − NW)/4 blend in the MED gradient
+  branch) and
   motion-compensated inter prediction (16×16 blocks, diamond
   search, half-pel), with the per-block mode chosen by estimated
   coded size rather than SAD — the decision that matters on noisy
@@ -31,7 +32,9 @@ decodes faster.
   frequency tables and four interleaved decoder states per
   tile. Each frame picks, by exact costing, between the
   60/234-context structure and a flag/magnitude/sign/tail
-  split with rich binary contexts (1746 flag contexts) —
+  split whose contexts key on decoder-known neighbour
+  residuals (the zero flag on the W/N/NN/NE/WW/NW zero
+  pattern, sign/magnitude on the previous symbol's class) —
   the split wins on real footage, the old structure on
   smooth content where its tables would dominate. After the
   first frame the encoder hints the previous frame's winner
@@ -67,24 +70,25 @@ shot on 65 mm film). Full method and numbers in
 
 | Clip | ZVX | FFV1 | x264rgb lossless | ZVX enc / dec | FFV1 enc / dec |
 |------|-----|------|------------------|---------------|----------------|
-| footage 1280×720×30 | **31.42%** | 35.23% | 56.59% | 5.50 / 3.67 | 2.18 / 2.18 |
-| pan 1280×720×30 | **0.07%** | 7.60% | 4.57% | 1.73 / 0.86 | — |
-| ball 320×240×60 | **0.35%** | 15.13% | 1.04% | 0.44 / 0.21 | — |
-| noise 320×240×30 | **100.34%** | 110.96% | 100.29% | 0.36 / 0.08 | — |
+| footage 1280×720×30 | **30.83%** | 35.23% | 56.59% | 5.12 / 3.50 | 2.21 / 2.08 |
+| pan 1280×720×30 | **0.07%** | 7.60% | 4.57% | 1.82 / 0.87 | — |
+| ball 320×240×60 | **0.35%** | 15.13% | 1.04% | 0.43 / 0.23 | — |
+| noise 320×240×30 | **100.34%** | 110.96% | 100.29% | 0.34 / 0.04 | — |
 
-On real footage ZVX is **0.89× the size of FFV1** and **0.56×
+On real footage ZVX is **0.88× the size of FFV1** and **0.54×
 lossless x264rgb**. That was not always true: the first honest
 measurement (v0.7) put ZVX at 61.44% of raw, 1.74× FFV1. Every
 release since has been measured against that number, and the
 benchmarks — including the losses — are published in full.
-The v0.26 size win is not free: the new entropy structure
-costs roughly +50% encode and +35% decode time on footage
-vs v0.25 (interleaved A/B, median of 5). v0.27 recovers
-part of it — encode -18-23% on smooth (old-mode) content
-and -2-4% on footage via the mode hint, footage decode
--6% via compact decode tables — with sizes unchanged
-(byte-identical on every bench clip, scene changes
-included); closing the rest of the gap is ongoing work.
+The v0.26 size win was not free: the new entropy structure
+cost roughly +50% encode and +35% decode time on footage
+vs v0.25 (interleaved A/B, median of 5). v0.27–v0.29
+recover much of it — the previous-frame mode hint, compact
+decode tables, SSE2 intra prediction and sampled-mode
+symbol lists; v0.29 is smaller than v0.28 on footage
+(-1.87%) and still faster (single-thread interleaved A/B:
+encode -7%, decode -11% vs v0.28). Closing the remaining
+speed gap vs FFV1 is ongoing work.
 
 ## Quick start
 
@@ -151,13 +155,14 @@ ideas that were measured and rejected, is in [SPEC.md](SPEC.md).
 
 ZVX is developed in small, measured, incremental releases
 (v0.2, v0.3, …), each one benchmarked against FFV1 and lossless
-x264rgb before it ships. Current state: **v0.28** — smaller than
-FFV1 on real footage (0.89×), still slower; closing the speed
-gap is the active work. (v0.28 adds the Ylift colour
-transform, container v14, chosen per frame against the
-per-tile gate by aggregated gate estimates; footage
-31.60% -> 31.42% of raw, pan/ball/noise/demo unchanged.
-v0.27 was speed recovery for the v0.26 entropy structure.)
+x264rgb before it ships. Current state: **v0.29** — smaller than
+FFV1 on real footage (0.88×), still slower; closing the speed
+gap is the active work. (v0.29, container v15, reallocates
+the new entropy mode's contexts to neighbour-residual
+features and blends the gradient-branch predictor; footage
+31.42% -> 30.83% of raw, pan/ball/noise/demo unchanged,
+and encode/decode are faster than v0.28 despite the richer
+contexts. v0.28 added the Ylift colour transform.)
 Known limitations: audio is PCM only, and playback is via the
 command-line tools (no player/ffmpeg integration yet).
 
