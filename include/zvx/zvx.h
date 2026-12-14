@@ -11,16 +11,16 @@ extern "C" {
 #endif
 
 #define ZVX_VERSION_MAJOR 0
-#define ZVX_VERSION_MINOR 33
+#define ZVX_VERSION_MINOR 34
 #define ZVX_VERSION_PATCH 0
 
 /* Magic bytes at the start of every .zvx file: "ZVX1" */
 #define ZVX_MAGIC "ZVX1"
 #define ZVX_MAGIC_LEN 4
 
-/* Container version written in the file header (v17 for 8-bit
+/* Container version written in the file header (v18 for 8-bit
  * RGB, v3 when the stream needs HDR or alpha). */
-#define ZVX_CONTAINER_VERSION 17
+#define ZVX_CONTAINER_VERSION 18
 
 /* Error codes (0 = ok, negative = error). */
 #define ZVX_OK 0
@@ -78,16 +78,18 @@ typedef struct {
 typedef struct zvx_encoder zvx_encoder;
 typedef struct zvx_decoder zvx_decoder;
 
-/* Library version as "0.33.0". */
+/* Library version as "0.34.0". */
 const char *zvx_version_string(void);
 
-/* --- Encoder (v0.33: container v17, speed only over
- * v0.32 -- per-stream
- * new-mode context schemes over the v16 packed table
+/* --- Encoder (v0.34: container v18 -- a fourth
+ * per-stream new-mode context scheme (flag/sign/mag),
+ * retuned table Exp-Golomb orders (binary EG9, magnitude
+ * EG8), two extra gradient terms in the gradient-branch
+ * predictor and Ylift cross-channel residual prediction,
+ * over the v17 per-stream schemes and v16 packed table
  * bitstreams, rich new-mode contexts chosen per frame by
- * exact costing (frame flag bit 3) and the
- * (3*AVG + (W+N-NW) + 1)/4 + (NE-N)/8 gradient-branch
- * predictor, on top of five per-tile colour transforms
+ * exact costing (frame flag bit 3), on top of five
+ * per-tile colour transforms
  * (RGB / YCoCg-R / Gdiff / Rdiff / Ylift), the per-frame
  * entropy-mode choice with previous-frame hint, freq-opt
  * allocation, interleaved 4-state rANS and frame-pooled
@@ -102,7 +104,7 @@ size_t zvx_encode_frame_max_size(const zvx_video_info *video);
  * The first frame, or one encoded without a previous frame, is
  * automatically a keyframe. RGB only, 8/10/12/16-bit, with or
  * without alpha; YCbCr is still rejected. 8-bit RGB without
- * alpha uses the v17 codec (per-tile gate among RGB /
+ * alpha uses the v18 codec (per-tile gate among RGB /
  * YCoCg-R / Gdiff / Rdiff, or per-frame forced Ylift
  * transform, + MED/gradient-branch prediction +
  * frame-pooled packed-bitstream frequency tables with a
@@ -119,8 +121,9 @@ int zvx_encode_keyframe(zvx_encoder *enc, const zvx_frame *frame,
 /* --- Decoder --- */
 zvx_decoder *zvx_decoder_create(void);
 void zvx_decoder_destroy(zvx_decoder *dec);
-/* Container version of the files this decoder reads: 16
- * (current, v0.31-v0.33 8-bit RGB), 16 (v0.30 files),
+/* Container version of the files this decoder reads: 18
+ * (current, v0.34 8-bit RGB), 17 (v0.31-v0.33 files),
+ * 16 (v0.30 files),
  * 15 (v0.29 files), 14
  * (v0.28 files), 13
  * (v0.26/v0.27 files), 12
@@ -130,7 +133,7 @@ void zvx_decoder_destroy(zvx_decoder *dec);
  * (v0.15 files), 8 (v0.13/v0.14 files), 7 (v0.12 files), 6
  * (v0.11 files), 5 (v0.10 files), 4 (v0.8/v0.9 files), 3
  * (v0.4+ HDR/alpha files), 2 (v0.3 files) or 1 (v0.2 files,
- * single-tile Rice format). Defaults to 16. */
+ * single-tile Rice format). Defaults to 18. */
 void zvx_decoder_set_container_version(zvx_decoder *dec, int version);
 /* Decode one coded frame payload into frame. frame must have width,
  * height and planes[0..2] allocated (stride = width samples);
@@ -151,7 +154,7 @@ int zvx_write_frame_header(FILE *f, uint8_t type, uint32_t frame_no,
                            uint32_t payload_len);
 /* Read the file header + stream descriptors. audio is filled only
  * when *has_audio comes back 1. *version reports the container
- * version (1..14). */
+ * version (1..18). */
 int zvx_read_header_ex(FILE *f, zvx_video_info *video,
                        zvx_audio_info *audio, int *has_audio,
                        int *version);

@@ -11,7 +11,7 @@ decodes faster.
 
 | | |
 |---|---|
-| **Version** | v0.33 (container v17) |
+| **Version** | v0.34 (container v18) |
 | **Extension / magic** | `.zvx` / `ZVX1` |
 | **Implementation** | C11, no dependencies |
 | **License** | MIT |
@@ -83,10 +83,10 @@ shot on 65 mm film). Full method and numbers in
 
 | Clip | ZVX | FFV1 | x264rgb lossless | ZVX enc / dec | FFV1 enc / dec |
 |------|-----|------|------------------|---------------|----------------|
-| footage 1280×720×30 | **30.47%** | 35.23% | 56.59% | 5.42 / 3.51 | 2.31 / 2.32 |
-| pan 1280×720×30 | **0.07%** | 7.60% | 4.57% | 1.80 / 0.99 | — |
-| ball 320×240×60 | **0.30%** | 15.13% | 1.04% | 0.68 / 0.21 | — |
-| noise 320×240×30 | **100.34%** | 110.96% | 100.29% | 0.59 / 0.07 | — |
+| footage 1280×720×30 | **30.36%** | 35.23% | 56.59% | 7.61 / 4.01 | 2.39 / 2.62 |
+| pan 1280×720×30 | **0.07%** | 7.60% | 4.57% | 2.67 / 1.19 | — |
+| ball 320×240×60 | **0.30%** | 15.13% | 1.04% | 1.03 / 0.27 | — |
+| noise 320×240×30 | **100.34%** | 110.96% | 100.29% | 0.47 / 0.07 | — |
 
 On real footage ZVX is **0.86× the size of FFV1** and **0.54×
 lossless x264rgb**. That was not always true: the first honest
@@ -131,8 +131,26 @@ scheme-specialized Ylift decode loops on decode.
 Interleaved A/B vs v0.32, median of 5: footage encode
 -7.2% single-thread / -5.6% default, decode -8.6% /
 -5.5%; texture encode -3.4%, decode -11.1% single-thread;
-ball encode +1.3% (layout sensitivity, disclosed). Closing the remaining
-speed gap vs FFV1 is ongoing work.
+ball encode +1.3% (layout sensitivity, disclosed).
+v0.34 is size work again (container v18): a fourth
+exact-costed context scheme for the flag/sign/magnitude
+streams (neighbour-residual features the predictor does
+not already use — sign split by the residual two rows
+up, flag/magnitude by left/above magnitude classes),
+retuned table Exp-Golomb orders (binary EG9, magnitude
+EG8), two gradient-branch predictor terms, cross-channel
+residual prediction on Ylift intra pixels, and a larger
+intra/inter mode-decision lambda. Footage -0.35%
+(30.47% -> 30.36% of raw), pan -1.3%, ball -0.8%, demo
+-0.7%, a synthetic texture clip -4.0%, noise unchanged;
+no bench clip regresses. The price is speed: interleaved
+A/B vs v0.33, median of 5, footage encode +10% / decode
++4% (default threads) — exact-costing the fourth scheme
+per frame is the main cost, and recovering it is the
+obvious next speed pass. (Bench times in the table are
+from a loaded VM run; the A/B ratios are the speed
+evidence.) Closing the remaining speed gap vs FFV1 is
+ongoing work.
 
 ## Quick start
 
@@ -173,7 +191,7 @@ gcc -std=c11 -O2 -Wall -Wextra -Iinclude -o zvxinfo tools/zvxinfo.c src/*.c -lm 
 
 ### Demo clip
 
-`demo/gradient-ball.zvx` is a 320×240, 30-frame clip (20,599
+`demo/gradient-ball.zvx` is a 320×240, 30-frame clip (20,457
 bytes). Decode and play it:
 
 ```sh
@@ -199,12 +217,13 @@ ideas that were measured and rejected, is in [SPEC.md](SPEC.md).
 
 ZVX is developed in small, measured, incremental releases
 (v0.2, v0.3, …), each one benchmarked against FFV1 and lossless
-x264rgb before it ships. Current state: **v0.33** — smaller than
+x264rgb before it ships. Current state: **v0.34** — smaller than
 FFV1 on real footage (0.86×), still slower; closing the speed
-gap is the active work. (v0.33, container v17, is speed
-recovery over v0.32 with byte-identical output: footage
-encode -7.2% / decode -8.6% single-thread, interleaved
-A/B; v0.32 was the same kind of release over v0.31.
+gap is the active work. (v0.34, container v18, is the size
+release described above: footage 30.47% -> 30.36% of raw,
+texture -4.0%, encode/decode slower as measured there.
+v0.33 and v0.32 were speed-recovery releases over v0.31
+with byte-identical output.
 v0.31 exact-costs
 per-stream new-mode context schemes per frame, signalled in
 one scheme byte; footage 30.48% -> 30.47% of raw, synthetic

@@ -1,23 +1,31 @@
 # ZVX — Zero-loss Video eXtended
 
-## Specification v0.33 (DRAFT)
+## Specification v0.34 (DRAFT)
 
 - **Format name:** ZVX — *Zero-loss Video eXtended*
 - **File extension:** `.zvx`
 - **MIME type:** `video/x-zvx` (proposed)
 - **Magic bytes:** `ZVX1` (`0x5A 0x56 0x58 0x31`) at offset 0
 - **License:** MIT (see LICENSE)
-- **Status:** DRAFT — open questions marked with [?]. Container v17
-  is implemented in libzvx 0.33.0 (speed recovery over
-  v0.32, byte-identical output; per-stream new-mode
+- **Status:** DRAFT — open questions marked with [?]. Container v18
+  is implemented in libzvx 0.34.0 (fourth exact-costed
+  context scheme for flag/sign/magnitude, scheme byte
+  2 bits/stream, table EG orders binary EG9 / magnitude
+  EG8, gradient-branch predictor terms, Ylift-intra
+  cross-channel residual prediction, mode lambda 16384;
+  footage 30.47% -> 30.36% of raw, texture -4.0%, pan
+  -1.3%, ball -0.8%, demo -0.7%, noise unchanged;
+  footage encode +10% / decode +4% vs v0.33 interleaved
+  A/B; frame format in src/codec18.h, otherwise identical
+  to v17. Container v17 was implemented in libzvx
+  0.31.0 (v0.32/v0.33 speed recovery, byte-identical
+  output; per-stream new-mode
   context schemes exact-costed independently per frame,
   signalled in one scheme byte present iff frame flag
   bit 3 is set; footage 30.48% -> 30.47% of raw, a
   synthetic texture clip -16.7%, pan/ball/demo/noise
-  unchanged; v0.32 and v0.33 recover v0.31's speed cost
-  with byte-identical output; frame format in
-  src/codec17.h,
-  otherwise identical to v16. Container v16 was
+  unchanged; frame format in src/codec17.h, otherwise
+  identical to v16. Container v16 was
   implemented in libzvx 0.30.0 (stores the frame-pooled
   frequency tables as packed bitstreams — escape-min binary
   codes, magnitude bitmaps, generic Exp-Golomb gaps/freqs
@@ -700,6 +708,39 @@ Pipeline per tile: **predict → residual → entropy-code**.
   regression). Future context ideas plug in as new
   schemes (at most 3 per stream, 2 for tail) without
   another format break.
+- **Fourth schemes + table/predictor retune (v0.34,
+  container v18):** the scheme byte is now 2 bits per
+  stream (flag bits 0-1, sign 2-3, magnitude 4-5, tail
+  6-7; tail keeps schemes {0, 1}, values 2-3 reserved
+  and rejected). With wmag3/nmag3 = magnitude class
+  (cuts 1/3) of the W / N coded residual (0 outside the
+  tile) and nnsign3 = sign class of the same-channel
+  coded residual two rows up (0 above the tile's second
+  row): flag 3 = rich lo as flag 1, band-3/inter base
+  split by wmag3 x nmag3 (2,466); sign 3 = base x
+  echsign x nnsign3 (2,430); magnitude 3 = base x wmag5
+  x nmag3 (3,780). The winning features are ones the
+  predictor does not already consume (W/N/NW/NE
+  residuals are predictor inputs and decorrelated; NN
+  and WW are not). Table Exp-Golomb orders retuned by
+  exact measurement: binary (flag/sign) freqs EG9,
+  magnitude freqs EG8 (tail EG3, old-mode EG4 already
+  optimal), freq-opt costing prices the new orders.
+  Gradient-branch predictor gains trunc((W-WW)/8) +
+  trunc((NE-NNE)/8). Cross-channel residual prediction
+  on Ylift intra pixels only: coded channel-2 residual
+  is r2 - round(2*r1/8) with r1 the coded channel-1
+  residual (ungated it destroys RGB content; the gate
+  is essential). Encoder-only: intra/inter mode lambda
+  512 -> 16384. Measured: footage 25,269,274 ->
+  25,180,850 bytes (-0.35%, 30.36% of raw, 0.86x FFV1,
+  0.54x x264rgb), pan 58,440 -> 57,669 (-1.3%), ball
+  41,225 -> 40,906 (-0.8%), demo 20,599 -> 20,457,
+  synthetic texture 3,481,173 -> 3,341,243 (-4.0%),
+  noise unchanged; no clip regresses. Trade-off:
+  footage encode +10% / decode +4% vs v0.33
+  (interleaved A/B, default threads), mostly
+  exact-costing the fourth scheme per frame.
 - **Raw fallback:** if the coded form is larger than the raw pixels,
   the tile is stored raw instead. A tile therefore never grows
   beyond raw size + 9 bytes. Pure noise hits this fallback. A tile
@@ -1151,12 +1192,27 @@ u32 tile_w, u32 tile_h, u8 tile_flags, then pixel data
     sensitivity). Sizes unchanged (footage 30.47% of
     raw, 0.86x FFV1, 0.54x x264rgb). Done (libzvx
     0.33.0).
-34. **v0.34** — Next incremental release; scope set by the next
-    cycle run (candidates: size work again — mag wmag8
-    scheme was frozen against overfitting the synthetic
-    texture clip, fresh residual analysis needed;
-    remaining speed: mode_decide/gate vectorisation;
-    §9 open questions).
+34. **v0.34** — Fourth exact-costed context schemes
+    (flag3/sign3/mag3, scheme byte 2 bits/stream),
+    table EG retune (binary EG9, magnitude EG8),
+    gradient-branch predictor terms, Ylift-intra
+    cross-channel residual prediction, mode lambda
+    16384; container v18 (frame format in
+    src/codec18.h; otherwise identical to v17).
+    Footage 30.47% -> 30.36% of raw (-0.35%; 0.86x
+    FFV1, 0.54x x264rgb), pan -1.3%, ball -0.8%, demo
+    -0.7%, synthetic texture -4.0%, noise unchanged;
+    footage encode +10% / decode +4% vs v0.33
+    (interleaved A/B). Independent review:
+    ship-with-fixes (uninitialized-read guard,
+    lambda-underflow early-out, stale comments — all
+    applied, sizes byte-identical after). Done (libzvx
+    0.34.0).
+35. **v0.35** — Next incremental release; scope set by the next
+    cycle run (candidates: speed recovery for v0.34's
+    scheme costing — parallel per-stream costing,
+    mode_decide/gate vectorisation; further size from
+    fresh residual analysis; §9 open questions).
 
 ## 9. Open questions [?]
 
