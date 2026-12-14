@@ -506,9 +506,22 @@ static inline void w_features(const uint32_t *packed, size_t i,
                               uint32_t lx, int *wmag7,
                               int *wsign3)
 {
+    /* One table load for both features (v0.33 encode
+     * speed): entry = wmag7 | wsign3 << 3 for the W
+     * symbol, indexed by the symbol capped at 16 with
+     * the parity kept above the cap (wmag7 saturates at
+     * symbol 15, wsign3 only needs zero/parity), so the
+     * values are exactly wmag7_of_sym / the sign class
+     * for every symbol. */
+    static const uint8_t wfeat_tab[18] = {
+        0, 17, 9, 18, 10, 19, 11, 20, 12,
+        20, 12, 21, 13, 21, 13, 22, 14, 22
+    };
     uint32_t wsym = lx > 0 ? packed[i - 3] & 0xffffu : 0;
-    *wmag7 = wmag7_of_sym(wsym);
-    *wsign3 = wsym == 0 ? 0 : 1 + (int)(wsym & 1u);
+    uint32_t f = wfeat_tab[wsym < 16 ? wsym
+                                     : 16 + (wsym & 1u)];
+    *wmag7 = (int)(f & 7u);
+    *wsign3 = (int)(f >> 3);
 }
 static inline int prevmag6_at(const uint32_t *packed, size_t i)
 {
@@ -3377,7 +3390,8 @@ static inline void new_mode_emit(uint32_t sym, uint32_t ctx234,
                                  int nwzero, int prev_mag,
                                  int prev_sign3, int echsign,
                                  int wmag7, int wsign3,
-                                 uint32_t *aux_out, uint32_t *nc)
+                                 uint32_t *aux_out, uint32_t *nc,
+                                 int fast)
 {
     /* v15 contexts (v029-size exact costing): flag = channel/
      * prev base split by the W/N/NN/NE/WW/NW residual-zero
@@ -3392,11 +3406,31 @@ static inline void new_mode_emit(uint32_t sym, uint32_t ctx234,
     int band = auxbase & 3;
     int branch = (auxbase >> 2) & 3;
     int flagctx, signctx, magbase, signbase;
-    int flagrich, signrich;
+    int flagrich, signrich, curmag4;
     int tailctx = band * 3 + ch;
-    /* Previous-magnitude class, branchless (v0.30):
-     * 0 / 1-2 / 3-5 / >=6 as a sum of thresholds. */
-    int pmc = (prev_mag > 0) + (prev_mag > 2) + (prev_mag > 5);
+    /* Magnitude classes (v0.33 encode speed): fast (the
+     * all-intra tile instantiation, MODE == 1 at the call
+     * site, a compile-time constant there) reads pmc /
+     * curmag4 / prevmag6 from small capped tables; the
+     * mixed/inter instantiations keep the v0.30
+     * threshold-sum formulas. Class tables in every
+     * instantiation were measured in v0.32 and dropped
+     * (footage -4% but ball +6-10%); gating them to the
+     * all-intra instantiation keeps the mixed/inter code
+     * -- ball/pan content -- on the old formulas. Table
+     * values are exactly the formulas' for every input
+     * (classes saturate: pmc at prev_mag 6, curmag4 at
+     * sym 15, prevmag6 at prev_mag 8). */
+    static const int8_t pmc_tab[7] = { 0, 1, 1, 2, 2, 2, 3 };
+    static const int8_t curmag4_tab[16] = {
+        0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3
+    };
+    static const int8_t prevmag6_tab[9] = {
+        0, 1, 2, 3, 3, 3, 4, 4, 5
+    };
+    int pmc = fast ? pmc_tab[prev_mag < 6 ? prev_mag : 6]
+                   : (prev_mag > 0) + (prev_mag > 2) +
+                         (prev_mag > 5);
     if (!inter && band < 3) {
         /* The common case (footage is ~all intra band<3)
          * derives all three contexts under one test. */
@@ -3427,12 +3461,14 @@ static inline void new_mode_emit(uint32_t sym, uint32_t ctx234,
     flagrich = flagctx < 384
                    ? flagctx * 6 + (int)(ctx234 & 1u) * 3 + branch
                    : 2304 + (flagctx - 384);
-    {
+    if (fast)
+        curmag4 = curmag4_tab[sym < 15 ? sym : 15];
+    else {
         uint32_t mag0 = (sym + 1) >> 1;
-        int curmag4 = mag0 <= 1 ? 0 : mag0 <= 3 ? 1
-                      : mag0 <= 7 ? 2 : 3;
-        signrich = signctx * 12 + echsign * 4 + curmag4;
+        curmag4 = mag0 <= 1 ? 0 : mag0 <= 3 ? 1
+                  : mag0 <= 7 ? 2 : 3;
     }
+    signrich = signctx * 12 + echsign * 4 + curmag4;
     *aux_out = (uint32_t)flagrich |
                ((uint32_t)signrich << 12) |
                ((uint32_t)tailctx << 24) |
@@ -3451,12 +3487,18 @@ static inline void new_mode_emit(uint32_t sym, uint32_t ctx234,
             uint32_t mag = (sym + 1) >> 1;
             nc[NC_MAG_OFF +
                (size_t)mag_union_ctx(
-                   magbase, prevmag6_class(prev_mag), wmag7) *
+                   magbase,
+                   fast ? prevmag6_tab[prev_mag < 8
+                                           ? prev_mag
+                                           : 8]
+                        : prevmag6_class(prev_mag),
+                   wmag7) *
                    ZVX_MAG_SYMS +
                (mag < ZVX_MAG_CAP ? mag : ZVX_MAG_CAP)]++;
             nc[NC_SIGN_OFF +
                sign_union_ctx(signctx, echsign,
-                              (signrich % 4), wsign3) *
+                              fast ? curmag4 : signrich % 4,
+                              wsign3) *
                        2 +
                    (sym & 1u)]++;
             if (mag >= ZVX_MAG_CAP)
@@ -3664,16 +3706,19 @@ static _Thread_local uint8_t enc_curzero[TILE_SIZE * 3];
                                                    : 1)                 \
                                         : ch == 1 ? prev_sign3          \
                                                   : prev2_sign3,        \
-                                    lx > 0 ? wmag7_class(                 \
-                                        (int)(((pp[-4] & 0xffffu) + 1)    \
-                                              >> 1))                      \
+                                    lx > 0 ? (MODE == 1                   \
+                                        ? wmag7_of_sym(pp[-4] & 0xffffu)  \
+                                        : wmag7_class((int)(              \
+                                              ((pp[-4] & 0xffffu) + 1)    \
+                                              >> 1)))                     \
                                            : 0,                           \
                                     lx > 0 && (pp[-4] & 0xffffu) != 0     \
                                         ? 1 + (int)(pp[-4] & 1u)          \
                                         : 0,                              \
                                     (HIST & 2) ? ap                            \
                                         : HIST == 5 ? sp + 1 : &dummy_aux,     \
-                                    (HIST & 2) ? newcounts : NULL);            \
+                                    (HIST & 2) ? newcounts : NULL,       \
+                                    MODE == 1);                          \
                                 if (HIST & 2)                                  \
                                     ap++;                                      \
                                 else if (HIST == 5) {                          \
@@ -3846,16 +3891,19 @@ static _Thread_local uint8_t enc_curzero[TILE_SIZE * 3];
                                                    : 1)                 \
                                         : ch == 1 ? prev_sign3          \
                                                   : prev2_sign3,        \
-                                    lx > 0 ? wmag7_class(                 \
-                                        (int)(((pp[-4] & 0xffffu) + 1)    \
-                                              >> 1))                      \
+                                    lx > 0 ? (MODE == 1                   \
+                                        ? wmag7_of_sym(pp[-4] & 0xffffu)  \
+                                        : wmag7_class((int)(              \
+                                              ((pp[-4] & 0xffffu) + 1)    \
+                                              >> 1)))                     \
                                            : 0,                           \
                                     lx > 0 && (pp[-4] & 0xffffu) != 0     \
                                         ? 1 + (int)(pp[-4] & 1u)          \
                                         : 0,                              \
                                     (HIST & 2) ? ap                            \
                                         : HIST == 5 ? sp + 1 : &dummy_aux,     \
-                                    (HIST & 2) ? newcounts : NULL);            \
+                                    (HIST & 2) ? newcounts : NULL,       \
+                                    MODE == 1);                          \
                                 if (HIST & 2)                                  \
                                     ap++;                                      \
                                 else if (HIST == 5) {                          \
@@ -5197,7 +5245,19 @@ static size_t encode_new_fused(tile_enc_job *job, size_t n,
     {
         uint32_t fst0 = st[0][0], fst1 = st[0][1];
         uint32_t fst2 = st[0][2], fst3 = st[0][3];
+        /* packed/aux/tw hoisted out of job (v0.33 encode
+         * speed): stores through the stream buffers may
+         * alias *job in the compiler's view, forcing
+         * reloads per symbol. Same states, same bytes.
+         * (Rotating mag/sign lane locals like the flag
+         * lanes were measured and dropped: footage
+         * encode +3.3% -- register pressure in the fused
+         * loop outweighs the indexed lane load/store.) */
         uint8_t *fwpos = wpos[0];
+        uint8_t *fbuf = buf[0];
+        const uint32_t *packed = job->packed;
+        const uint32_t *aux = job->aux;
+        uint32_t jtw = job->tw;
         /* Align the rotation to the first visited symbol
          * (i = n - 1): rotate left by (n - 1) & 3. */
         {
@@ -5211,7 +5271,7 @@ static size_t encode_new_fused(tile_enc_job *job, size_t n,
     {
         /* Reverse raster position for the W features
          * (v17): symbol n-1 is channel 2 of column tw-1. */
-        uint32_t lx = job->tw - 1;
+        uint32_t lx = jtw - 1;
         int ch = 2;
         /* Hoisted scheme ids / table bases (v0.32): job may
          * alias pf in the compiler's view, so win_scheme
@@ -5225,13 +5285,13 @@ static size_t encode_new_fused(tile_enc_job *job, size_t n,
         const uint32_t *pf_sign = pf + PFC_SIGN_OFF;
         const uint32_t *pf_tail = pf + PFC_TAIL_OFF;
     for (i = n; i-- > 0;) {
-        uint32_t pk = job->packed[i];
+        uint32_t pk = packed[i];
         uint32_t sym = pk & 0xffffu;
-        uint32_t aux = job->aux[i];
-        int fr = (int)(aux & 0xfffu);
+        uint32_t ax = aux[i];
+        int fr = (int)(ax & 0xfffu);
         int wmag7, wsign3;
-        w_features(job->packed, i, lx, &wmag7, &wsign3);
-        FUSED_STEP(fst0, buf[0], fwpos,
+        w_features(packed, i, lx, &wmag7, &wsign3);
+        FUSED_STEP(fst0, fbuf, fwpos,
                    pf_flag[flag_scheme_ctx_aux(fr, wmag7,
                                                fscheme) *
                                2 +
@@ -5245,19 +5305,17 @@ static size_t encode_new_fused(tile_enc_job *job, size_t n,
         }
         if (ZVX_LIKELY(sym != 0)) {
             uint32_t mag = (sym + 1) >> 1;
-            int sr = (int)((aux >> 12) & 0xfffu);
-            size_t lane;
+            int sr = (int)((ax >> 12) & 0xfffu);
             nz_idx--;
-            lane = nz_idx & 3;
-            FUSED_STEP(st[1][lane], buf[1], wpos[1],
+            FUSED_STEP(st[1][nz_idx & 3], buf[1], wpos[1],
                        pf_mag[mag_scheme_ctx_comp(
                                   mag_base_from234(pk >> 16, ch),
-                                  prevmag6_at(job->packed, i),
+                                  prevmag6_at(packed, i),
                                   wmag7, mscheme) *
                                   16 +
                               (mag < ZVX_MAG_CAP ? mag
                                                  : ZVX_MAG_CAP)]);
-            FUSED_STEP(st[2][lane], buf[2], wpos[2],
+            FUSED_STEP(st[2][nz_idx & 3], buf[2], wpos[2],
                        pf_sign[sign_scheme_ctx_aux(sr, wsign3,
                                                    sscheme) *
                                    2 +
@@ -5266,7 +5324,7 @@ static size_t encode_new_fused(tile_enc_job *job, size_t n,
                 tail_idx--;
                 FUSED_STEP(st[3][tail_idx & 3], buf[3], wpos[3],
                            pf_tail[tail_scheme_ctx_comp(
-                                       (int)((aux >> 24) & 0xfu),
+                                       (int)((ax >> 24) & 0xfu),
                                        (pk >> 16) < 216
                                            ? (int)((pk >> 16) & 1u)
                                            : 0,
@@ -5277,7 +5335,7 @@ static size_t encode_new_fused(tile_enc_job *job, size_t n,
         }
         if (--ch < 0) {
             ch = 2;
-            lx = lx > 0 ? lx - 1 : job->tw - 1;
+            lx = lx > 0 ? lx - 1 : jtw - 1;
         }
     }
     }
@@ -5974,6 +6032,16 @@ typedef struct {
     const uint8_t *rend;
 } rans_stream4;
 
+/* Magnitude-class tables indexed by min(mag, 8) (v0.33
+ * decode): pm6_tab[m] = prevmag6_class(m) and w7_tab[m] =
+ * wmag7_class(m) for m <= 8, saturating above (both classes
+ * saturate at magnitude 8). The decode loop maintains the
+ * classes as state (prev_mag6, wr_mag7[], wr_sign3[]) with
+ * one table load per channel instead of recomputing them
+ * from the residuals with compare chains at every use. */
+static const int8_t pm6_tab[9] = { 0, 1, 2, 3, 3, 3, 4, 4, 5 };
+static const int8_t w7_tab[9] = { 0, 1, 2, 3, 4, 4, 5, 5, 6 };
+
 #define DECODE_NEW_CHANNEL(CH, FXVAR, WZVAR)                           \
     do {                                                               \
         int auxbase = auxbase3[CH];                                    \
@@ -5981,16 +6049,16 @@ typedef struct {
         int ctx = ctxbase3[CH] + prev_nz * ctxstep3[CH];               \
         int flagctx, signctx, magctx = 0;                              \
         int signbase = 0;                                          \
-        int wmag7 = -1; /* lazy: wmag7_of() below (v0.32) */       \
-        int wsign3 = wr[CH] == 0 ? 0 : wr[CH] < 0 ? 2 : 1;         \
+        int wmag7 = -1; /* lazy: wr_mag7[CH] below (v0.33) */     \
         int r = 0, px;                                                 \
+        int mag = 0, sign = 0;                                         \
         uint32_t slot, f, f0;                                          \
         int flag;                                                      \
         if (!inter && band < 3)                                        \
             flagctx = ((CH * 2 + prev_nz) << 6) |                      \
                       ((WZVAR) << 5) | (pz[CH] << 4) |                 \
                       (pz2[CH] << 3) |                                 \
-                      ((lx + 1 < tw ? pz[3 + CH] : 0) << 2) |          \
+                      (pz[3 + CH] << 2) |                                        \
                       (wwz[CH] << 1) | pnz[CH];                        \
         else                                                           \
             flagctx = 384 + (ctx - 216);                               \
@@ -6000,12 +6068,11 @@ typedef struct {
                           ((auxbase >> 2) & 3);                    \
             else {                                                 \
                 if (wmag7 < 0)                                     \
-                    wmag7 = wmag7_class(                           \
-                        wr[CH] < 0 ? -wr[CH] : wr[CH]);            \
+                    wmag7 = wr_mag7[CH];                           \
                 flagctx = 2304 + (flagctx - 384) * 7 + wmag7;      \
             }                                                      \
         } else if (flag_scheme == 2) {                             \
-            wmag7 = wmag7_class(wr[CH] < 0 ? -wr[CH] : wr[CH]);    \
+            wmag7 = wr_mag7[CH];                                   \
             flagctx = flagctx * 7 + wmag7;                         \
         }                                                          \
         f0 = bin_f0[flagctx];                                          \
@@ -6027,7 +6094,6 @@ typedef struct {
         *cz++ = (uint8_t)!flag;                                        \
         if (ZVX_LIKELY(flag)) {                                        \
             uint32_t msym, pfc, tsym;                                  \
-            int mag, sign;                                             \
             {                                                          \
                 int magbase;                                 \
                 if (inter) {                                           \
@@ -6043,10 +6109,9 @@ typedef struct {
                                ((auxbase >> 2) & 3);                   \
                 }                                                      \
                 if (mag_scheme == 2 && wmag7 < 0)                  \
-                    wmag7 = wmag7_class(                           \
-                        wr[CH] < 0 ? -wr[CH] : wr[CH]);            \
+                    wmag7 = wr_mag7[CH];                           \
                 magctx = mag_scheme_ctx_comp(                      \
-                    magbase, prevmag6_class(prev_mag),             \
+                    magbase, prev_mag6,                            \
                     wmag7 < 0 ? 0 : wmag7, mag_scheme);            \
                 signctx = signbase * 3 + prev_sign3;                   \
             }                                                          \
@@ -6087,8 +6152,7 @@ typedef struct {
             }                                                          \
             if (ZVX_UNLIKELY(msym == ZVX_MAG_CAP)) {                   \
                 if (tail_scheme == 1 && wmag7 < 0)                 \
-                    wmag7 = wmag7_class(                           \
-                        wr[CH] < 0 ? -wr[CH] : wr[CH]);            \
+                    wmag7 = wr_mag7[CH];                           \
                 int tctx = tail_scheme_ctx_comp(                   \
                     band * 3 + CH,                                 \
                     (!inter && band < 3) ? (ctx & 1) : 0,          \
@@ -6132,9 +6196,10 @@ typedef struct {
             if (sign_scheme == 1)                                  \
                 signctx = signctx * 9 +                           \
                           (CH == 0 ? 0 : echsign) * 3 +            \
-                          (mag <= 1 ? 0 : mag <= 3 ? 1 : 2);       \
+                          (mag > 1) + (mag > 3);                   \
             else if (sign_scheme == 2)                             \
-                signctx = signctx * 6 + wsign3 * 2 + (mag >= 8);  \
+                signctx = signctx * 6 + wr_sign3[CH] * 2 +         \
+                          (mag >= 8);                              \
             f0 = bin_f0[flag_nctx + signctx];                          \
             if (ZVX_UNLIKELY(f0 == 0xffffu))                           \
                 return -1;                                             \
@@ -6157,11 +6222,12 @@ typedef struct {
             r = sign ? -mag : mag;                                     \
         }                                                              \
         prev_nz = flag;                                                \
-        prev_mag = r < 0 ? -r : r;                                     \
-        prev_sign3 = r == 0 ? 0 : r < 0 ? 2 : 1;                       \
+        prev_mag6 = pm6_tab[mag > 8 ? 8 : mag];                        \
+        prev_sign3 = flag * (sign + 1);                                \
         if (CH == 0)                                                   \
             echsign = prev_sign3;                                      \
-        wr[CH] = r;                                                \
+        wr_mag7[CH] = w7_tab[mag > 8 ? 8 : mag];                       \
+        wr_sign3[CH] = prev_sign3;                                     \
         if (inter) {                                                   \
             px = pred3[CH] + r;                                        \
         } else {                                                       \
@@ -6180,7 +6246,7 @@ typedef struct {
             mode_shift_update_dec(&ms, k3[CH], px - pred3[CH]);            \
     } while (0)
 
-#define DECODE_NEW_LOOP(NAME, MODE, DOM)                               \
+#define DECODE_NEW_LOOP_IMPL(NAME, MODE, DOM, FS, MS, SS, TS)          \
     static int ZVX_DECODE_ATTR NAME(                                   \
         tile_job *job, const uint16_t *bin_f0,                         \
         const uint16_t *mag_stab, const uint32_t *mag_fc,              \
@@ -6218,20 +6284,24 @@ typedef struct {
         uint8_t *jrgb = job->rgb;                                      \
         uint32_t bw = (jw + BLOCK_SIZE - 1) / BLOCK_SIZE;              \
         mc_row_cache mc_cache;                                         \
-        int prev_nz = 0, prev_mag = 0, prev_sign3 = 0;                 \
-        int flag_scheme = job->win_scheme[0];                      \
-        int mag_scheme = job->win_scheme[1];                       \
-        int sign_scheme = job->win_scheme[2];                      \
-        int tail_scheme = job->win_scheme[3];                      \
+        int prev_nz = 0, prev_mag6 = 0, prev_sign3 = 0;                \
+        int flag_scheme = FS >= 0 ? FS : job->win_scheme[0];       \
+        int mag_scheme = MS >= 0 ? MS : job->win_scheme[1];        \
+        int sign_scheme = SS >= 0 ? SS : job->win_scheme[2];       \
+        int tail_scheme = TS >= 0 ? TS : job->win_scheme[3];       \
         int flag_nctx = flag_scheme_nctx[flag_scheme];             \
         int echsign = 0;                                               \
         mode_shift_state ms;                                           \
-        uint8_t zero_bufs[3][TILE_SIZE * 3];                           \
+        /* +3 pad: the NE zero-flag read pz[3 + CH] at the      \
+         * last column lands on the pad bytes (index tw*3+CH),  \
+         * which stay zero -- cz writes only tw*3 bytes a row   \
+         * and all three buffers are zeroed once here (v0.33).  \
+         * Same flagctx values as the lx + 1 < tw test. */       \
+        uint8_t zero_bufs[3][TILE_SIZE * 3 + 3];                       \
         uint8_t *prevzero = zero_bufs[0];                              \
         uint8_t *prevprevzero = zero_bufs[1];                          \
         uint8_t *curzero = zero_bufs[2];                               \
-        memset(prevzero, 0, TILE_SIZE * 3);                            \
-        memset(prevprevzero, 0, TILE_SIZE * 3);                        \
+        memset(zero_bufs, 0, sizeof(zero_bufs));                       \
         if (MODE != 1)                                                 \
             mc_row_cache_init(&mc_cache);                              \
         if (MODE != 2)                                                 \
@@ -6259,7 +6329,8 @@ typedef struct {
             int pnz[3] = { 0, 0, 0 };                                  \
             uint8_t *cz = curzero;                                     \
             int wz0 = 0, wz1 = 0, wz2 = 0;                             \
-            int wr[3] = { 0, 0, 0 };                              \
+            int wr_mag7[3] = { 0, 0, 0 };                          \
+            int wr_sign3[3] = { 0, 0, 0 };                         \
             for (lx = 0; lx < tw; lx++) {                              \
                 uint32_t x = jtx0 + lx;                                \
                 if (MODE != 1 && MODE != 3 &&                          \
@@ -6454,6 +6525,8 @@ typedef struct {
         return 0;                                                      \
     }
 
+#define DECODE_NEW_LOOP(NAME, MODE, DOM) \
+    DECODE_NEW_LOOP_IMPL(NAME, MODE, DOM, -1, -1, -1, -1)
 DECODE_NEW_LOOP(decode_new_mixed_rgb, 0, 0)
 DECODE_NEW_LOOP(decode_new_mixed_ycocg, 0, 1)
 DECODE_NEW_LOOP(decode_new_mixed_gdiff, 0, 2)
@@ -6474,6 +6547,19 @@ DECODE_NEW_LOOP(decode_new_sparse_ycocg, 3, 1)
 DECODE_NEW_LOOP(decode_new_sparse_gdiff, 3, 2)
 DECODE_NEW_LOOP(decode_new_sparse_rdiff, 3, 3)
 DECODE_NEW_LOOP(decode_new_sparse_ylift, 3, 4)
+
+/* Scheme-specialized intra/Ylift loop (v0.33 decode): the
+ * flag1/mag1/sign1/tail0 combination the exact-cost scheme
+ * choice picks for real camera footage; with the schemes
+ * compile-time constants the per-channel scheme branches
+ * fold away. Identical arithmetic and corrupt-input exits;
+ * dispatch in decode_tile_job checks the combination. */
+DECODE_NEW_LOOP_IMPL(decode_new_intra_ylift_f1m1s1t0, 1, 4,
+                     1, 1, 1, 0)
+DECODE_NEW_LOOP_IMPL(decode_new_sparse_ylift_f1m1s1t0, 3, 4,
+                     1, 1, 1, 0)
+DECODE_NEW_LOOP_IMPL(decode_new_mixed_ylift_f1m1s1t0, 0, 4,
+                     1, 1, 1, 0)
 
 typedef int (*decode_new_fn)(tile_job *, const uint16_t *,
                              const uint16_t *, const uint32_t *,
@@ -6980,7 +7066,22 @@ static void ZVX_DECODE_ATTR decode_tile_job(void *arg)
                     trec_owned = trec;
                 }
             }
-            if (job->ent_mode)
+            if (job->ent_mode && dom == DOM_YLIFT &&
+                job->win_scheme[0] == 1 &&
+                job->win_scheme[1] == 1 &&
+                job->win_scheme[2] == 1 &&
+                job->win_scheme[3] == 0 &&
+                tile_mode != 2)
+                rc = (tile_mode == 1
+                          ? decode_new_intra_ylift_f1m1s1t0
+                          : tile_mode == 3
+                                ? decode_new_sparse_ylift_f1m1s1t0
+                                : decode_new_mixed_ylift_f1m1s1t0)(
+                    job, job->bin_f0[dom], stab, job->mag_fc_c[dom],
+                    job->tail_stab[dom], job->tail_fc[dom],
+                    job->mag_coarse[dom], job->tail_coarse[dom],
+                    trec, streams);
+            else if (job->ent_mode)
                 rc = decode_new_table[dom][tile_mode](
                     job, job->bin_f0[dom], stab, job->mag_fc_c[dom],
                     job->tail_stab[dom], job->tail_fc[dom],

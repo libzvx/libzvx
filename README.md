@@ -11,7 +11,7 @@ decodes faster.
 
 | | |
 |---|---|
-| **Version** | v0.32 (container v17) |
+| **Version** | v0.33 (container v17) |
 | **Extension / magic** | `.zvx` / `ZVX1` |
 | **Implementation** | C11, no dependencies |
 | **License** | MIT |
@@ -83,9 +83,9 @@ shot on 65 mm film). Full method and numbers in
 
 | Clip | ZVX | FFV1 | x264rgb lossless | ZVX enc / dec | FFV1 enc / dec |
 |------|-----|------|------------------|---------------|----------------|
-| footage 1280×720×30 | **30.47%** | 35.23% | 56.59% | 5.93 / 3.73 | 2.21 / 2.35 |
-| pan 1280×720×30 | **0.07%** | 7.60% | 4.57% | 2.00 / 0.91 | — |
-| ball 320×240×60 | **0.30%** | 15.13% | 1.04% | 0.71 / 0.21 | — |
+| footage 1280×720×30 | **30.47%** | 35.23% | 56.59% | 5.42 / 3.51 | 2.31 / 2.32 |
+| pan 1280×720×30 | **0.07%** | 7.60% | 4.57% | 1.80 / 0.99 | — |
+| ball 320×240×60 | **0.30%** | 15.13% | 1.04% | 0.68 / 0.21 | — |
 | noise 320×240×30 | **100.34%** | 110.96% | 100.29% | 0.59 / 0.07 | — |
 
 On real footage ZVX is **0.86× the size of FFV1** and **0.54×
@@ -113,7 +113,7 @@ encode +14% single-thread / +11% default threads,
 decode +7-8%; byte-identical AVX2/SSSE3 speed work
 merged in the same release recovered about half of
 the encode regression the scheme costing introduced).
-v0.32 is speed recovery with byte-identical output
+v0.32 was speed recovery with byte-identical output
 (container stays v17): symbol-indexed class/context
 tables and hoisted scheme state on encode, and on
 decode the magnitude slot table is gone (coarse bucket
@@ -122,7 +122,16 @@ old-mode tables get the same coarse treatment).
 Interleaved A/B vs v0.31, median of 5: footage encode
 -3.3% single-thread / -2.1% default, decode -6.3% /
 -8.3%; ball decode -3.0%, pan encode +1.3% (layout
-sensitivity, disclosed). Closing the remaining
+sensitivity, disclosed).
+v0.33 continues the speed recovery, still byte-identical
+(container stays v17): magnitude class tables in the
+all-intra emit path and a combined left-neighbour feature
+table on encode; state-maintained residual classes and
+scheme-specialized Ylift decode loops on decode.
+Interleaved A/B vs v0.32, median of 5: footage encode
+-7.2% single-thread / -5.6% default, decode -8.6% /
+-5.5%; texture encode -3.4%, decode -11.1% single-thread;
+ball encode +1.3% (layout sensitivity, disclosed). Closing the remaining
 speed gap vs FFV1 is ongoing work.
 
 ## Quick start
@@ -190,12 +199,13 @@ ideas that were measured and rejected, is in [SPEC.md](SPEC.md).
 
 ZVX is developed in small, measured, incremental releases
 (v0.2, v0.3, …), each one benchmarked against FFV1 and lossless
-x264rgb before it ships. Current state: **v0.32** — smaller than
+x264rgb before it ships. Current state: **v0.33** — smaller than
 FFV1 on real footage (0.86×), still slower; closing the speed
-gap is the active work. (v0.32, container v17, is speed
-recovery over v0.31 with byte-identical output: footage
-encode -3.3% / decode -6.3% single-thread, interleaved
-A/B. v0.31 exact-costs
+gap is the active work. (v0.33, container v17, is speed
+recovery over v0.32 with byte-identical output: footage
+encode -7.2% / decode -8.6% single-thread, interleaved
+A/B; v0.32 was the same kind of release over v0.31.
+v0.31 exact-costs
 per-stream new-mode context schemes per frame, signalled in
 one scheme byte; footage 30.48% -> 30.47% of raw, synthetic
 texture -16.7%, pan/ball/demo/noise unchanged, encode/decode

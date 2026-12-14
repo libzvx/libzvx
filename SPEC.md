@@ -1,6 +1,6 @@
 # ZVX — Zero-loss Video eXtended
 
-## Specification v0.32 (DRAFT)
+## Specification v0.33 (DRAFT)
 
 - **Format name:** ZVX — *Zero-loss Video eXtended*
 - **File extension:** `.zvx`
@@ -8,13 +8,13 @@
 - **Magic bytes:** `ZVX1` (`0x5A 0x56 0x58 0x31`) at offset 0
 - **License:** MIT (see LICENSE)
 - **Status:** DRAFT — open questions marked with [?]. Container v17
-  is implemented in libzvx 0.32.0 (speed recovery over
-  v0.31, byte-identical output; per-stream new-mode
+  is implemented in libzvx 0.33.0 (speed recovery over
+  v0.32, byte-identical output; per-stream new-mode
   context schemes exact-costed independently per frame,
   signalled in one scheme byte present iff frame flag
   bit 3 is set; footage 30.48% -> 30.47% of raw, a
   synthetic texture clip -16.7%, pan/ball/demo/noise
-  unchanged; v0.32 recovers part of v0.31's speed cost
+  unchanged; v0.32 and v0.33 recover v0.31's speed cost
   with byte-identical output; frame format in
   src/codec17.h,
   otherwise identical to v16. Container v16 was
@@ -1133,10 +1133,30 @@ u32 tile_w, u32 tile_h, u8 tile_flags, then pixel data
     sensitivity). Sizes unchanged (footage 30.47% of
     raw, 0.86x FFV1, 0.54x x264rgb). Done (libzvx
     0.32.0).
-33. **v0.33** — Next incremental release; scope set by the next
-    cycle run (candidates: further speed recovery —
-    residuals/phase-B context derivation, decode-loop
-    layout; mag wmag8 scheme; §9 open questions).
+33. **v0.33** — Speed recovery, bitstream unchanged
+    (container stays v17, output byte-identical to
+    v0.32). Encode: magnitude class tables in the
+    all-intra emit instantiation (gated so mixed/inter
+    tiles keep the baseline formulas), combined
+    left-neighbour feature table, fused phase-B pointer
+    hoists. Decode: residual classes maintained as state
+    (updated once per channel via small tables instead of
+    compare chains at every use), padded NE zero-flag
+    row, scheme-specialized Ylift loops for the
+    flag1/mag1/sign1/tail0 combination footage picks.
+    Interleaved A/B vs v0.32, median of 5: footage encode
+    -7.2% single-thread / -5.6% default threads, decode
+    -8.6% / -5.5%; texture encode -3.4%, decode -11.1%
+    single-thread; ball encode +1.3% (layout
+    sensitivity). Sizes unchanged (footage 30.47% of
+    raw, 0.86x FFV1, 0.54x x264rgb). Done (libzvx
+    0.33.0).
+34. **v0.34** — Next incremental release; scope set by the next
+    cycle run (candidates: size work again — mag wmag8
+    scheme was frozen against overfitting the synthetic
+    texture clip, fresh residual analysis needed;
+    remaining speed: mode_decide/gate vectorisation;
+    §9 open questions).
 
 ## 9. Open questions [?]
 
