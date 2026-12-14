@@ -11,7 +11,7 @@ decodes faster.
 
 | | |
 |---|---|
-| **Version** | v0.34 (container v18) |
+| **Version** | v0.35 (container v18) |
 | **Extension / magic** | `.zvx` / `ZVX1` |
 | **Implementation** | C11, no dependencies |
 | **License** | MIT |
@@ -83,10 +83,10 @@ shot on 65 mm film). Full method and numbers in
 
 | Clip | ZVX | FFV1 | x264rgb lossless | ZVX enc / dec | FFV1 enc / dec |
 |------|-----|------|------------------|---------------|----------------|
-| footage 1280×720×30 | **30.36%** | 35.23% | 56.59% | 7.61 / 4.01 | 2.39 / 2.62 |
-| pan 1280×720×30 | **0.07%** | 7.60% | 4.57% | 2.67 / 1.19 | — |
-| ball 320×240×60 | **0.30%** | 15.13% | 1.04% | 1.03 / 0.27 | — |
-| noise 320×240×30 | **100.34%** | 110.96% | 100.29% | 0.47 / 0.07 | — |
+| footage 1280×720×30 | **30.36%** | 35.23% | 56.59% | 5.67 / 3.77 | 2.15 / 2.13 |
+| pan 1280×720×30 | **0.07%** | 7.60% | 4.57% | 2.00 / 0.95 | — |
+| ball 320×240×60 | **0.30%** | 15.13% | 1.04% | 0.80 / 0.23 | — |
+| noise 320×240×30 | **100.34%** | 110.96% | 100.29% | 0.35 / 0.04 | — |
 
 On real footage ZVX is **0.86× the size of FFV1** and **0.54×
 lossless x264rgb**. That was not always true: the first honest
@@ -149,8 +149,19 @@ A/B vs v0.33, median of 5, footage encode +10% / decode
 per frame is the main cost, and recovering it is the
 obvious next speed pass. (Bench times in the table are
 from a loaded VM run; the A/B ratios are the speed
-evidence.) Closing the remaining speed gap vs FFV1 is
-ongoing work.
+evidence.)
+v0.35 is the speed-recovery pass for that cost, still
+byte-identical (container stays v18): a rewritten exact
+scheme-costing path with parallel per-stream costing,
+neighbour features computed once in phase A and consumed
+by phase B, AVX2 motion SAD and forward transform on
+encode; packed neighbour-feature bytes and early
+magnitude/sign context derivation on decode.
+Interleaved A/B vs v0.34, median of 5: footage encode
+-5.6% single-thread / -2.2% default threads, decode
+-5.6% / -4.0%; pan roughly neutral; ball encode +3.2%
+single-thread (disclosed — small-frame feature traffic).
+Closing the remaining speed gap vs FFV1 is ongoing work.
 
 ## Quick start
 
@@ -217,9 +228,11 @@ ideas that were measured and rejected, is in [SPEC.md](SPEC.md).
 
 ZVX is developed in small, measured, incremental releases
 (v0.2, v0.3, …), each one benchmarked against FFV1 and lossless
-x264rgb before it ships. Current state: **v0.34** — smaller than
+x264rgb before it ships. Current state: **v0.35** — smaller than
 FFV1 on real footage (0.86×), still slower; closing the speed
-gap is the active work. (v0.34, container v18, is the size
+gap is the active work. (v0.35 is a speed-recovery
+release over v0.34 with byte-identical output, container
+v18. v0.34, container v18, is the size
 release described above: footage 30.47% -> 30.36% of raw,
 texture -4.0%, encode/decode slower as measured there.
 v0.33 and v0.32 were speed-recovery releases over v0.31

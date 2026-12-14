@@ -1,6 +1,6 @@
 # ZVX — Zero-loss Video eXtended
 
-## Specification v0.34 (DRAFT)
+## Specification v0.35 (DRAFT)
 
 - **Format name:** ZVX — *Zero-loss Video eXtended*
 - **File extension:** `.zvx`
@@ -8,7 +8,8 @@
 - **Magic bytes:** `ZVX1` (`0x5A 0x56 0x58 0x31`) at offset 0
 - **License:** MIT (see LICENSE)
 - **Status:** DRAFT — open questions marked with [?]. Container v18
-  is implemented in libzvx 0.34.0 (fourth exact-costed
+  is implemented in libzvx 0.34.0 (v0.35 speed recovery,
+  byte-identical output; fourth exact-costed
   context scheme for flag/sign/magnitude, scheme byte
   2 bits/stream, table EG orders binary EG9 / magnitude
   EG8, gradient-branch predictor terms, Ylift-intra
@@ -1208,11 +1209,26 @@ u32 tile_w, u32 tile_h, u8 tile_flags, then pixel data
     lambda-underflow early-out, stale comments — all
     applied, sizes byte-identical after). Done (libzvx
     0.34.0).
-35. **v0.35** — Next incremental release; scope set by the next
-    cycle run (candidates: speed recovery for v0.34's
-    scheme costing — parallel per-stream costing,
-    mode_decide/gate vectorisation; further size from
-    fresh residual analysis; §9 open questions).
+35. **v0.35** — Speed recovery, bitstream unchanged
+    (container stays v18, output byte-identical to
+    v0.34): rewritten exact scheme costing with parallel
+    per-stream costing, phase-A neighbour-feature array
+    consumed by phase B, AVX2 motion SAD + forward
+    transform; packed neighbour-feature decode with
+    early magnitude/sign contexts. Interleaved A/B vs
+    v0.34, median of 5: footage encode -5.6%
+    single-thread / -2.2% default, decode -5.6% / -4.0%;
+    pan ~neutral, ball encode +3.2% single-thread
+    (disclosed). Sizes unchanged (footage 30.36% of
+    raw, 0.86x FFV1, 0.54x x264rgb). Independent review:
+    ship-with-fixes (AVX2 over-read past exact-size
+    frame buffer fixed with loadl, ASan/UBSan clean).
+    Done (libzvx 0.35.0).
+36. **v0.36** — Next incremental release; scope set by the next
+    cycle run (candidates: further size from fresh
+    residual analysis; remaining speed — phase A/B
+    context derivation, small-frame feature-traffic
+    gating for ball; §9 open questions).
 
 ## 9. Open questions [?]
 

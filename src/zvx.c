@@ -1,4 +1,4 @@
-/* zvx.c - libzvx implementation (v0.34: container v18 --
+/* zvx.c - libzvx implementation (v0.35: container v18, speed recovery, byte-identical output --
  * a fourth per-stream new-mode context scheme, retuned
  * table Exp-Golomb orders, extra gradient-branch
  * predictor terms and Ylift cross-channel residual

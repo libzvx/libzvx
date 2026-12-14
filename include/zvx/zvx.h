@@ -78,10 +78,10 @@ typedef struct {
 typedef struct zvx_encoder zvx_encoder;
 typedef struct zvx_decoder zvx_decoder;
 
-/* Library version as "0.34.0". */
+/* Library version as "0.35.0". */
 const char *zvx_version_string(void);
 
-/* --- Encoder (v0.34: container v18 -- a fourth
+/* --- Encoder (v0.35: container v18, speed recovery over v0.34 with byte-identical output -- a fourth
  * per-stream new-mode context scheme (flag/sign/mag),
  * retuned table Exp-Golomb orders (binary EG9, magnitude
  * EG8), two extra gradient terms in the gradient-branch
@@ -122,7 +122,7 @@ int zvx_encode_keyframe(zvx_encoder *enc, const zvx_frame *frame,
 zvx_decoder *zvx_decoder_create(void);
 void zvx_decoder_destroy(zvx_decoder *dec);
 /* Container version of the files this decoder reads: 18
- * (current, v0.34 8-bit RGB), 17 (v0.31-v0.33 files),
+ * (current, v0.34/v0.35 8-bit RGB), 17 (v0.31-v0.33 files),
  * 16 (v0.30 files),
  * 15 (v0.29 files), 14
  * (v0.28 files), 13
