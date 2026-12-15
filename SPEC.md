@@ -1,6 +1,6 @@
 # ZVX — Zero-loss Video eXtended
 
-## Specification v0.38 (DRAFT)
+## Specification v0.39 (DRAFT)
 
 - **Format name:** ZVX — *Zero-loss Video eXtended*
 - **File extension:** `.zvx`
@@ -8,7 +8,8 @@
 - **Magic bytes:** `ZVX1` (`0x5A 0x56 0x58 0x31`) at offset 0
 - **License:** MIT (see LICENSE)
 - **Status:** DRAFT — open questions marked with [?]. Container v20
-  is implemented in libzvx 0.38.0 (sixth exact-costed
+  is implemented in libzvx 0.39.0 (speed recovery over
+  v0.38, bitstream unchanged; sixth exact-costed
   context scheme per stream — flag hi rows by wmag5,
   magnitude by wmag7 x nemag3, sign split by mag>=8, tail
   by nmag5 x wmag5; every table-quantization index
@@ -1421,6 +1422,41 @@ u32 tile_w, u32 tile_h, u8 tile_flags, then pixel data
     default, ball encode +32%/+35%, decode neutral to
     slightly faster, vs v0.37 (interleaved A/B, median
     of 5). Done (libzvx 0.38.0).
+39. **v0.39** — Speed recovery, bitstream unchanged
+    (container stays v20; output byte-identical to
+    v0.38 on every bench clip and the demo at 1 and
+    default threads). Encode: scheme histograms store
+    only non-derivable unions (flag4/flag5 share lo rows
+    plus one hi union; all six sign schemes derive from
+    one mega union; tail0/1/2 derive from tail3;
+    per-tile histogram 597,426 -> 479,934 u32), the
+    exact scheme-costing abort extends to every
+    single-transform frame (exact and sampled costing,
+    not just new-mode-hinted frames) with bit-length
+    bucket abort order for the magnitude stream, and
+    old-mode (scheme, quant) candidates abort against
+    the best completed candidate. Decode: AVX2-target
+    clones of the specialised Ylift new-mode loops
+    (per-tile CPU dispatch, scalar/SSE2 fallback) and
+    the per-channel pixel range check reduced to the
+    equivalent RGB OR form. Interleaved A/B vs v0.38,
+    median of 5 CPU: footage encode -7.7% single-thread
+    / -5.7% default, decode -4.0% / -3.4%; ball encode
+    -17% / -20%, pan encode -5.7% / -10%, noise encode
+    ~neutral; sizes unchanged (footage 30.14% of raw,
+    0.86x FFV1, 0.53x x264rgb). Also fixes a
+    pre-existing bug (latent since the v0.34
+    cross-channel term, common since the v0.36 retune):
+    the Ylift cross term and unclamped gradient
+    predictor could push an intra residual past the
+    entropy alphabet on correlated noise, corrupting
+    the histogram (undecodable output on small frames,
+    ERR_BUFFER on larger). Intra residuals now wrap
+    modulo the alphabet size (1021/511) and unwrap on
+    decode into the channel range; no-op for previously
+    valid pixels, bench output byte-identical.
+    Correlated-noise regression test added. Done
+    (libzvx 0.39.0).
 ## 9. Open questions [?]
 
 - Tile size default and maximum.

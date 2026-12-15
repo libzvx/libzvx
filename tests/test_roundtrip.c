@@ -6348,6 +6348,73 @@ out:
     free(db);
 }
 
+/* Correlated-noise regression (v0.39): channels derived
+ * from one random value (r = v, g = v + x, b = 255 - v + y)
+ * drive the Ylift cross-channel term past the residual
+ * alphabet (|coded r2| > 510); before the residual-wrap
+ * fix the 64x48 frame encoded to an undecodable file and
+ * the 320x240 frame failed encode with ZVX_ERR_BUFFER. */
+static void test_correlated_noise(void)
+{
+    static const uint32_t dims[2][2] = { { 64, 48 }, { 320, 240 } };
+    int t;
+    for (t = 0; t < 2; t++) {
+        uint32_t w = dims[t][0], h = dims[t][1], x, y;
+        size_t n = (size_t)w * h;
+        uint16_t *r = (uint16_t *)malloc(n * sizeof(uint16_t));
+        uint16_t *g = (uint16_t *)malloc(n * sizeof(uint16_t));
+        uint16_t *b = (uint16_t *)malloc(n * sizeof(uint16_t));
+        zvx_video_info vi;
+        zvx_encoder *enc;
+        zvx_decoder *dec;
+        uint32_t s = 13u;
+        char name[64];
+        CHECK(r != NULL && g != NULL && b != NULL,
+              "correlated noise setup");
+        if (r == NULL || g == NULL || b == NULL) {
+            free(r);
+            free(g);
+            free(b);
+            return;
+        }
+        for (y = 0; y < h; y++) {
+            for (x = 0; x < w; x++) {
+                size_t d = (size_t)y * w + x;
+                uint32_t v;
+                s = s * 1664525u + 1013904223u;
+                v = (s >> 16) & 0xffu;
+                r[d] = (uint16_t)v;
+                g[d] = (uint16_t)((v + x) & 0xffu);
+                b[d] = (uint16_t)((255u - v + y) & 0xffu);
+            }
+        }
+        memset(&vi, 0, sizeof(vi));
+        vi.width = w;
+        vi.height = h;
+        vi.fps_num = 30;
+        vi.fps_den = 1;
+        vi.color = ZVX_COLOR_RGB;
+        vi.bit_depth = 8;
+        vi.transfer = ZVX_TRANSFER_SDR;
+        enc = zvx_encoder_create(&vi, NULL);
+        dec = zvx_decoder_create();
+        if (dec != NULL)
+            zvx_decoder_set_container_version(dec, 20);
+        CHECK(enc != NULL && dec != NULL,
+              "correlated noise contexts");
+        if (enc != NULL && dec != NULL) {
+            snprintf(name, sizeof(name),
+                     "correlated noise %ux%u", w, h);
+            roundtrip_once(enc, dec, r, g, b, w, h, name);
+        }
+        zvx_encoder_destroy(enc);
+        zvx_decoder_destroy(dec);
+        free(r);
+        free(g);
+        free(b);
+    }
+}
+
 int main(void)
 {
     const uint8_t good[4] = { 'Z', 'V', 'X', '1' };
@@ -6533,6 +6600,7 @@ int main(void)
     test_codec19_frames();
     test_codec20_frames();
     test_codec20_flip();
+    test_correlated_noise();
     test_v19_backward_compat();
     test_codec19_mode_edge();
     test_codec19_edge_variants();

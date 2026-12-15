@@ -11,7 +11,7 @@ decodes faster.
 
 | | |
 |---|---|
-| **Version** | v0.38 (container v20) |
+| **Version** | v0.39 (container v20) |
 | **Extension / magic** | `.zvx` / `ZVX1` |
 | **Implementation** | C11, no dependencies |
 | **License** | MIT |
@@ -221,6 +221,35 @@ histogramming and exact-costing a sixth scheme, four
 quantization indices and the old-mode quant shifts per
 frame is the main cost, and recovering it is the obvious
 next speed pass.
+v0.39 is that speed-recovery pass, byte-identical
+(container stays v20): the scheme histograms store only
+non-derivable unions (flag4/flag5 share lo rows plus one
+hi union, all six sign schemes derive from one mega
+union, tail0/1/2 derive from tail3 — per-tile histogram
+597,426 -> 479,934 u32), the exact scheme-costing abort
+now applies to every single-transform frame (exact and
+sampled costing, with bit-length bucket abort order for
+the magnitude stream), old-mode (scheme, quant)
+candidates abort against the best completed candidate,
+and decode gains AVX2-target clones of the specialised
+Ylift loops plus an equivalent OR-form pixel range
+check. Interleaved A/B vs v0.38, median of 5 CPU:
+footage encode -7.7% single-thread / -5.7% default
+threads, decode -4.0% / -3.4%; ball encode -17% / -20%,
+pan encode -5.7% / -10%, noise encode roughly neutral;
+sizes byte-identical on every clip (footage still
+30.14% of raw, 0.86x FFV1, 0.53x x264rgb).
+It also fixes a
+pre-existing bug (latent since the v0.34 cross-channel
+term, common since its v0.36 retune): on correlated
+noise the Ylift cross term and the unclamped gradient
+predictor could push an intra residual past the entropy
+alphabet, corrupting the histogram — small frames
+encoded to undecodable files, larger ones failed with
+ERR_BUFFER. Intra residuals are now wrapped modulo the
+alphabet size and unwrapped on decode (a no-op for every
+previously valid pixel, so bench output is unchanged);
+a correlated-noise regression test covers it.
 
 ## Quick start
 
@@ -288,9 +317,11 @@ ideas that were measured and rejected, is in [SPEC.md](SPEC.md).
 
 ZVX is developed in small, measured, incremental releases
 (v0.2, v0.3, …), each one benchmarked against FFV1 and lossless
-x264rgb before it ships. Current state: **v0.38** — smaller than
+x264rgb before it ships. Current state: **v0.39** — smaller than
 FFV1 on real footage (0.86×), still slower; closing the speed
-gap is the active work. (v0.38, container v20, is the
+gap is the active work. (v0.39 is a speed-recovery
+release over v0.38 with byte-identical output, container
+v20. v0.38, container v20, is the
 size release described above: footage
 30.15% -> 30.14% of raw, pan -7.7%, ball/demo about
 -6%, texture -0.5%.
