@@ -11,7 +11,7 @@ decodes faster.
 
 | | |
 |---|---|
-| **Version** | v0.35 (container v18) |
+| **Version** | v0.36 (container v19) |
 | **Extension / magic** | `.zvx` / `ZVX1` |
 | **Implementation** | C11, no dependencies |
 | **License** | MIT |
@@ -40,11 +40,14 @@ decodes faster.
   split mode each of the four streams (flag, magnitude,
   sign, tail) independently exact-costs a small set of
   context schemes per frame — splits by gradient/branch,
-  channel-0 sign, current/previous magnitude class and
-  the left neighbour's residual magnitude/sign class —
-  signalled in one scheme byte, with the base scheme
-  always included so a frame never costs more than the
-  base set. The pooled frequency tables are stored as
+  channel-0 sign, current/previous magnitude class, the
+  left/above neighbours' residual magnitude/sign class
+  and (for the zero flag) checkerboard phase, which the
+  zero-residual rate alternates with on 4:2:0-sourced
+  RGB — signalled, with per-stream frequency-table
+  quantization indices, in a 2-byte scheme/quant field,
+  with the base scheme always included so a frame never
+  costs more than the base set. The pooled frequency tables are stored as
   packed bitstreams (escape-min binary codes, magnitude
   bitmaps, derived last frequency) — cheap tables are
   what make the richer contexts pay, especially on
@@ -83,12 +86,12 @@ shot on 65 mm film). Full method and numbers in
 
 | Clip | ZVX | FFV1 | x264rgb lossless | ZVX enc / dec | FFV1 enc / dec |
 |------|-----|------|------------------|---------------|----------------|
-| footage 1280×720×30 | **30.36%** | 35.23% | 56.59% | 5.67 / 3.77 | 2.15 / 2.13 |
-| pan 1280×720×30 | **0.07%** | 7.60% | 4.57% | 2.00 / 0.95 | — |
-| ball 320×240×60 | **0.30%** | 15.13% | 1.04% | 0.80 / 0.23 | — |
-| noise 320×240×30 | **100.34%** | 110.96% | 100.29% | 0.35 / 0.04 | — |
+| footage 1280×720×30 | **30.15%** | 35.23% | 56.59% | 7.11 / 3.62 | 2.13 / 2.13 |
+| pan 1280×720×30 | **0.03%** | 7.60% | 4.57% | 2.04 / 0.93 | — |
+| ball 320×240×60 | **0.27%** | 15.13% | 1.04% | 1.01 / 0.24 | — |
+| noise 320×240×30 | **100.26%** | 110.96% | 100.29% | 0.47 / 0.04 | — |
 
-On real footage ZVX is **0.86× the size of FFV1** and **0.54×
+On real footage ZVX is **0.86× the size of FFV1** and **0.53×
 lossless x264rgb**. That was not always true: the first honest
 measurement (v0.7) put ZVX at 61.44% of raw, 1.74× FFV1. Every
 release since has been measured against that number, and the
@@ -162,6 +165,26 @@ Interleaved A/B vs v0.34, median of 5: footage encode
 -5.6% / -4.0%; pan roughly neutral; ball encode +3.2%
 single-thread (disclosed — small-frame feature traffic).
 Closing the remaining speed gap vs FFV1 is ongoing work.
+v0.36 is size work again (container v19), from two
+parallel tracks merged into one release: a fifth
+exact-costed context scheme per stream (flag split by
+checkerboard phase, sign by NN-sign × W-sign, magnitude
+by wmag7 × nmag3, tail by grad × nmag5) with per-frame
+exact-costed frequency-table quantization, plus an
+entropy-coded mode/MV section (adaptive arithmetic
+coding of modes/same-bits/MV differences, written only
+when strictly smaller than the raw bitmaps), a retuned
+Ylift cross-channel coefficient and a per-frame
+tile-edge neighbour rule. Footage -0.69% (30.36% ->
+30.15% of raw), pan -50% (the mode/MV section was half
+the file), ball -9.8%, demo -9.9%, a synthetic texture
+clip -2.0%, noise -0.07%; no bench clip regresses. The
+price is encode speed: interleaved A/B vs v0.35, median
+of 5, footage encode +21% default threads /
++20% single-thread, decode +4% default / neutral
+single-thread — histogramming and exact-costing the
+fifth scheme per frame is the main cost, and recovering
+it is the obvious next speed pass.
 
 ## Quick start
 
@@ -202,7 +225,7 @@ gcc -std=c11 -O2 -Wall -Wextra -Iinclude -o zvxinfo tools/zvxinfo.c src/*.c -lm 
 
 ### Demo clip
 
-`demo/gradient-ball.zvx` is a 320×240, 30-frame clip (20,457
+`demo/gradient-ball.zvx` is a 320×240, 30-frame clip (18,432
 bytes). Decode and play it:
 
 ```sh
@@ -220,17 +243,21 @@ entropy-codes the residuals with context-adaptive rANS: contexts
 are split by local gradient activity, channel, prediction mode,
 MED branch and whether the previous symbol was zero, with
 frequency tables pooled per frame and stored as packed
-bitstreams. Predicted frames store modes at 1 bit per block with
-median-predicted motion vectors. The full design, including the
+bitstreams. Predicted frames store modes and
+median-predicted motion vectors either as raw bitmaps or,
+when smaller, as one adaptive arithmetic-coded section. The full design, including the
 ideas that were measured and rejected, is in [SPEC.md](SPEC.md).
 
 ## Project status
 
 ZVX is developed in small, measured, incremental releases
 (v0.2, v0.3, …), each one benchmarked against FFV1 and lossless
-x264rgb before it ships. Current state: **v0.35** — smaller than
+x264rgb before it ships. Current state: **v0.36** — smaller than
 FFV1 on real footage (0.86×), still slower; closing the speed
-gap is the active work. (v0.35 is a speed-recovery
+gap is the active work. (v0.36, container v19, is the size
+release described above: footage 30.36% -> 30.15% of raw,
+pan -50%, ball/demo about -10%, texture -2.0%, encode
+slower as measured there. v0.35 is a speed-recovery
 release over v0.34 with byte-identical output, container
 v18. v0.34, container v18, is the size
 release described above: footage 30.47% -> 30.36% of raw,

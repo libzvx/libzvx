@@ -1,15 +1,30 @@
 # ZVX — Zero-loss Video eXtended
 
-## Specification v0.35 (DRAFT)
+## Specification v0.36 (DRAFT)
 
 - **Format name:** ZVX — *Zero-loss Video eXtended*
 - **File extension:** `.zvx`
 - **MIME type:** `video/x-zvx` (proposed)
 - **Magic bytes:** `ZVX1` (`0x5A 0x56 0x58 0x31`) at offset 0
 - **License:** MIT (see LICENSE)
-- **Status:** DRAFT — open questions marked with [?]. Container v18
-  is implemented in libzvx 0.34.0 (v0.35 speed recovery,
-  byte-identical output; fourth exact-costed
+- **Status:** DRAFT — open questions marked with [?]. Container v19
+  is implemented in libzvx 0.36.0 (fifth exact-costed
+  context scheme per stream — flag split by checkerboard
+  phase, sign by NN-sign x W-sign, magnitude by wmag7 x
+  nmag3, tail by grad x nmag5 — signalled with per-stream
+  frequency-table quantization indices in a 2-byte
+  scheme/quant field; entropy-coded mode/MV section
+  under frame flag bit 4, written only when strictly
+  smaller than the raw bitmaps; retuned Ylift
+  cross-channel coefficient; per-frame tile-edge
+  neighbour rule in flag bits 5-6, bit 7 reserved;
+  footage 30.36% -> 30.15% of raw (-0.69%), pan -50%,
+  ball -9.8%, demo -9.9%, texture -2.0%, noise -0.07%;
+  footage encode +21% / decode +4% vs
+  v0.35 interleaved A/B; frame format in src/codec19.h,
+  otherwise identical to v18. Container
+  v18 was implemented in libzvx 0.34.0 (v0.35 speed
+  recovery, byte-identical output; fourth exact-costed
   context scheme for flag/sign/magnitude, scheme byte
   2 bits/stream, table EG orders binary EG9 / magnitude
   EG8, gradient-branch predictor terms, Ylift-intra
@@ -742,6 +757,98 @@ Pipeline per tile: **predict → residual → entropy-code**.
   footage encode +10% / decode +4% vs v0.33
   (interleaved A/B, default threads), mostly
   exact-costing the fourth scheme per frame.
+- **Fifth schemes + table quantization (v0.36,
+  container v19):** the scheme byte becomes a 2-byte
+  little-endian scheme/quant field (present iff frame
+  flag bit 3 is set, new mode only; absent means
+  all-base schemes, no quantization): flag scheme bits
+  0-2, sign scheme 3-5, magnitude scheme 6-8, tail
+  scheme 9-10, flag quant index 11-12, sign quant index
+  13, magnitude quant index 14-15. Flag/sign/magnitude
+  schemes 5-7 and tail scheme 3 are reserved and
+  rejected. With phase = (x+y) & 1 of the pixel and
+  nmag5 = magnitude class (cuts 1/2/4/8) of the N coded
+  residual: flag 4 = flag 3 split by phase (4,932; the
+  zero-residual rate alternates strongly with phase on
+  4:2:0-sourced RGB, whose chroma is upsampled from a
+  2x2 grid — measured 59.5% vs 31.7% nonzero by phase on
+  ParkJoy, winning 30/30 frames), sign 4 = base x
+  nnsign3 x wsign3 (2,430), magnitude 4 = base x wmag7
+  x nmag3 (5,292), tail 2 = base x grad x nmag5 (120).
+  Frequency-table quantization, exact-costed jointly
+  with the scheme: every coded flag/sign/magnitude
+  frequency is a multiple of 2^quant_shift (flag shifts
+  {0,2,3,4}, sign {0,4}, magnitude {0,2,4,5} by quant
+  index; tail and old mode unquantized), the table
+  bitstream codes the divided frequencies with the
+  Exp-Golomb order reduced by the shift (binary
+  EG(9-shift), magnitude EG(8-shift)), and rANS
+  frequencies are scaled back to the 4096 budget. With
+  hundreds of symbols per context the 12-bit probability
+  precision costs more table bits than quantization
+  loses in cross-entropy. The encoder exact-costs only
+  quant indices {0, max} per stream and, in a second
+  costing pass, only for schemes that can plausibly win
+  with quantization (intermediate shifts measured at
+  most a few hundred bytes on texture, never on
+  footage; costing every shift roughly doubles
+  scheme-costing time). Measured on its own track:
+   footage 25,180,850 -> 25,060,896 bytes (-0.48%,
+   30.21% of raw), synthetic texture 3,341,243 ->
+   3,287,198 (-1.6%), pan/ball/demo a few bytes smaller,
+   noise unchanged; footage encode +19-21% / decode
+   +2-4% vs v0.35 (interleaved A/B), mostly
+   histogramming and exact-costing the fifth scheme per
+   frame; recovering it is the obvious next speed pass.
+- **Coded mode/MV section, cross-channel retune, tile-edge
+  rule (v0.36, container v19):** the v18 mode/MV section
+  was raw bitmaps (1 bit/block mode, 1 bit/inter-block
+  same-as-predictor, two uvarints per non-same block) —
+  a flat 450 B/frame at 720p even when every block is
+  intra, and half of pan's file. In v19 the encoder may
+  instead write the section as one adaptive binary
+  arithmetic stream (LZMA-style range coder, count-based
+  probabilities with priors, rescale halving above count
+  sum 1024, no stored table), in raster order: mode bit
+  with left/top context (4 contexts, strong priors on
+  the all-intra/all-inter contexts), same bit with
+  left/top state context (9 contexts), MV zigzag
+  differences from the median predictor with staged
+  binarisation (v==0 / v<4 / v<20 / v<84 / else) and
+  adaptive value-bit contexts. Signalled by frame flag
+  bit 4 plus a uvarint length prefix, immediately after
+  the scheme/quant field when present; written only
+  when strictly smaller than the raw form, so no frame
+  regresses. Bit 4 without the predicted bit, MV zigzag
+  differences > 260, MVs outside [-65, 65] and stream
+  overrun are rejected. The Ylift-intra cross-channel
+  coefficient is retuned: coded r2 -= round(9*r1/16), or
+  round(14*r1/16) for |r1| >= 16 (was round(2*r1/8);
+  rounding (k*r1 + sign*8)/16 truncating). A per-frame
+  tile-edge neighbour rule (flag bits 5-6; bit 7
+  reserved and rejected) chooses how missing neighbours
+  (W/N/NW/NE/WW/NN/NNE at a tile edge) are filled:
+  0 = all zero (the v18 rule), 1 = all replicate the
+  nearest existing neighbour, 2 = far neighbours only
+  (WW/NN/NE/NNE), 3 = all but NE/NNE. The encoder picks
+  by edge-residual smoothness (zero fraction of the
+  replicate-all residuals) with a simulated mode-shift
+  cost guardrail, because a plain edge-residual cost
+  estimate mispicks (replication usually leaves the MED
+  prediction unchanged; the difference is the context
+  the edge symbols land in). Interior pixels and the
+  SIMD prediction cores are unaffected. Measured on its
+  own track: footage 25,180,850 -> 25,123,395 (-0.23%),
+  pan 57,669 -> 28,703 (-50.2%), ball 40,906 -> 36,896
+  (-9.8%), demo 20,457 -> 18,432 (-9.9%), synthetic
+  texture 3,341,243 -> 3,328,595 (-0.38%), noise
+  6,935,392 -> 6,930,238 (-0.07%); footage encode +0.8%
+  (interleaved A/B). Merged with the fifth schemes +
+  quantization above (one container v19): footage
+  25,005,920 bytes (30.15% of raw, 0.86x FFV1, 0.53x
+  x264rgb), pan 28,697, ball 36,891, demo 18,432,
+  texture 3,274,328 (-2.0%), noise 6,930,238; every clip
+  at or below either track alone, no clip regresses.
 - **Raw fallback:** if the coded form is larger than the raw pixels,
   the tile is stored raw instead. A tile therefore never grows
   beyond raw size + 9 bytes. Pure noise hits this fallback. A tile
@@ -1224,11 +1331,24 @@ u32 tile_w, u32 tile_h, u8 tile_flags, then pixel data
     ship-with-fixes (AVX2 over-read past exact-size
     frame buffer fixed with loadl, ASan/UBSan clean).
     Done (libzvx 0.35.0).
-36. **v0.36** — Next incremental release; scope set by the next
-    cycle run (candidates: further size from fresh
-    residual analysis; remaining speed — phase A/B
-    context derivation, small-frame feature-traffic
-    gating for ball; §9 open questions).
+36. **v0.36** — Fifth exact-costed context schemes
+    (flag4 checkerboard phase / sign4 / mag4 / tail2)
+    and per-frame exact-costed frequency-table
+    quantization, signalled in a 2-byte scheme/quant
+    field, plus an entropy-coded mode/MV section, a
+    retuned Ylift cross-channel coefficient and a
+    per-frame tile-edge neighbour rule; container v19
+    (frame format in src/codec19.h; otherwise identical
+    to v18). Footage 30.36% -> 30.15% of raw (-0.69%;
+    0.86x FFV1, 0.53x x264rgb), pan -50%, ball -9.8%,
+    demo -9.9%, synthetic texture -2.0%, noise -0.07%;
+    footage encode +21% / decode +4% vs v0.35
+    (interleaved A/B, default threads). Done (libzvx
+    0.36.0).
+37. **v0.37** — Next incremental release; scope set by the next
+    cycle run (candidates: speed recovery for the
+    fifth-scheme histogram/costing; further size from
+    fresh residual analysis; §9 open questions).
 
 ## 9. Open questions [?]
 

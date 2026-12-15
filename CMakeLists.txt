@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(libzvx VERSION 0.35.0 LANGUAGES C)
+project(libzvx VERSION 0.36.0 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -31,6 +31,7 @@ add_library(zvx
   src/codec16.c
   src/codec17.c
   src/codec18.c
+  src/codec19.c
   src/rans.c
   src/index.c
 )
