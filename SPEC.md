@@ -1,14 +1,32 @@
 # ZVX — Zero-loss Video eXtended
 
-## Specification v0.37 (DRAFT)
+## Specification v0.38 (DRAFT)
 
 - **Format name:** ZVX — *Zero-loss Video eXtended*
 - **File extension:** `.zvx`
 - **MIME type:** `video/x-zvx` (proposed)
 - **Magic bytes:** `ZVX1` (`0x5A 0x56 0x58 0x31`) at offset 0
 - **License:** MIT (see LICENSE)
-- **Status:** DRAFT — open questions marked with [?]. Container v19
-  is implemented in libzvx 0.36.0 (v0.37 speed recovery,
+- **Status:** DRAFT — open questions marked with [?]. Container v20
+  is implemented in libzvx 0.38.0 (sixth exact-costed
+  context scheme per stream — flag hi rows by wmag5,
+  magnitude by wmag7 x nemag3, sign split by mag>=8, tail
+  by nmag5 x wmag5; every table-quantization index
+  exact-costed, sign shifts {0,3,5,6} and tail {0,1,2}
+  signalled in a flag-bit-7 extension byte; old-mode
+  table quantization shifts {0,1,2} signalled by flag
+  bit 3 plus a 1-byte field; trimmed tile/stream
+  signalling — 1-byte tile header, uvarint tile and
+  new-mode stream lengths, tail length derived — and an
+  encoder-only keyframe flip for (near-)all-intra
+  predicted frames, with the container index marked from
+  the coded flag byte; footage 30.15% -> 30.14% of raw,
+  pan -7.7%, ball -6.3%, demo -6.2%, texture -0.5%,
+  noise -0.004%; footage encode +21% single-thread /
+  +30% default, decode neutral, vs v0.37 interleaved
+  A/B median of 5; frame format in
+  src/codec20.h, otherwise identical to v19. Container v19
+  was implemented in libzvx 0.36.0 (v0.37 speed recovery,
   byte-identical output; fifth exact-costed
   context scheme per stream — flag split by checkerboard
   phase, sign by NN-sign x W-sign, magnitude by wmag7 x
@@ -913,6 +931,19 @@ u32 tile_w, u32 tile_h, u8 tile_flags, then pixel data
   compressed the same way.
 - Tile payload (v9, 8-bit RGB only): identical to v8; only
   the frame-level mode/MV section changed (§3.3).
+- Tile payload (v20, 8-bit RGB only): the header is 1 flags
+  byte (bit 0 raw, bits 1..3 transform, bits 4..7 reserved
+  and rejected; dimensions come from the 512 grid, no
+  longer stored). Tiles are length-prefixed in the frame
+  with an unsigned LEB128 uvarint (was u32). In the new
+  entropy mode the flag/magnitude/sign sub-streams carry
+  uvarint lengths and the tail sub-stream length is
+  derived from the tile body; frame flag bit 7 signals a
+  1-byte extension field after the 2-byte scheme/quant
+  field (tail quant index + sign quant high bit, reserved
+  bits/values rejected), and in old mode flag bit 3
+  signals a 1-byte old-quant field (reserved bits/values
+  rejected). Full layout: src/codec20.h.
 - v0.4 supports RGB 8/10/12/16-bit, with or without alpha; YCbCr
   is still rejected by the encoder.
 
@@ -1363,11 +1394,33 @@ u32 tile_w, u32 tile_h, u8 tile_flags, then pixel data
     ship, no findings (228 encode + 435 decode
     differential cases, 600 corrupt fuzz, ASan/UBSan
     clean). Done (libzvx 0.37.0).
-38. **v0.38** — Next incremental release; scope set by the next
-    cycle run (candidates: further size from fresh
-    residual analysis; remaining scheme-histogramming
-    encode cost; §9 open questions).
 
+38. **v0.38** — Size work, container
+    v20 (frame format in src/codec20.h; otherwise
+    identical to v19): sixth exact-costed context scheme
+    per stream (flag5 hi rows by wmag5 / mag5 nemag3 /
+    sign5 mag>=8 / tail3 nmag5 x wmag5), every
+    table-quantization index exact-costed (flag {0,2,3,4},
+    mag {0,2,4,5}, sign {0,3,5,6}, tail {0,1,2}; tail and
+    sign-high signalling in a flag-bit-7 extension byte),
+    old-mode table quantization (shifts {0,1,2}, flag
+    bit 3 + 1-byte field) exact-costed jointly with the
+    60/234 choice, trimmed tile/stream signalling
+    (1-byte tile header; uvarint tile and flag/mag/sign
+    stream lengths; tail length derived from the tile
+    body), and an encoder-only keyframe flip for
+    (near-)all-intra predicted frames (index marked from
+    the coded flag byte, so seeking stays optimal).
+    Variable tile geometry was measured (larger tiles
+    code smaller) and deferred: 720p decode regressed
+    43-76% on inter-heavy content and tile parallelism
+    drops 6 -> 2, so tiles stay 512x512. Footage 30.15%
+    -> 30.14% of raw (-0.03%; 0.86x FFV1), pan -7.7%,
+    ball -6.3%, demo -6.2%, texture -0.5%, noise
+    -0.004%; footage encode +21% single-thread / +30%
+    default, ball encode +32%/+35%, decode neutral to
+    slightly faster, vs v0.37 (interleaved A/B, median
+    of 5). Done (libzvx 0.38.0).
 ## 9. Open questions [?]
 
 - Tile size default and maximum.

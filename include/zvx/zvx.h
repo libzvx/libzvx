@@ -11,16 +11,16 @@ extern "C" {
 #endif
 
 #define ZVX_VERSION_MAJOR 0
-#define ZVX_VERSION_MINOR 37
+#define ZVX_VERSION_MINOR 38
 #define ZVX_VERSION_PATCH 0
 
 /* Magic bytes at the start of every .zvx file: "ZVX1" */
 #define ZVX_MAGIC "ZVX1"
 #define ZVX_MAGIC_LEN 4
 
-/* Container version written in the file header (v19 for 8-bit
+/* Container version written in the file header (v20 for 8-bit
  * RGB, v3 when the stream needs HDR or alpha). */
-#define ZVX_CONTAINER_VERSION 19
+#define ZVX_CONTAINER_VERSION 20
 
 /* Error codes (0 = ok, negative = error). */
 #define ZVX_OK 0
@@ -78,11 +78,15 @@ typedef struct {
 typedef struct zvx_encoder zvx_encoder;
 typedef struct zvx_decoder zvx_decoder;
 
-/* Library version as "0.37.0". */
+/* Library version as "0.38.0". */
 const char *zvx_version_string(void);
 
-/* --- Encoder (v0.37: container v19, speed recovery over
- * v0.36 with byte-identical output -- a fifth per-stream
+/* --- Encoder (v0.38: container v20, size work -- sixth
+ * exact-costed context schemes, every quantization index
+ * exact-costed, old-mode table quantization, trimmed
+ * tile/stream signalling and an encoder-only keyframe
+ * flip for (near-)all-intra predicted frames, over the
+ * v0.36/v0.37 container v19 codec: a fifth per-stream
  * new-mode context scheme (flag checkerboard phase, sign
  * NN-sign x W-sign, magnitude wmag7 x nmag3, tail grad x
  * nmag5), per-frame exact-costed frequency-table
@@ -110,7 +114,7 @@ size_t zvx_encode_frame_max_size(const zvx_video_info *video);
  * The first frame, or one encoded without a previous frame, is
  * automatically a keyframe. RGB only, 8/10/12/16-bit, with or
  * without alpha; YCbCr is still rejected. 8-bit RGB without
- * alpha uses the v19 codec (per-tile gate among RGB /
+ * alpha uses the v20 codec (per-tile gate among RGB /
  * YCoCg-R / Gdiff / Rdiff, or per-frame forced Ylift
  * transform, + MED/gradient-branch prediction +
  * frame-pooled packed-bitstream frequency tables with a
@@ -127,8 +131,8 @@ int zvx_encode_keyframe(zvx_encoder *enc, const zvx_frame *frame,
 /* --- Decoder --- */
 zvx_decoder *zvx_decoder_create(void);
 void zvx_decoder_destroy(zvx_decoder *dec);
-/* Container version of the files this decoder reads: 19
- * (current, v0.36/v0.37 8-bit RGB), 18 (v0.34/v0.35 files),
+/* Container version of the files this decoder reads: 20
+ * (current, v0.38 8-bit RGB), 19 (v0.36/v0.37 files), 18 (v0.34/v0.35 files),
  * 17 (v0.31-v0.33 files),
  * 16 (v0.30 files),
  * 15 (v0.29 files), 14
