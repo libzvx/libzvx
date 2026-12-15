@@ -11,7 +11,7 @@ decodes faster.
 
 | | |
 |---|---|
-| **Version** | v0.36 (container v19) |
+| **Version** | v0.37 (container v19) |
 | **Extension / magic** | `.zvx` / `ZVX1` |
 | **Implementation** | C11, no dependencies |
 | **License** | MIT |
@@ -86,10 +86,10 @@ shot on 65 mm film). Full method and numbers in
 
 | Clip | ZVX | FFV1 | x264rgb lossless | ZVX enc / dec | FFV1 enc / dec |
 |------|-----|------|------------------|---------------|----------------|
-| footage 1280×720×30 | **30.15%** | 35.23% | 56.59% | 7.11 / 3.62 | 2.13 / 2.13 |
-| pan 1280×720×30 | **0.03%** | 7.60% | 4.57% | 2.04 / 0.93 | — |
-| ball 320×240×60 | **0.27%** | 15.13% | 1.04% | 1.01 / 0.24 | — |
-| noise 320×240×30 | **100.26%** | 110.96% | 100.29% | 0.47 / 0.04 | — |
+| footage 1280×720×30 | **30.15%** | 35.23% | 56.59% | 6.68 / 3.82 | 2.30 / 2.24 |
+| pan 1280×720×30 | **0.03%** | 7.60% | 4.57% | 2.04 / 0.92 | — |
+| ball 320×240×60 | **0.27%** | 15.13% | 1.04% | 0.91 / 0.21 | — |
+| noise 320×240×30 | **100.26%** | 110.96% | 100.29% | 0.38 / 0.04 | — |
 
 On real footage ZVX is **0.86× the size of FFV1** and **0.53×
 lossless x264rgb**. That was not always true: the first honest
@@ -185,6 +185,22 @@ of 5, footage encode +21% default threads /
 single-thread — histogramming and exact-costing the
 fifth scheme per frame is the main cost, and recovering
 it is the obvious next speed pass.
+v0.37 is that speed-recovery pass, byte-identical
+(container stays v19): the scheme histograms no longer
+store arrays that are exact summations of others (they
+are derived when costing; per-nonzero-symbol histogram
+increments drop from 8 to 6), exact scheme costing
+gains a reciprocal-multiply division, hoisted binary
+candidates and an exact early abort for schemes that
+can no longer win, and decode stores only the
+neighbour-feature fields the frame's schemes actually
+read, with the checkerboard phase kept as state.
+Interleaved A/B vs v0.36, median of 5: footage encode
+-6.0% single-thread / -1.5% default threads, decode
+-3.1% / -2.0%; sizes byte-identical on every clip
+(footage still 30.15% of raw, 0.86x FFV1). That claws
+back only part of the v0.36 encode regression — the
+remaining scheme-histogramming cost is structural.
 
 ## Quick start
 
@@ -252,9 +268,11 @@ ideas that were measured and rejected, is in [SPEC.md](SPEC.md).
 
 ZVX is developed in small, measured, incremental releases
 (v0.2, v0.3, …), each one benchmarked against FFV1 and lossless
-x264rgb before it ships. Current state: **v0.36** — smaller than
+x264rgb before it ships. Current state: **v0.37** — smaller than
 FFV1 on real footage (0.86×), still slower; closing the speed
-gap is the active work. (v0.36, container v19, is the size
+gap is the active work. (v0.37 is a speed-recovery
+release over v0.36 with byte-identical output, container
+v19. v0.36, container v19, is the size
 release described above: footage 30.36% -> 30.15% of raw,
 pan -50%, ball/demo about -10%, texture -2.0%, encode
 slower as measured there. v0.35 is a speed-recovery

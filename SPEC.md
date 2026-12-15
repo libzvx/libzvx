@@ -1,6 +1,6 @@
 # ZVX — Zero-loss Video eXtended
 
-## Specification v0.36 (DRAFT)
+## Specification v0.37 (DRAFT)
 
 - **Format name:** ZVX — *Zero-loss Video eXtended*
 - **File extension:** `.zvx`
@@ -8,7 +8,8 @@
 - **Magic bytes:** `ZVX1` (`0x5A 0x56 0x58 0x31`) at offset 0
 - **License:** MIT (see LICENSE)
 - **Status:** DRAFT — open questions marked with [?]. Container v19
-  is implemented in libzvx 0.36.0 (fifth exact-costed
+  is implemented in libzvx 0.36.0 (v0.37 speed recovery,
+  byte-identical output; fifth exact-costed
   context scheme per stream — flag split by checkerboard
   phase, sign by NN-sign x W-sign, magnitude by wmag7 x
   nmag3, tail by grad x nmag5 — signalled with per-stream
@@ -1345,10 +1346,27 @@ u32 tile_w, u32 tile_h, u8 tile_flags, then pixel data
     footage encode +21% / decode +4% vs v0.35
     (interleaved A/B, default threads). Done (libzvx
     0.36.0).
-37. **v0.37** — Next incremental release; scope set by the next
-    cycle run (candidates: speed recovery for the
-    fifth-scheme histogram/costing; further size from
-    fresh residual analysis; §9 open questions).
+37. **v0.37** — Speed recovery, bitstream unchanged
+    (container stays v19, output byte-identical to
+    v0.36): scheme histograms store only non-derivable
+    arrays (exact summations derived at costing time;
+    8 -> 6 increments per nonzero symbol), exact
+    costing gains reciprocal-multiply division, hoisted
+    binary candidates and an exact early abort for
+    schemes that can no longer win; decode stores only
+    neighbour-feature fields the frame's schemes read,
+    checkerboard phase as state. Interleaved A/B vs
+    v0.36, median of 5: footage encode -6.0%
+    single-thread / -1.5% default, decode -3.1% /
+    -2.0%; sizes unchanged (footage 30.15% of raw,
+    0.86x FFV1, 0.53x x264rgb). Independent review:
+    ship, no findings (228 encode + 435 decode
+    differential cases, 600 corrupt fuzz, ASan/UBSan
+    clean). Done (libzvx 0.37.0).
+38. **v0.38** — Next incremental release; scope set by the next
+    cycle run (candidates: further size from fresh
+    residual analysis; remaining scheme-histogramming
+    encode cost; §9 open questions).
 
 ## 9. Open questions [?]
 
