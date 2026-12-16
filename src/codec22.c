@@ -5057,9 +5057,16 @@ static inline void new_mode_emit(uint32_t sym, uint32_t ctx234,
         if (flagrich >= 2304) {
             int hi15 = (flagrich - 2304) * 15 +
                        wmag5_from7(wmag7) * 3 + nmag3;
-            nc[(uni ? NC_FLAG6HI_OFF : NC_FLAG6HI_OLD_OFF) +
-               ((hi15 * 2 + wwnz) * 2 + phase) * 2 +
-               (sym != 0)]++;
+            /* Flag 6 hi is the nemag5-bit sum of flag 7 hi,
+             * derived in derive_all_schemes on uni frames
+             * (v0.43 encode speed: one fewer random-access
+             * increment for hi symbols; identical counts).
+             * Small frames keep histogramming it: the derive
+             * scan did not repay there (ball +3%). */
+            if (!uni)
+                nc[NC_FLAG6HI_OLD_OFF +
+                   ((hi15 * 2 + wwnz) * 2 + phase) * 2 +
+                   (sym != 0)]++;
             nc[(uni ? NC_FLAG7HI_OFF : NC_FLAG7HI_OLD_OFF) +
                (((hi15 * 2 + wwnz) * 2 + (nemag5 > 0)) * 2 +
                 phase) *
@@ -5068,9 +5075,16 @@ static inline void new_mode_emit(uint32_t sym, uint32_t ctx234,
         }
         if (sym != 0) {
             uint32_t mag = (sym + 1) >> 1;
-            nc[NC_MAG1_OFF + (size_t)(magbase * 6 + p6) *
-                   ZVX_MAG_SYMS +
-               (mag < ZVX_MAG_CAP ? mag : ZVX_MAG_CAP)]++;
+            /* Mag 1 is the phase sum of mag 7, derived in
+             * derive_all_schemes on uni frames (v0.43
+             * encode speed: one fewer random-access
+             * increment per nonzero symbol; identical
+             * counts). Small frames keep histogramming it
+             * (see flag 6 hi above). */
+            if (!uni)
+                nc[NC_MAG1_OFF + (size_t)(magbase * 6 + p6) *
+                       ZVX_MAG_SYMS +
+                   (mag < ZVX_MAG_CAP ? mag : ZVX_MAG_CAP)]++;
             nc[(uni ? NC_MAG7_OFF : NC_MAG7_OLD_OFF) +
                (size_t)((magbase * 6 + p6) * 2 + phase) *
                    ZVX_MAG_SYMS +
@@ -6067,6 +6081,21 @@ static uint64_t exact_cost_counts(const uint32_t *counts, int nctx,
         bcand[nbcand++] = 1;
         bcand[nbcand++] = psize / 2;
         bcand[nbcand++] = psize - 1;
+        /* v0.43: drop duplicate candidates (first
+         * occurrence kept, so strict-< tie behaviour is
+         * unchanged; a duplicate evaluates to the same
+         * cost and can never replace the incumbent). */
+        {
+            int w2 = 0, r2, k2;
+            for (r2 = 0; r2 < nbcand; r2++) {
+                for (k2 = 0; k2 < w2; k2++)
+                    if (bcand[k2] == bcand[r2])
+                        break;
+                if (k2 == w2)
+                    bcand[w2++] = bcand[r2];
+            }
+            nbcand = w2;
+        }
         for (bi = 0; bi < nbcand; bi++) {
             int f1 = bcand[bi];
             if (f1 < 1 || f1 > psize - 1) {
@@ -6240,6 +6269,12 @@ static uint64_t exact_cost_counts(const uint32_t *counts, int nctx,
                     uint64_t cost;
                     if (bcand_tab[bi] == UINT64_MAX)
                         continue;
+                    /* Already evaluated in the fstar +- 2
+                     * loop above (same split, same cost,
+                     * strict < cannot replace). */
+                    if (bcand[bi] >= fstar - 2 &&
+                        bcand[bi] <= fstar + 2)
+                        continue;
                     cost = (uint64_t)c0 * bcand_b0[bi] +
                            (uint64_t)c1 * bcand_b1[bi] +
                            bcand_tab[bi];
@@ -6281,7 +6316,13 @@ static uint64_t exact_cost_counts(const uint32_t *counts, int nctx,
                 dst[present[j]] += cc[present[j]];
         }
         if (total == 0) {
-            memset(frow, 0, (size_t)nsyms * sizeof(uint16_t));
+            /* v0.43: with no freq output only present
+             * entries of the stack row are ever read, so
+             * the zeroing memset is skipped (sampled and
+             * EG re-costing paths). */
+            if (freq_out != NULL)
+                memset(frow, 0,
+                       (size_t)nsyms * sizeof(uint16_t));
             table_tot += (uint64_t)(set_kind == TSET_BINARY
                                         ? 2
                                         : 1) *
@@ -6300,7 +6341,9 @@ static uint64_t exact_cost_counts(const uint32_t *counts, int nctx,
              * machinery. */
             size_t table1;
             s = present[0];
-            memset(frow, 0, (size_t)nsyms * sizeof(uint16_t));
+            if (freq_out != NULL)
+                memset(frow, 0,
+                       (size_t)nsyms * sizeof(uint16_t));
             frow[s] = 4096;
             if (set_kind == TSET_MAG)
                 table1 = 1 + 8;
@@ -6316,7 +6359,8 @@ static uint64_t exact_cost_counts(const uint32_t *counts, int nctx,
         }
         /* Normalized row + qent_norm in one present pass
          * (see the function header). */
-        memset(frow, 0, (size_t)nsyms * sizeof(uint16_t));
+        if (freq_out != NULL)
+            memset(frow, 0, (size_t)nsyms * sizeof(uint16_t));
         {
             uint64_t inv = UINT64_MAX / (uint32_t)total;
             for (j = 0; j < npresent; j++) {
@@ -6419,6 +6463,19 @@ static uint64_t exact_cost_counts(const uint32_t *counts, int nctx,
             for (j = 1; j < npresent; j++)
                 if (opt_row[present[j]] > opt_row[dom_s])
                     dom_s = present[j];
+            /* v0.43: skip a symbol whose last snap
+             * evaluation saw the same dominant freq
+             * (snap_ver unchanged since) and the same own
+             * freq: the delta evaluation would repeat
+             * exactly and not move. Any move bumps the
+             * version, so symbols passed earlier in the
+             * round are re-evaluated next round exactly as
+             * the full scan does. Same moves, same row. */
+            int snap_ver = 0;
+            int eval_ver[ZVX_SYMS_YCOCG];
+            int eval_fs[ZVX_SYMS_YCOCG];
+            for (j = 0; j < npresent; j++)
+                eval_ver[j] = -1;
             for (round = 0; round < 3; round++) {
                 int moved = 0;
                 for (j = 0; j < npresent; j++) {
@@ -6430,6 +6487,11 @@ static uint64_t exact_cost_counts(const uint32_t *counts, int nctx,
                     if (s == dom_s)
                         continue;
                     fs = opt_row[s];
+                    if (eval_ver[j] == snap_ver &&
+                        eval_fs[j] == fs)
+                        continue;
+                    eval_ver[j] = snap_ver;
+                    eval_fs[j] = fs;
                     fd = opt_row[dom_s];
                     cc_s = cc[s];
                     cc_dom = cc[dom_s];
@@ -6483,6 +6545,7 @@ static uint64_t exact_cost_counts(const uint32_t *counts, int nctx,
                         opt_row[dom_s] = (uint16_t)nfd;
                         opt_row[s] = (uint16_t)best_f;
                         moved = 1;
+                        snap_ver++;
                     }
                 }
                 if (!moved)
@@ -7439,11 +7502,11 @@ static void tile_qent(void *arg)
     size_t n = (size_t)job->tw * job->th * 3;
     uint64_t qo = 0, qn = 0;
     size_t i, nz = 0, tailn = 0;
-    int large_qent = n >= 65536 &&
-                     !(job->win_scheme[0] == 6 ||
-                       job->win_scheme[1] == 6 ||
-                       job->win_scheme[2] == 6 ||
-                       job->win_scheme[3] >= 4);
+    /* v0.43: the union-row qent below now covers every
+     * winner scheme (mag 6 / sign 6 / tail 4/5 / flag 6
+     * regroupings added; texture winners hit the old
+     * per-symbol fallback). Same integer sums. */
+    int large_qent = n >= 65536;
 
     if (large_qent) {
         int nsyms = dom_nsyms(job->dom);
@@ -7527,6 +7590,51 @@ static void tile_qent(void *arg)
                                   (uint64_t)row[1] *
                                       job->bits[pfc[1] &
                                                 0x1fffu];
+                        }
+                    }
+                } else if (job->win_scheme[0] == 6) {
+                    /* Flag 6 hi rows are the nemag5-bit sums
+                     * of flag 7 hi on uni frames (histogrammed
+                     * directly on small frames); regroup by
+                     * the source row either way. */
+                    if (job->uni) {
+                        for (u = 0; u < 2160; u++) {
+                            const uint32_t *row =
+                                nc + NC_FLAG7HI_OFF +
+                                (size_t)u * 2;
+                            if (row[0] | row[1]) {
+                                const uint32_t *pfc =
+                                    pf + PFC_FLAG_OFF +
+                                    (size_t)(4608 +
+                                             ((u >> 2) << 1) +
+                                             (u & 1)) *
+                                        2;
+                                nz += row[1];
+                                qn += (uint64_t)row[0] *
+                                          job->bits[pfc[0] &
+                                                    0x1fffu] +
+                                      (uint64_t)row[1] *
+                                          job->bits[pfc[1] &
+                                                    0x1fffu];
+                            }
+                        }
+                    } else {
+                        for (u = 0; u < 1080; u++) {
+                            const uint32_t *row =
+                                nc + NC_FLAG6HI_OLD_OFF +
+                                (size_t)u * 2;
+                            if (row[0] | row[1]) {
+                                const uint32_t *pfc =
+                                    pf + PFC_FLAG_OFF +
+                                    (size_t)(4608 + u) * 2;
+                                nz += row[1];
+                                qn += (uint64_t)row[0] *
+                                          job->bits[pfc[0] &
+                                                    0x1fffu] +
+                                      (uint64_t)row[1] *
+                                          job->bits[pfc[1] &
+                                                    0x1fffu];
+                            }
                         }
                     }
                 } else if (job->win_scheme[0] == 1) {
@@ -7618,9 +7726,29 @@ static void tile_qent(void *arg)
                                   job->bits[pfc[s2] & 0x1fffu];
                 }
             } else if (job->win_scheme[1] == 1) {
-                for (u = 0; u < 378; u++) {
+                /* Mag 1 rows are the phase sums of mag 7
+                 * on uni frames (v0.43: mag 1 is not
+                 * histogrammed there); the same integer sum
+                 * regrouped by mag-7 row. Small frames
+                 * histogram mag 1 directly. */
+                for (u = 0; u < (job->uni ? 756 : 378); u++) {
                     const uint32_t *row =
-                        nc + NC_MAG1_OFF +
+                        nc + (job->uni ? NC_MAG7_OFF
+                                       : NC_MAG1_OFF) +
+                        (size_t)u * ZVX_MAG_SYMS;
+                    const uint32_t *pfc =
+                        pf + PFC_MAG_OFF +
+                        (size_t)(job->uni ? (u >> 1) : u) * 16;
+                    for (s2 = 0; s2 < ZVX_MAG_SYMS; s2++)
+                        if (row[s2])
+                            qn += (uint64_t)row[s2] *
+                                  job->bits[pfc[s2] & 0x1fffu];
+                }
+            } else if (!job->uni &&
+                       job->win_scheme[1] == 6) {
+                for (u = 0; u < 8820; u++) {
+                    const uint32_t *row =
+                        nc + NC_MAG56_OLD_OFF +
                         (size_t)u * ZVX_MAG_SYMS;
                     const uint32_t *pfc =
                         pf + PFC_MAG_OFF + (size_t)u * 16;
@@ -7693,7 +7821,9 @@ static void tile_qent(void *arg)
                                               ne5 * 3 + n3) *
                                              ZVX_MAG_SYMS);
                                 int ctx =
-                                    job->win_scheme[1] == 5
+                                    job->win_scheme[1] == 6
+                                        ? b * 35 + w7 * 5 + ne5
+                                    : job->win_scheme[1] == 5
                                         ? b * 21 + w7 * 3 +
                                               mag3_from5(ne5)
                                     : job->win_scheme[1] == 4
@@ -7720,7 +7850,20 @@ static void tile_qent(void *arg)
                                                  0x1fffu];
                             }
             }
-            if (!job->uni && job->win_scheme[2] == 7) {
+            if (!job->uni && job->win_scheme[2] == 6) {
+                for (u = 0; u < 9720; u++) {
+                    const uint32_t *row =
+                        nc + NC_SIGN6_OLD_OFF + (size_t)u * 2;
+                    if (row[0] | row[1]) {
+                        const uint32_t *pfc =
+                            pf + PFC_SIGN_OFF + (size_t)u * 2;
+                        qn += (uint64_t)row[0] *
+                                  job->bits[pfc[0] & 0x1fffu] +
+                              (uint64_t)row[1] *
+                                  job->bits[pfc[1] & 0x1fffu];
+                    }
+                }
+            } else if (!job->uni && job->win_scheme[2] == 7) {
                 /* Sign 7 from the sign-6 rows: ctx =
                  * (u >> 2) * 2 + (u & 1). */
                 for (u = 0; u < 9720; u++) {
@@ -7795,6 +7938,14 @@ static void tile_qent(void *arg)
                                                nn3 * 3 + ws3) *
                                                       2 +
                                                   nmg
+                                        : job->win_scheme[2] ==
+                                                  6
+                                            ? ((base * 9 +
+                                                nn3 * 3 + ws3) *
+                                                       2 +
+                                               (cm4 == 3)) *
+                                                      2 +
+                                                  nmg
                                             : (base * 9 +
                                                nn3 * 3 + ws3) *
                                                       2 +
@@ -7812,7 +7963,32 @@ static void tile_qent(void *arg)
                                                  0x1fffu];
                                 }
             }
-            {
+            if (job->win_scheme[3] >= 4) {
+                /* Tail 5 is the tail45 union in place;
+                 * tail 4 sums its nwnz bit (v0.43). */
+                for (u = 0; u < 1200; u++) {
+                    const uint32_t *row =
+                        nc + (job->uni ? NC_TAIL4_OFF
+                                       : NC_TAIL4_OLD_OFF) +
+                        (size_t)u * ZVX_TAIL_SYMS;
+                    const uint32_t *pfc =
+                        pf + PFC_TAIL_OFF +
+                        (size_t)(job->win_scheme[3] == 5
+                                     ? u
+                                     : (u >> 1)) *
+                            512;
+                    uint16_t present[ZVX_TAIL_SYMS];
+                    int npresent = present_scan(
+                        row, ZVX_TAIL_SYMS, present, NULL);
+                    int j;
+                    for (j = 0; j < npresent; j++) {
+                        s2 = present[j];
+                        tailn += row[s2];
+                        qn += (uint64_t)row[s2] *
+                              job->bits[pfc[s2] & 0x1fffu];
+                    }
+                }
+            } else {
                 /* All tail schemes from the tail-3 rows
                  * (v0.39 layout); same integer sum,
                  * regrouped. */
@@ -8028,8 +8204,11 @@ static void tile_qent(void *arg)
         (ST) = (q_ << ZVX_RANS_PROB_BITS) + r_ + (pfc_ >> 13);     \
     } while (0)
 
-static size_t encode_new_fused(tile_enc_job *job, size_t n,
-                               uint8_t *body)
+static inline __attribute__((always_inline)) size_t
+encode_new_fused_impl(tile_enc_job *job, size_t n,
+                      uint8_t *body, const int FS,
+                      const int MS, const int SS,
+                      const int TS)
 {
     const uint32_t *nc = job->newcounts;
     const uint32_t *pf = job->pfc_new;
@@ -8104,10 +8283,10 @@ static size_t encode_new_fused(tile_enc_job *job, size_t n,
         /* Hoisted scheme ids / table bases (v0.32): job may
          * alias pf in the compiler's view, so win_scheme
          * was reloaded per symbol. */
-        int fscheme = job->win_scheme[0];
-        int mscheme = job->win_scheme[1];
-        int sscheme = job->win_scheme[2];
-        int tscheme = job->win_scheme[3];
+        int fscheme = FS;
+        int mscheme = MS;
+        int sscheme = SS;
+        int tscheme = TS;
         const uint32_t *pf_flag = pf + PFC_FLAG_OFF;
         const uint32_t *pf_mag = pf + PFC_MAG_OFF;
         const uint32_t *pf_sign = pf + PFC_SIGN_OFF;
@@ -8333,6 +8512,31 @@ static size_t encode_new_fused(tile_enc_job *job, size_t n,
         body_pos += stream_len;
     }
     return body_pos;
+}
+
+/* v0.43 encode speed: scheme-constant clones of the fused
+ * loop for the winner combinations real content picks
+ * (footage flag4/mag7/sign3/tail0 and flag4/mag1/sign3/
+ * tail0, texture flag6/mag6/sign7/tail4); the per-symbol
+ * scheme branch chains and the generic ctx-comp calls
+ * fold away. Any other combination takes the generic
+ * instantiation. Same contexts, same bytes. */
+static size_t encode_new_fused(tile_enc_job *job, size_t n,
+                               uint8_t *body)
+{
+    int fs = job->win_scheme[0], ms = job->win_scheme[1];
+    int ss = job->win_scheme[2], ts = job->win_scheme[3];
+    if (fs == 4 && ms == 7 && ss == 3 && ts == 0)
+        return encode_new_fused_impl(job, n, body, 4, 7, 3,
+                                     0);
+    if (fs == 4 && ms == 1 && ss == 3 && ts == 0)
+        return encode_new_fused_impl(job, n, body, 4, 1, 3,
+                                     0);
+    if (fs == 6 && ms == 6 && ss == 7 && ts == 4)
+        return encode_new_fused_impl(job, n, body, 6, 6, 7,
+                                     4);
+    return encode_new_fused_impl(job, n, body, fs, ms, ss,
+                                 ts);
 }
 #undef FUSED_STEP
 
@@ -9177,20 +9381,23 @@ static const int8_t w7_tab[9] = { 0, 1, 2, 3, 4, 4, 5, 5, 6 };
                 flagctx = flagctx * 2 + phase;       \
         }                                                          \
         if (early_ok) {                                                \
-            /* Early mag/sign contexts (v0.35 decode): in the  \
-             * f3/m1/s3 combination both contexts are fully     \
-             * known before the flag step (mag1 needs only      \
-             * prev_mag6, sign3 needs echsign + the NN sign     \
-             * class -- neither depends on this symbol's         \
-             * magnitude). Computing them here lets the         \
-             * compiler schedule the mag coarse/fc and sign     \
-             * f0 loads ahead of the flag rANS step instead of  \
-             * serialising after it (explicit prefetches of     \
-             * those rows measured neutral and were dropped).   \
-             * The flag branch below reuses magctx/signctx      \
-             * verbatim; zero symbols pay the context           \
-             * arithmetic. In the                               \
-             * scheme-specialised loops the test folds away. */  \
+            /* Early mag/sign contexts (v0.35 decode,         \
+             * generalised v0.43): with sign3 both contexts    \
+             * are fully known before the flag step, for       \
+             * every flag/mag scheme (mag contexts read only   \
+             * prev_mag6, the W/N/NE features and phase;       \
+             * sign3 needs echsign + the NN sign class --      \
+             * neither depends on this symbol's magnitude).    \
+             * Computing them here lets the compiler schedule  \
+             * the mag fc and sign f0 loads ahead of the flag  \
+             * rANS step instead of serialising after it       \
+             * (explicit prefetches of those rows measured     \
+             * neutral and were dropped). The flag branch      \
+             * below reuses magctx/signctx verbatim; zero      \
+             * symbols pay the context arithmetic, so this     \
+             * stays gated to sign3 frames (sign4/7 early      \
+             * measured +2.7% on texture decode, v0.43). In    \
+             * the scheme-specialised loops the tests fold. */ \
             int magbase;                                               \
             if (inter) {                                               \
                 magbase = 57 + ((auxbase >> 7) & 1) * 3 + CH;          \
@@ -9204,7 +9411,18 @@ static const int8_t w7_tab[9] = { 0, 1, 2, 3, 4, 4, 5, 5, 6 };
                 signbase = (band * 3 + CH) * 3 +                       \
                            ((auxbase >> 2) & 3);                       \
             }                                                          \
-            magctx = magbase * 6 + prev_mag6;                          \
+            if (mag_scheme >= 2 && mag_scheme <= 6 &&                  \
+                wmag7 < 0)                                             \
+                wmag7 = w7_tab[wr_mag[CH] > 8 ? 8 : wr_mag[CH]];       \
+            magctx = mag_scheme_ctx_comp(                              \
+                magbase, prev_mag6, wmag7 < 0 ? 0 : wmag7,             \
+                mag_scheme == 6 ? ((nef[CH] >> 5) & 7)                 \
+                : mag_scheme == 5                                      \
+                    ? mag3_from5((nef[CH] >> 5) & 7)                   \
+                : (mag_scheme == 3 || mag_scheme == 4)                 \
+                    ? ((nfeat >> 1) & 3)                               \
+                    : 0,                                               \
+                mag_scheme, phase);                                    \
             signctx = (signbase * 3 + prev_sign3) * 9 +                \
                       (CH == 0 ? 0 : echsign) * 3 +                    \
                       ((pz2[CH] >> 3) & 3);                            \
@@ -9232,7 +9450,8 @@ static const int8_t w7_tab[9] = { 0, 1, 2, 3, 4, 4, 5, 5, 6 };
         }                                                                   \
         wwz[CH] = (WZVAR);                                             \
         (WZVAR) = !flag;                                               \
-        nwz[CH] = pnz[CH];                                             \
+        if (tail_scheme == 5)                                          \
+            nwz[CH] = pnz[CH];                                         \
         pnz[CH] = nfeat & 1;                                           \
         if (ZVX_LIKELY(flag)) {                                        \
             uint32_t msym, pfc, tsym;                                  \
@@ -9250,7 +9469,7 @@ static const int8_t w7_tab[9] = { 0, 1, 2, 3, 4, 4, 5, 5, 6 };
                     signbase = (band * 3 + CH) * 3 +                   \
                                ((auxbase >> 2) & 3);                   \
                 }                                                      \
-                if (mag_scheme >= 2 &&                             \
+                if (mag_scheme >= 2 && mag_scheme <= 6 &&          \
                     wmag7 < 0)                                     \
                     wmag7 = w7_tab[wr_mag[CH] > 8 ? 8 : wr_mag[CH]];                           \
                 magctx = mag_scheme_ctx_comp(                      \
@@ -9432,12 +9651,16 @@ static const int8_t w7_tab[9] = { 0, 1, 2, 3, 4, 4, 5, 5, 6 };
         prev_sign3 = flag * (sign + 1);                                \
         if (CH == 0)                                                   \
             echsign = prev_sign3;                                      \
-        wr_mag[CH] = mag; /* wmag7 derived lazily (v0.35):    \
-                           * only band-3/inter flag and the     \
-                           * mag2/mag3/tail1 schemes read it,   \
-                           * so the w7_tab load moves to those  \
-                           * use sites instead of every symbol */ \
-        wr_sign3[CH] = prev_sign3;                                     \
+        /* wmag7 derived lazily (v0.35) from wr_mag at its   \
+         * use sites; the store itself is gated to frames    \
+         * whose schemes can read it (v0.43 decode), as is   \
+         * wr_sign3 (sign2/4/5/6/7 only). In the             \
+         * specialised loops the tests fold. */               \
+        if (flag_scheme >= 1 || mag_scheme >= 2 ||                     \
+            tail_scheme == 1 || tail_scheme >= 3)                      \
+            wr_mag[CH] = mag;                                          \
+        if (sign_scheme == 2 || sign_scheme >= 4)                      \
+            wr_sign3[CH] = prev_sign3;                                 \
         /* Packed neighbour features for the rows below:       \
          * bit0 residual-zero, bits1-2 mag3, bits3-4 sign3.    \
          * One byte store replaces the three row stores, and   \
@@ -9553,8 +9776,7 @@ static const int8_t w7_tab[9] = { 0, 1, 2, 3, 4, 4, 5, 5, 6 };
         int sign_scheme = SS >= 0 ? SS : job->win_scheme[2];       \
         int tail_scheme = TS >= 0 ? TS : job->win_scheme[3];       \
         int flag_nctx = flag_scheme_nctx[flag_scheme];             \
-        int early_ok = (flag_scheme == 3 || flag_scheme == 4) &&   \
-                       mag_scheme == 1 && sign_scheme == 3;        \
+        int early_ok = sign_scheme == 3;                           \
         const uint16_t *sign_f0 = bin_f0 + flag_nctx;              \
         int phase = 0;                                             \
         int echsign = 0;                                               \
@@ -9872,6 +10094,17 @@ DECODE_NEW_LOOP_IMPL(decode_new_sparse_ylift_f4m1s3t0, 3, 4,
                      4, 1, 3, 0)
 DECODE_NEW_LOOP_IMPL(decode_new_mixed_ylift_f4m1s3t0, 0, 4,
                      4, 1, 3, 0)
+/* Same for the v22 footage combination flag4/mag7/sign3/
+ * tail0 (mag7 is the exact-cost winner on most real
+ * camera footage frames since v0.42; without this the
+ * tiles fell back to the generic loop and lost the AVX2
+ * prediction core and the early mag/sign contexts). */
+DECODE_NEW_LOOP_IMPL(decode_new_intra_ylift_f4m7s3t0, 1, 4,
+                     4, 7, 3, 0)
+DECODE_NEW_LOOP_IMPL(decode_new_sparse_ylift_f4m7s3t0, 3, 4,
+                     4, 7, 3, 0)
+DECODE_NEW_LOOP_IMPL(decode_new_mixed_ylift_f4m7s3t0, 0, 4,
+                     4, 7, 3, 0)
 #if ZVX_HAVE_AVX2_RT
 /* AVX2-target clones of the v19 footage loops (v0.39
  * decode): same macro body, but the whole tile loop
@@ -9904,6 +10137,12 @@ DECODE_NEW_LOOP_IMPL(decode_new_sparse_ylift_f4m1s3t0_avx2,
                      3, 4, 4, 1, 3, 0)
 DECODE_NEW_LOOP_IMPL(decode_new_mixed_ylift_f4m1s3t0_avx2,
                      0, 4, 4, 1, 3, 0)
+DECODE_NEW_LOOP_IMPL(decode_new_intra_ylift_f4m7s3t0_avx2,
+                     1, 4, 4, 7, 3, 0)
+DECODE_NEW_LOOP_IMPL(decode_new_sparse_ylift_f4m7s3t0_avx2,
+                     3, 4, 4, 7, 3, 0)
+DECODE_NEW_LOOP_IMPL(decode_new_mixed_ylift_f4m7s3t0_avx2,
+                     0, 4, 4, 7, 3, 0)
 DECODE_NEW_LOOP_IMPL(decode_new_intra_ylift_f3m1s3t0_avx2,
                      1, 4, 3, 1, 3, 0)
 DECODE_NEW_LOOP_IMPL(decode_new_sparse_ylift_f3m1s3t0_avx2,
@@ -9927,6 +10166,41 @@ typedef int (*decode_new_fn)(tile_job *, const uint16_t *,
                              const uint16_t *, const uint32_t *,
                              const uint8_t *, const uint16_t *,
                              int16_t *, rans_stream4[4]);
+/* Scheme-specialised Ylift loops by combo (v0.43
+ * decode dispatch tables): combo 0 = f1/m1/s1/t0,
+ * 1 = f3/m1/s3/t0, 2 = f4/m1/s3/t0, 3 = f4/m7/s3/t0;
+ * columns are tile modes intra / sparse / mixed. */
+static const decode_new_fn decode_spec_ylift[4][3] = {
+    { decode_new_intra_ylift_f1m1s1t0,
+      decode_new_sparse_ylift_f1m1s1t0,
+      decode_new_mixed_ylift_f1m1s1t0 },
+    { decode_new_intra_ylift_f3m1s3t0,
+      decode_new_sparse_ylift_f3m1s3t0,
+      decode_new_mixed_ylift_f3m1s3t0 },
+    { decode_new_intra_ylift_f4m1s3t0,
+      decode_new_sparse_ylift_f4m1s3t0,
+      decode_new_mixed_ylift_f4m1s3t0 },
+    { decode_new_intra_ylift_f4m7s3t0,
+      decode_new_sparse_ylift_f4m7s3t0,
+      decode_new_mixed_ylift_f4m7s3t0 },
+};
+#if ZVX_HAVE_AVX2_RT
+static const decode_new_fn decode_spec_ylift_avx2[4][3] = {
+    { decode_new_intra_ylift_f1m1s1t0_avx2,
+      decode_new_sparse_ylift_f1m1s1t0_avx2,
+      decode_new_mixed_ylift_f1m1s1t0_avx2 },
+    { decode_new_intra_ylift_f3m1s3t0_avx2,
+      decode_new_sparse_ylift_f3m1s3t0_avx2,
+      decode_new_mixed_ylift_f3m1s3t0_avx2 },
+    { decode_new_intra_ylift_f4m1s3t0_avx2,
+      decode_new_sparse_ylift_f4m1s3t0_avx2,
+      decode_new_mixed_ylift_f4m1s3t0_avx2 },
+    { decode_new_intra_ylift_f4m7s3t0_avx2,
+      decode_new_sparse_ylift_f4m7s3t0_avx2,
+      decode_new_mixed_ylift_f4m7s3t0_avx2 },
+};
+#endif
+
 static const decode_new_fn decode_new_table[ZVX_NDOM][4] = {
     { decode_new_mixed_rgb, decode_new_intra_rgb,
       decode_new_inter_rgb, decode_new_sparse_rgb },
@@ -10897,66 +11171,43 @@ static void ZVX_DECODE_ATTR decode_tile_job(void *arg)
                 }
             }
             if (job->ent_mode && dom == DOM_YLIFT &&
-                job->win_scheme[1] == 1 &&
-                job->win_scheme[3] == 0 &&
+                job->win_scheme[3] == 0 && tile_mode != 2 &&
                 ((job->win_scheme[0] == 1 &&
+                  job->win_scheme[1] == 1 &&
                   job->win_scheme[2] == 1) ||
                  (job->win_scheme[0] == 3 &&
+                  job->win_scheme[1] == 1 &&
                   job->win_scheme[2] == 3) ||
                  (job->win_scheme[0] == 4 &&
-                  job->win_scheme[2] == 3)) &&
-                tile_mode != 2)
-                rc = (job->win_scheme[0] == 4
-                          ? (
+                  (job->win_scheme[1] == 1 ||
+                   job->win_scheme[1] == 7) &&
+                  job->win_scheme[2] == 3))) {
+                /* Scheme-specialised Ylift loop (see
+                 * decode_spec_ylift): AVX2 clone when
+                 * AVX2+BMI2 is present, scalar specialised
+                 * loop otherwise; same arithmetic and
+                 * corrupt-input exits as the generic loop. */
+                int combo = job->win_scheme[0] == 1 ? 0
+                            : job->win_scheme[0] == 3 ? 1
+                            : job->win_scheme[1] == 7 ? 3
+                                                      : 2;
+                int mi = tile_mode == 1 ? 0
+                         : tile_mode == 3 ? 1
+                                          : 2;
+                decode_new_fn spec =
 #if ZVX_HAVE_AVX2_RT
-                             zvx_cpu_avx2_bmi2()
-                                 ? (tile_mode == 1
-                                        ? decode_new_intra_ylift_f4m1s3t0_avx2
-                                        : tile_mode == 3
-                                              ? decode_new_sparse_ylift_f4m1s3t0_avx2
-                                              : decode_new_mixed_ylift_f4m1s3t0_avx2)
-                                 :
+                    zvx_cpu_avx2_bmi2()
+                        ? decode_spec_ylift_avx2[combo][mi]
+                        :
 #endif
-                             tile_mode == 1
-                                 ? decode_new_intra_ylift_f4m1s3t0
-                                 : tile_mode == 3
-                                       ? decode_new_sparse_ylift_f4m1s3t0
-                                       : decode_new_mixed_ylift_f4m1s3t0)
-                      : job->win_scheme[0] == 3
-                          ? (
-#if ZVX_HAVE_AVX2_RT
-                             zvx_cpu_avx2_bmi2()
-                                 ? (tile_mode == 1
-                                        ? decode_new_intra_ylift_f3m1s3t0_avx2
-                                        : tile_mode == 3
-                                              ? decode_new_sparse_ylift_f3m1s3t0_avx2
-                                              : decode_new_mixed_ylift_f3m1s3t0_avx2)
-                                 :
-#endif
-                             tile_mode == 1
-                                 ? decode_new_intra_ylift_f3m1s3t0
-                                 : tile_mode == 3
-                                       ? decode_new_sparse_ylift_f3m1s3t0
-                                       : decode_new_mixed_ylift_f3m1s3t0)
-                          : (
-#if ZVX_HAVE_AVX2_RT
-                             zvx_cpu_avx2_bmi2()
-                                 ? (tile_mode == 1
-                                        ? decode_new_intra_ylift_f1m1s1t0_avx2
-                                        : tile_mode == 3
-                                              ? decode_new_sparse_ylift_f1m1s1t0_avx2
-                                              : decode_new_mixed_ylift_f1m1s1t0_avx2)
-                                 :
-#endif
-                             tile_mode == 1
-                                 ? decode_new_intra_ylift_f1m1s1t0
-                                 : tile_mode == 3
-                                       ? decode_new_sparse_ylift_f1m1s1t0
-                                       : decode_new_mixed_ylift_f1m1s1t0))(
-                    job, job->bin_f0[dom], stab, job->mag_fc_c[dom],
-                    job->tail_stab[dom], job->tail_fc[dom],
-                    job->mag_coarse[dom], job->tail_coarse[dom],
-                    trec, streams);
+                    decode_spec_ylift[combo][mi];
+                rc = spec(job, job->bin_f0[dom], stab,
+                          job->mag_fc_c[dom],
+                          job->tail_stab[dom],
+                          job->tail_fc[dom],
+                          job->mag_coarse[dom],
+                          job->tail_coarse[dom], trec, streams);
+            }
             else if (job->ent_mode)
                 rc = decode_new_table[dom][tile_mode](
                     job, job->bin_f0[dom], stab, job->mag_fc_c[dom],
@@ -11105,6 +11356,20 @@ typedef struct {
     uint8_t *scheme_scratch; /* pack re-derive scratch */
     uint8_t *stream_scratch[4]; /* per-stream derive+freq */
     const uint32_t *scheme_counts[4][8];
+    /* v0.43 present-row costing: per scheme, the context
+     * rows with any count (bucket-sorted by row total,
+     * flag 4-7 ascending for the lo/hi split), built
+     * after derivation and reused by every quant pass.
+     * Empty rows contribute a constant table cost and
+     * are never exact-costed. Single-transform,
+     * unforced frames only. */
+    int present_ok;
+    uint16_t *present[4][8];
+    int npresent[4][8];
+    int present_hi[8]; /* flag 4-7: first present row >= 4608 */
+    uint16_t old_present234[234];
+    uint16_t old_present60[60];
+    int old_npresent234, old_npresent60;
     int force_scheme[4];    /* ZVX_SCHEME override, -1 auto */
     int win_scheme[4];      /* v17: flag/sign/mag/tail winners
                                in stream order flag/mag/sign/
@@ -11188,7 +11453,8 @@ static void derive_all_schemes(int si, const uint32_t *pool_new,
     if (si == 0)
         out[2] = pool_new + NC_FLAG2_OFF;
     if (si == 1) {
-        out[1] = pool_new + NC_MAG1_OFF;
+        if (!uni)
+            out[1] = pool_new + NC_MAG1_OFF;
         out[7] = pool_new +
                  (uni ? NC_MAG7_OFF : NC_MAG7_OLD_OFF);
         if (!uni) {
@@ -11208,8 +11474,9 @@ static void derive_all_schemes(int si, const uint32_t *pool_new,
     }
     if ((si == 0 && force == 2) ||
         (si == 1 &&
-         (force == 1 || force == 7 ||
-          (!uni && (force == 4 || force == 6)))) ||
+         (force == 7 ||
+          (!uni && (force == 1 || force == 4 ||
+                    force == 6)))) ||
         (si == 2 && !uni && force == 6) ||
         (si == 3 && (force == 3 || force == 5)))
         return;
@@ -11292,13 +11559,39 @@ static void derive_all_schemes(int si, const uint32_t *pool_new,
                        (5148 - 4608) * 2 * sizeof(uint32_t));
             }
             if (want[6]) {
+                /* Hi rows sum the nemag5 bit of the flag-7
+                 * hi rows (v0.43: flag 6 hi is no longer
+                 * histogrammed). Row u of flag 7 hi is
+                 * ((hi15*2+wwnz)*2+nemagbit)*2+phase; its
+                 * flag-6 row is (hi15*2+wwnz)*2+phase =
+                 * (u >> 1) with the phase bit kept:
+                 * ((u >> 2) << 1) | (u & 1). */
+                const uint32_t *u7 =
+                    pool_new +
+                    (uni ? NC_FLAG7HI_OFF
+                         : NC_FLAG7HI_OLD_OFF);
+                int u;
                 memcpy(d[6], pool_new + NC_FLAG45_OFF,
                        4608 * 2 * sizeof(uint32_t));
-                memcpy(d[6] + 4608 * 2,
-                       pool_new +
-                           (uni ? NC_FLAG6HI_OFF
-                                : NC_FLAG6HI_OLD_OFF),
+                if (!uni) {
+                    memcpy(d[6] + 4608 * 2,
+                           pool_new + NC_FLAG6HI_OLD_OFF,
+                           1080 * 2 * sizeof(uint32_t));
+                } else {
+                memset(d[6] + 4608 * 2, 0,
                        1080 * 2 * sizeof(uint32_t));
+                for (u = 0; u < 2160; u++) {
+                    uint32_t c0 = u7[u * 2], c1 = u7[u * 2 + 1];
+                    size_t r;
+                    if ((c0 | c1) == 0)
+                        continue;
+                    r = (size_t)(4608 + ((u >> 2) << 1) +
+                                 (u & 1)) *
+                        2;
+                    d[6][r] += c0;
+                    d[6][r + 1] += c1;
+                }
+                }
             }
             if (want[7]) {
                 memcpy(d[7], pool_new + NC_FLAG45_OFF,
@@ -11478,6 +11771,25 @@ static void derive_all_schemes(int si, const uint32_t *pool_new,
          * the identical integer summation. */
         const uint32_t *u = pool_new + NC_MAGU_OFF;
         int b, w7, ne5, n3, j;
+        if (want[1] && uni) {
+            /* Mag 1 = phase sum of mag 7 (v0.43: mag 1 is
+             * no longer histogrammed on uni frames). */
+            const uint32_t *u7 =
+                pool_new +
+                (uni ? NC_MAG7_OFF : NC_MAG7_OLD_OFF);
+            int u2;
+            memset(d[1], 0,
+                   (size_t)378 * ZVX_MAG_SYMS *
+                       sizeof(uint32_t));
+            for (u2 = 0; u2 < 756; u2++) {
+                uint32_t *r =
+                    d[1] + (size_t)(u2 >> 1) * ZVX_MAG_SYMS;
+                const uint32_t *row =
+                    u7 + (size_t)u2 * ZVX_MAG_SYMS;
+                for (j = 0; j < ZVX_MAG_SYMS; j++)
+                    r[j] += row[j];
+            }
+        }
         if (!uni) {
             /* v0.40 layout: schemes 0/2/3 summations of
              * the scheme-4 array, 5 of the scheme-56
@@ -11741,6 +12053,82 @@ static void derive_all_schemes(int si, const uint32_t *pool_new,
     }
 }
 
+/* Build present-row lists for one stream (v0.43, see
+ * cost_job). Rows are bucket-sorted by row-total bit
+ * length descending (front-loads abort partials, as
+ * build_cost_order did for mag), except flag schemes
+ * 4-7 which stay ascending so the shared-lo costing can
+ * take the hi suffix. Any order keeps costing exact:
+ * per-context costs/frequencies are order-independent
+ * and chunk sums are exact integers. */
+#define DFREQ_U16 4065516 /* tail: 2652*511*3 */
+#define PRESENT_U16 30648 /* flag: sum of scheme nctx */
+static void build_present_lists(cost_job *job, int si)
+{
+    int nsyms = new_streams[si].nsyms;
+    uint16_t *base = (uint16_t *)(job->stream_scratch[si] +
+                                  DERIVE_SCRATCH_U32 *
+                                      sizeof(uint32_t) +
+                                  (size_t)DFREQ_U16 *
+                                      sizeof(uint16_t));
+    size_t off = 0;
+    int sc;
+    for (sc = 0; sc < new_streams[si].n_schemes; sc++) {
+        int nctx = new_streams[si].scheme_nctx[sc];
+        const uint32_t *counts = job->scheme_counts[si][sc];
+        uint16_t *list = base + off;
+        uint8_t bucket[9720];
+        int cnt[32] = { 0 };
+        int boff[32];
+        int c, np = 0, b, pos;
+        off += (size_t)nctx;
+        job->present[si][sc] = list;
+        for (c = 0; c < nctx; c++) {
+            const uint32_t *row =
+                counts + (size_t)c * (size_t)nsyms;
+            uint64_t total = 0;
+            if (nsyms == 2) {
+                total = (uint64_t)row[0] + row[1];
+            } else if (nsyms == ZVX_MAG_SYMS) {
+                int j;
+                for (j = 0; j < ZVX_MAG_SYMS; j++)
+                    total += row[j];
+            } else {
+                uint16_t present[ZVX_TAIL_SYMS];
+                (void)present_scan(row, nsyms, present,
+                                   &total);
+            }
+            if (total == 0)
+                continue;
+            b = 64 - __builtin_clzll(total);
+            if (b > 31)
+                b = 31;
+            bucket[np] = (uint8_t)b;
+            list[np++] = (uint16_t)c;
+            cnt[b]++;
+        }
+        job->npresent[si][sc] = np;
+        if (si == 0 && sc >= 4) {
+            int hi = 0;
+            while (hi < np && list[hi] < 4608)
+                hi++;
+            job->present_hi[sc] = hi;
+            continue; /* ascending */
+        }
+        if (np > 1) {
+            uint16_t tmp[9720];
+            pos = 0;
+            for (b = 31; b >= 0; b--) {
+                boff[b] = pos;
+                pos += cnt[b];
+            }
+            for (c = 0; c < np; c++)
+                tmp[boff[bucket[c]]++] = list[c];
+            memcpy(list, tmp, (size_t)np * sizeof(uint16_t));
+        }
+    }
+}
+
 /* Exact costing, split for parallelism (v0.35 encode
  * speed): previously one job per transform costed the old
  * mode plus all four new-mode streams serially, so with a
@@ -11787,6 +12175,48 @@ static int cost_old_part(cost_job *job)
              * derived 60 counts into it (v0.21). */
             memset(job->counts60, 0,
                    (size_t)ZVX_NCTX60 * 1024 * sizeof(uint32_t));
+        /* v0.43 old-mode present rows: built once, reused
+         * by every (quant, EG) candidate. Empty rows
+         * contribute 1 table bit each. */
+        uint64_t empty234 = 0, empty60 = 0;
+        int have60list = 0;
+        if (job->present_ok) {
+            int ns = dom_nsyms(job->dom);
+            uint8_t bucket[234];
+            int cnt[32] = { 0 }, boff[32];
+            int c2, np = 0, b, pos;
+            for (c2 = 0; c2 < ZVX_NCTX234; c2++) {
+                uint16_t present[1024];
+                uint64_t total = 0;
+                (void)present_scan(
+                    job->pool + ((size_t)c2 << 10), ns,
+                    present, &total);
+                if (total == 0)
+                    continue;
+                b = 64 - __builtin_clzll(total);
+                if (b > 31)
+                    b = 31;
+                bucket[np] = (uint8_t)b;
+                job->old_present234[np++] = (uint16_t)c2;
+                cnt[b]++;
+            }
+            job->old_npresent234 = np;
+            empty234 = (uint64_t)(ZVX_NCTX234 - np) *
+                       COST_SCALE;
+            if (np > 1) {
+                uint16_t tmp[234];
+                pos = 0;
+                for (b = 31; b >= 0; b--) {
+                    boff[b] = pos;
+                    pos += cnt[b];
+                }
+                for (c2 = 0; c2 < np; c2++)
+                    tmp[boff[bucket[c2]]++] =
+                        job->old_present234[c2];
+                memcpy(job->old_present234, tmp,
+                       (size_t)np * sizeof(uint16_t));
+            }
+        }
         {
             /* v22: joint (quant shift 0..5) x (EG delta
              * -1/0/+1, order clamped >= 0) exact costing;
@@ -11814,7 +12244,7 @@ static int cost_old_part(cost_job *job)
                     atomic_load_explicit(
                         &cap_best, memory_order_relaxed) !=
                         UINT64_MAX) {
-                    atomic_init(&ab.partial_v, 0);
+                    atomic_init(&ab.partial_v, empty234);
                     atomic_init(&ab.partial_qent, 0);
                     atomic_init(&ab.aborted, 0);
                     ab.cap_best = &cap_best;
@@ -11826,7 +12256,9 @@ static int cost_old_part(cost_job *job)
                     abp = &ab;
                 }
                 c = exact_cost_counts(
-                    job->pool, ZVX_NCTX234,
+                    job->pool,
+                    job->present_ok ? job->old_npresent234
+                                    : ZVX_NCTX234,
                     dom_nsyms(job->dom), 1024, cost_bits,
                     sampled ? NULL
                             : job->freq +
@@ -11839,7 +12271,15 @@ static int cost_old_part(cost_job *job)
                     ctxmap234,
                     sampled ? &q234 : NULL,
                     &job->table234q[qi][egd + 1], TSET_GENERIC,
-                    eg_ord, 0, qshift, NULL, abp);
+                    eg_ord, 0, qshift,
+                    job->present_ok ? job->old_present234
+                                    : NULL,
+                    abp);
+                if (job->present_ok &&
+                    c != UINT64_MAX && c != COST_ABORTED) {
+                    c += empty234;
+                    job->table234q[qi][egd + 1] += empty234;
+                }
                 if (c == UINT64_MAX) {
                     /* Infeasible quant (v21 shift 3: psize
                      * 512 < present symbols in some
@@ -11866,6 +12306,48 @@ static int cost_old_part(cost_job *job)
                             memory_order_relaxed);
                 }
                 if (job->scheme60_ok) {
+                    if (job->present_ok && !have60list) {
+                        int ns = dom_nsyms(job->dom);
+                        uint8_t bucket[60];
+                        int cnt[32] = { 0 }, boff[32];
+                        int c2, np = 0, b, pos;
+                        have60list = 1;
+                        for (c2 = 0; c2 < ZVX_NCTX60; c2++) {
+                            uint16_t present[1024];
+                            uint64_t total = 0;
+                            (void)present_scan(
+                                job->counts60 +
+                                    ((size_t)c2 << 10),
+                                ns, present, &total);
+                            if (total == 0)
+                                continue;
+                            b = 64 - __builtin_clzll(total);
+                            if (b > 31)
+                                b = 31;
+                            bucket[np] = (uint8_t)b;
+                            job->old_present60[np++] =
+                                (uint16_t)c2;
+                            cnt[b]++;
+                        }
+                        job->old_npresent60 = np;
+                        empty60 =
+                            (uint64_t)(ZVX_NCTX60 - np) *
+                            COST_SCALE;
+                        if (np > 1) {
+                            uint16_t tmp[60];
+                            pos = 0;
+                            for (b = 31; b >= 0; b--) {
+                                boff[b] = pos;
+                                pos += cnt[b];
+                            }
+                            for (c2 = 0; c2 < np; c2++)
+                                tmp[boff[bucket[c2]]++] =
+                                    job->old_present60[c2];
+                            memcpy(job->old_present60, tmp,
+                                   (size_t)np *
+                                       sizeof(uint16_t));
+                        }
+                    }
                     cost_abort ab60;
                     cost_abort *ab60p = NULL;
                     if (job->abort_old &&
@@ -11873,7 +12355,7 @@ static int cost_old_part(cost_job *job)
                             &cap_best,
                             memory_order_relaxed) !=
                             UINT64_MAX) {
-                        atomic_init(&ab60.partial_v, 0);
+                        atomic_init(&ab60.partial_v, empty60);
                         atomic_init(&ab60.partial_qent, 0);
                         atomic_init(&ab60.aborted, 0);
                         ab60.cap_best = &cap_best;
@@ -11885,7 +12367,10 @@ static int cost_old_part(cost_job *job)
                         ab60p = &ab60;
                     }
                     c = exact_cost_counts(
-                        job->counts60, ZVX_NCTX60,
+                        job->counts60,
+                        job->present_ok
+                            ? job->old_npresent60
+                            : ZVX_NCTX60,
                         dom_nsyms(job->dom), 1024, cost_bits,
                         sampled ? NULL
                                 : job->freq60 +
@@ -11895,7 +12380,17 @@ static int cost_old_part(cost_job *job)
                         NULL, NULL, sampled ? &q60 : NULL,
                         &job->table60q[qi][egd + 1],
                         TSET_GENERIC,
-                        eg_ord, 0, qshift, NULL, ab60p);
+                        eg_ord, 0, qshift,
+                        job->present_ok
+                            ? job->old_present60
+                            : NULL,
+                        ab60p);
+                    if (job->present_ok &&
+                        c != UINT64_MAX &&
+                        c != COST_ABORTED) {
+                        c += empty60;
+                        job->table60q[qi][egd + 1] += empty60;
+                    }
                     if (c == UINT64_MAX) {
                         job->cost60q[qi][egd + 1] = UINT64_MAX;
                         job->table60q[qi][egd + 1] = 0;
@@ -11956,6 +12451,8 @@ static void cost_phase1(void *arg)
             (uint32_t *)pj->job->stream_scratch[pj->si],
             pj->job->force_scheme[pj->si],
             pj->job->scheme_counts[pj->si], pj->job->uni);
+        if (pj->job->present_ok)
+            build_present_lists(pj->job, pj->si);
     }
 }
 
@@ -11968,7 +12465,6 @@ static void cost_phase1(void *arg)
  * (252+378+1764+3780+5292) * 9 * 2 quant = 206388 u16).
  * Quant position is 0 for index 0, 1 for the costed
  * nonzero index (stream_quant_idx). */
-#define DFREQ_U16 4065516 /* tail: 2652*511*3 */
 static size_t dfreq_off(int si, int sc, int qi)
 {
     size_t off = 0, tot = 0;
@@ -12005,6 +12501,7 @@ typedef struct {
     uint64_t cost, table, qent;
     scheme_cost_state *st;
     stream_cost_cap *cap;
+    const uint16_t *order; /* present-row list slice */
 } cost_chunk_job;
 
 static void cost_chunk(void *arg)
@@ -12023,11 +12520,14 @@ static void cost_chunk(void *arg)
                              DERIVE_SCRATCH_U32 * sizeof(uint32_t)) +
                 dfreq_off(si, cj->sc, cj->qi) +
                 (size_t)cj->c0 * (size_t)nsyms;
-    if (cj->st != NULL && cj->st->order != NULL) {
+    if (cj->order != NULL ||
+        (cj->st != NULL && cj->st->order != NULL)) {
         /* Permuted costing: counts/freq are indexed by
          * context, the chunk covers order positions
          * [c0, c0 + nctx). */
-        order = cj->st->order + cj->c0;
+        order = cj->order != NULL
+                    ? cj->order
+                    : cj->st->order + cj->c0;
         counts = job->scheme_counts[si][cj->sc];
         if (dfreq != NULL)
             dfreq -= (size_t)cj->c0 * (size_t)nsyms;
@@ -13424,11 +13924,10 @@ size_t zvx_codec22_encode_frame_hint(const uint8_t *rgb,
                     int ph = (int)((jobs[t].tx0 + lx +
                                     jobs[t].ty0 + ly) &
                                    1u);
-                    nc[((size_t)w * h >= 262144
-                            ? NC_FLAG6HI_OFF
-                            : NC_FLAG6HI_OLD_OFF) +
-                       ((hi15 * 2 + wwnz) * 2 + ph) * 2 +
-                       (sym != 0)]++;
+                    if ((size_t)w * h < 262144)
+                        nc[NC_FLAG6HI_OLD_OFF +
+                           ((hi15 * 2 + wwnz) * 2 + ph) * 2 +
+                           (sym != 0)]++;
                     nc[((size_t)w * h >= 262144
                             ? NC_FLAG7HI_OFF
                             : NC_FLAG7HI_OLD_OFF) +
@@ -13441,13 +13940,15 @@ size_t zvx_codec22_encode_frame_hint(const uint8_t *rgb,
                 }
                 if (sym != 0) {
                     uint32_t mag = (sym + 1) >> 1;
-                    nc[NC_MAG1_OFF +
-                       (size_t)(mag_base_from234(ctx, ch) * 6 +
-                                prevmag6_at(jobs[t].packed,
-                                            idx)) *
-                           ZVX_MAG_SYMS +
-                       (mag < ZVX_MAG_CAP ? mag
-                                          : ZVX_MAG_CAP)]++;
+                    if ((size_t)w * h < 262144)
+                        nc[NC_MAG1_OFF +
+                           (size_t)(mag_base_from234(ctx, ch) *
+                                        6 +
+                                    prevmag6_at(jobs[t].packed,
+                                                idx)) *
+                               ZVX_MAG_SYMS +
+                           (mag < ZVX_MAG_CAP ? mag
+                                              : ZVX_MAG_CAP)]++;
                     nc[((size_t)w * h >= 262144
                             ? NC_MAG7_OFF
                             : NC_MAG7_OLD_OFF) +
@@ -13624,6 +14125,8 @@ size_t zvx_codec22_encode_frame_hint(const uint8_t *rgb,
                                                           [si2],
                             (size_t)DERIVE_SCRATCH_U32 * sizeof(uint32_t) +
                                 (size_t)DFREQ_U16 *
+                                    sizeof(uint16_t) +
+                                (size_t)PRESENT_U16 *
                                     sizeof(uint16_t));
                     if (cjobs[njobs].stream_scratch[si2] ==
                         NULL)
@@ -13686,6 +14189,10 @@ size_t zvx_codec22_encode_frame_hint(const uint8_t *rgb,
         for (ji = 0; ji < njobs; ji++) {
             cjobs[ji].scheme60_ok = scheme60_ok;
             cjobs[ji].abort_old = njobs == 1;
+            cjobs[ji].present_ok =
+                njobs == 1 && force_scheme[0] < 0 &&
+                force_scheme[1] < 0 && force_scheme[2] < 0 &&
+                force_scheme[3] < 0;
         }
         {
             /* Phase 1: old-mode costing + per-stream
@@ -13725,6 +14232,12 @@ size_t zvx_codec22_encode_frame_hint(const uint8_t *rgb,
                 if (want == 1 || njobs > 1)
                     parallel_jobs(p1, sizeof(cost_phase1_job),
                                   (size_t)np1, cost_phase1);
+                else if (cjobs[0].present_ok)
+                    /* Present-row chunk generation needs
+                     * every stream derived (and its present
+                     * list built) before the quant passes. */
+                    for (pi = 0; pi < np1; pi++)
+                        cost_phase1(&p1[pi]);
                 else
                     /* Serial: old-mode costing now; the
                      * per-stream derivations are deferred
@@ -13765,6 +14278,20 @@ size_t zvx_codec22_encode_frame_hint(const uint8_t *rgb,
                  * units too (see cost_abort), so sampled
                  * winners and bytes are unchanged. */
                 int abort_ok = njobs == 1;
+                /* v0.43 flag lo sharing: schemes 4-7 share
+                 * their first 4608 context rows exactly
+                 * (flagrich x phase), so that part is costed
+                 * once per quant pass and seeded into each
+                 * scheme's abort partials / totals; chunks
+                 * cover only the hi rows. Costs, tables,
+                 * qents and frequencies are the identical
+                 * integer sums. */
+                int flag_lo_shared = 0;
+                int flag_lo_sc[8] = { 0 };
+                uint64_t flag_lo_qent = 0, flag_lo_table = 0;
+                /* Empty-row table cost per scheme this
+                 * pass (present-row costing). */
+                uint64_t empty_tab[4][8];
                 int aborted_scheme[4][8] = { { 0 } };
                 int aborted_pass[4][8] = { { 0 } };
                 int parallel_costing = want == 1 || njobs > 1;
@@ -13794,7 +14321,8 @@ size_t zvx_codec22_encode_frame_hint(const uint8_t *rgb,
                         cstate[si2][sc2].order = NULL;
                     }
                 }
-                if (abort_ok && parallel_costing)
+                if (abort_ok && parallel_costing &&
+                    !cjobs[0].present_ok)
                     /* Derivations already ran in phase 1;
                      * build the context orders now. The
                      * serial path builds each stream's
@@ -13816,6 +14344,102 @@ size_t zvx_codec22_encode_frame_hint(const uint8_t *rgb,
                                 new_streams[1].nsyms);
                 for (qpass = 0; qpass < 4; qpass++) {
                 memset(aborted_pass, 0, sizeof(aborted_pass));
+                flag_lo_shared = 0;
+                memset(flag_lo_sc, 0, sizeof(flag_lo_sc));
+                /* Serial costing derives each stream just
+                 * before its qpass-0 chunks, so the lo rows
+                 * are not materialised yet on that path;
+                 * share from qpass 1 there. */
+                if (abort_ok &&
+                    (want == 1 || njobs > 1 || qpass > 0 ||
+                     cjobs[0].present_ok) &&
+                    qpass < stream_nquant[0]) {
+                    int sc4;
+                    for (sc4 = 4; sc4 < 8; sc4++)
+                        if (qpass == 0 ||
+                            quant_selected[0][0][sc4])
+                            flag_lo_sc[sc4] = 1;
+                    if (flag_lo_sc[4] + flag_lo_sc[5] +
+                            flag_lo_sc[6] + flag_lo_sc[7] >=
+                        2) {
+                        int qi = stream_quant_idx[0][qpass];
+                        int qshift =
+                            stream_quant_shift[0][qi];
+                        uint16_t *dfreq_lo = NULL;
+                        flag_lo_shared = 1;
+                        if (!sampled) {
+                            dfreq_lo =
+                                (uint16_t *)(cjobs[0]
+                                                 .stream_scratch[0] +
+                                             DERIVE_SCRATCH_U32 *
+                                                 sizeof(uint32_t)) +
+                                dfreq_off(0, 4, qi);
+                        }
+                        if (exact_cost_counts(
+                                cjobs[0].scheme_counts[0][4],
+                                4608, 2, 2, cost_bits, dfreq_lo,
+                                NULL, NULL, &flag_lo_qent,
+                                &flag_lo_table,
+                                new_streams[0].kind,
+                                new_streams[0].eg_order -
+                                    qshift,
+                                new_streams[0].count_order,
+                                qshift, NULL,
+                                NULL) == UINT64_MAX)
+                            cjobs[0].failed = 1;
+                        if (!sampled)
+                            for (sc4 = 5; sc4 < 8; sc4++)
+                                memcpy((uint16_t *)(cjobs[0]
+                                                        .stream_scratch[0] +
+                                                    DERIVE_SCRATCH_U32 *
+                                                        sizeof(uint32_t)) +
+                                           dfreq_off(0, sc4, qi),
+                                       dfreq_lo,
+                                       (size_t)4608 * 2 *
+                                           sizeof(uint16_t));
+                    }
+                }
+                memset(empty_tab, 0, sizeof(empty_tab));
+                if (cjobs[0].present_ok) {
+                    int s3, c3;
+                    for (s3 = 0; s3 < 4; s3++) {
+                        uint64_t per =
+                            (new_streams[s3].kind ==
+                                     TSET_BINARY
+                                 ? 2
+                                 : 1) *
+                            (uint64_t)COST_SCALE;
+                        if (qpass >= stream_nquant[s3])
+                            continue;
+                        for (c3 = 0;
+                             c3 < new_streams[s3].n_schemes;
+                             c3++) {
+                            if (qpass >= 1 &&
+                                !quant_selected[0][s3][c3])
+                                continue;
+                            if (flag_lo_shared && s3 == 0 &&
+                                c3 >= 4)
+                                empty_tab[s3][c3] =
+                                    (uint64_t)(
+                                        (new_streams[s3]
+                                             .scheme_nctx[c3] -
+                                         4608) -
+                                        (cjobs[0]
+                                             .npresent[s3][c3] -
+                                         cjobs[0]
+                                             .present_hi[c3])) *
+                                    per;
+                            else
+                                empty_tab[s3][c3] =
+                                    (uint64_t)(
+                                        new_streams[s3]
+                                            .scheme_nctx[c3] -
+                                        cjobs[0]
+                                            .npresent[s3][c3]) *
+                                    per;
+                        }
+                    }
+                }
                 /* Chunk generation in ascending scheme
                  * context count across streams, so cheap
                  * schemes complete (and publish abort caps)
@@ -13878,10 +14502,24 @@ size_t zvx_codec22_encode_frame_hint(const uint8_t *rgb,
                             {
                                 int qi =
                                     stream_quant_idx[si2][qpass];
+                                int start_pos = 0;
                                 cjobs[ji]
                                     .scheme_cost[si2][sc2][qi] =
                                     0;
-                                for (c0 = 0; c0 < nctx;
+                                if (cjobs[ji].present_ok) {
+                                    nctx = cjobs[ji]
+                                               .npresent[si2]
+                                                        [sc2];
+                                    if (flag_lo_shared &&
+                                        si2 == 0 && sc2 >= 4)
+                                        start_pos =
+                                            cjobs[ji]
+                                                .present_hi[sc2];
+                                } else if (flag_lo_shared &&
+                                           si2 == 0 && sc2 >= 4)
+                                    start_pos = 4608;
+                                for (c0 = start_pos;
+                                     c0 < nctx;
                                      c0 += target) {
                                     chunks[nch].job =
                                         &cjobs[ji];
@@ -13897,6 +14535,13 @@ size_t zvx_codec22_encode_frame_hint(const uint8_t *rgb,
                                         sampled;
                                     chunks[nch].failed = 0;
                                     chunks[nch].aborted = 0;
+                                    chunks[nch].order =
+                                        cjobs[ji].present_ok
+                                            ? cjobs[ji]
+                                                      .present[si2]
+                                                              [sc2] +
+                                                  c0
+                                            : NULL;
                                     chunks[nch].st =
                                         abort_ok
                                             ? &cstate[si2][sc2]
@@ -13977,6 +14622,35 @@ size_t zvx_codec22_encode_frame_hint(const uint8_t *rgb,
                         }
                     }
                 }
+                if (flag_lo_shared && abort_ok) {
+                    int sc4;
+                    for (sc4 = 4; sc4 < 8; sc4++)
+                        if (flag_lo_sc[sc4]) {
+                            atomic_store_explicit(
+                                &cstate[0][sc4].ab.partial_v,
+                                sampled ? flag_lo_qent * 16 +
+                                              flag_lo_table
+                                        : flag_lo_qent +
+                                              flag_lo_table,
+                                memory_order_relaxed);
+                            atomic_store_explicit(
+                                &cstate[0][sc4].ab.partial_qent,
+                                sampled ? flag_lo_qent * 16
+                                        : flag_lo_qent,
+                                memory_order_relaxed);
+                        }
+                }
+                if (cjobs[0].present_ok && abort_ok) {
+                    int s3, c3;
+                    for (s3 = 0; s3 < 4; s3++)
+                        for (c3 = 0; c3 < 8; c3++)
+                            if (empty_tab[s3][c3] != 0)
+                                atomic_fetch_add_explicit(
+                                    &cstate[s3][c3]
+                                         .ab.partial_v,
+                                    empty_tab[s3][c3],
+                                    memory_order_relaxed);
+                }
                 if (want == 1 || njobs > 1)
                     parallel_jobs(chunks,
                                   sizeof(cost_chunk_job),
@@ -13984,12 +14658,14 @@ size_t zvx_codec22_encode_frame_hint(const uint8_t *rgb,
                 else {
                     int pi;
                     for (si2 = 0; si2 < 4; si2++) {
-                        if (qpass == 0) {
+                        if (qpass == 0 &&
+                            !cjobs[0].present_ok) {
                             for (pi = 0; pi < np1; pi++)
                                 if (p1[pi].kind == 1 &&
                                     p1[pi].si == si2)
                                     cost_phase1(&p1[pi]);
                             if (abort_ok &&
+                                !cjobs[0].present_ok &&
                                 (si2 == 1))
                                 for (sc2 = 0;
                                      sc2 < new_streams[si2]
@@ -14037,6 +14713,39 @@ size_t zvx_codec22_encode_frame_hint(const uint8_t *rgb,
                                    [chunks[ci].sc]
                                    [chunks[ci].qi] +=
                         chunks[ci].qent;
+                }
+                if (flag_lo_shared) {
+                    int sc4;
+                    int qi = stream_quant_idx[0][qpass];
+                    for (sc4 = 4; sc4 < 8; sc4++)
+                        if (flag_lo_sc[sc4] &&
+                            !aborted_pass[0][sc4]) {
+                            cjobs[0].scheme_cost[0][sc4][qi] +=
+                                flag_lo_qent + flag_lo_table;
+                            cjobs[0].scheme_table[0][sc4][qi] +=
+                                flag_lo_table;
+                            cjobs[0].scheme_qent[0][sc4][qi] +=
+                                flag_lo_qent;
+                        }
+                }
+                if (cjobs[0].present_ok) {
+                    int s3, c3;
+                    for (s3 = 0; s3 < 4; s3++) {
+                        int qi;
+                        if (qpass >= stream_nquant[s3])
+                            continue;
+                        qi = stream_quant_idx[s3][qpass];
+                        for (c3 = 0; c3 < 8; c3++)
+                            if (empty_tab[s3][c3] != 0 &&
+                                !aborted_pass[s3][c3]) {
+                                cjobs[0]
+                                    .scheme_cost[s3][c3][qi] +=
+                                    empty_tab[s3][c3];
+                                cjobs[0]
+                                    .scheme_table[s3][c3][qi] +=
+                                    empty_tab[s3][c3];
+                            }
+                    }
                 }
                 if (abort_ok)
                     for (si2 = 0; si2 < 4; si2++)
@@ -14168,6 +14877,43 @@ size_t zvx_codec22_encode_frame_hint(const uint8_t *rgb,
                                     (size_t)new_streams[si2]
                                         .nsyms *
                                     sizeof(uint16_t));
+                            if (cjobs[ji].present_ok) {
+                                /* Empty rows were never
+                                 * costed, so their dfreq
+                                 * entries are stale; zero
+                                 * them in the winner copy
+                                 * (assembly writes the
+                                 * table from freq_new). */
+                                int nctx2 =
+                                    new_streams[si2]
+                                        .scheme_nctx
+                                            [best_scheme];
+                                int ns2 =
+                                    new_streams[si2].nsyms;
+                                uint8_t seen[9720] = { 0 };
+                                uint16_t *dst =
+                                    cjobs[ji].freq_new +
+                                    new_streams[si2].nf_off;
+                                int pi2, c3;
+                                for (pi2 = 0;
+                                     pi2 < cjobs[ji]
+                                               .npresent[si2]
+                                                        [best_scheme];
+                                     pi2++)
+                                    seen[cjobs[ji]
+                                             .present[si2]
+                                                     [best_scheme]
+                                                     [pi2]] = 1;
+                                for (c3 = 0; c3 < nctx2; c3++)
+                                    if (!seen[c3])
+                                        memset(dst +
+                                                   (size_t)c3 *
+                                                       ns2,
+                                               0,
+                                               (size_t)ns2 *
+                                                   sizeof(
+                                                       uint16_t));
+                            }
                         }
                     }
             }
@@ -14378,7 +15124,11 @@ size_t zvx_codec22_encode_frame_hint(const uint8_t *rgb,
                             uint64_t cc = exact_cost_counts(
                                 cjobs[ji].scheme_counts[si2]
                                                        [sc],
-                                new_streams[si2].scheme_nctx[sc],
+                                cjobs[ji].present_ok
+                                    ? cjobs[ji]
+                                          .npresent[si2][sc]
+                                    : new_streams[si2]
+                                          .scheme_nctx[sc],
                                 new_streams[si2].nsyms,
                                 new_streams[si2].nsyms,
                                 cost_bits, NULL, NULL, NULL,
@@ -14387,7 +15137,28 @@ size_t zvx_codec22_encode_frame_hint(const uint8_t *rgb,
                                 new_streams[si2].eg_order -
                                     qshift + delta,
                                 new_streams[si2].count_order,
-                                qshift, NULL, NULL);
+                                qshift,
+                                cjobs[ji].present_ok
+                                    ? cjobs[ji]
+                                          .present[si2][sc]
+                                    : NULL,
+                                NULL);
+                            if (cjobs[ji].present_ok &&
+                                cc != UINT64_MAX) {
+                                uint64_t empty =
+                                    (uint64_t)(
+                                        new_streams[si2]
+                                                .scheme_nctx[sc] -
+                                        cjobs[ji]
+                                            .npresent[si2][sc]) *
+                                    (new_streams[si2].kind ==
+                                             TSET_BINARY
+                                         ? 2
+                                         : 1) *
+                                    (uint64_t)COST_SCALE;
+                                cc += empty;
+                                tab += empty;
+                            }
                             tabs[cjobs[ji].dom] = tab;
                             tot = (tot == UINT64_MAX ||
                                    cc == UINT64_MAX)
@@ -14449,6 +15220,28 @@ size_t zvx_codec22_encode_frame_hint(const uint8_t *rgb,
                     (size_t)(scheme ? ZVX_NCTX234
                                     : ZVX_NCTX60) *
                     dom_nsyms(dom);
+            if (cjobs[0].present_ok && want != 1) {
+                /* Empty old rows were never costed; zero
+                 * their stale frequencies (assembly). */
+                const uint16_t *plist =
+                    scheme ? cjobs[0].old_present234
+                           : cjobs[0].old_present60;
+                int nplist = scheme
+                                 ? cjobs[0].old_npresent234
+                                 : cjobs[0].old_npresent60;
+                uint8_t seen[234] = { 0 };
+                int pi2, c3;
+                for (pi2 = 0; pi2 < nplist; pi2++)
+                    seen[plist[pi2]] = 1;
+                for (c3 = 0; c3 < nctx; c3++)
+                    if (!seen[c3])
+                        memset(freq_used[dom] +
+                                   (size_t)c3 *
+                                       dom_nsyms(dom),
+                               0,
+                               (size_t)dom_nsyms(dom) *
+                                   sizeof(uint16_t));
+            }
             if (want != 1) {
                 packed_fc[dom] = (uint32_t *)scratch_get(
                     &arena->pfc[dom],

@@ -11,7 +11,7 @@ decodes faster.
 
 | | |
 |---|---|
-| **Version** | v0.42 (container v22) |
+| **Version** | v0.43 (container v22) |
 | **Extension / magic** | `.zvx` / `ZVX1` |
 | **Implementation** | C11, no dependencies |
 | **License** | MIT |
@@ -90,10 +90,10 @@ shot on 65 mm film). Full method and numbers in
 
 | Clip | ZVX | FFV1 | x264rgb lossless | ZVX enc / dec | FFV1 enc / dec |
 |------|-----|------|------------------|---------------|----------------|
-| footage 1280×720×30 | **30.02%** | 35.23% | 56.59% | 9.98 / 3.92 | 2.09 / 2.22 |
-| pan 1280×720×30 | **0.03%** | 7.60% | 4.57% | 2.34 / 0.95 | — |
-| ball 320×240×60 | **0.24%** | 15.13% | 1.04% | 1.47 / 0.22 | — |
-| noise 320×240×30 | **100.02%** | 110.96% | 100.29% | 2.76 / 0.04 | — |
+| footage 1280×720×30 | **30.02%** | 35.23% | 56.59% | 9.80 / 3.38 | 2.09 / 2.22 |
+| pan 1280×720×30 | **0.03%** | 7.60% | 4.57% | 2.45 / 0.95 | — |
+| ball 320×240×60 | **0.24%** | 15.13% | 1.04% | 1.23 / 0.18 | — |
+| noise 320×240×30 | **100.02%** | 110.96% | 100.29% | 2.57 / 0.01 | — |
 
 On real footage ZVX is **0.85× the size of FFV1** and **0.53×
 lossless x264rgb**. That was not always true: the first honest
@@ -254,6 +254,30 @@ ERR_BUFFER. Intra residuals are now wrapped modulo the
 alphabet size and unwrapped on decode (a no-op for every
 previously valid pixel, so bench output is unchanged);
 a correlated-noise regression test covers it.
+v0.43 is a speed-recovery release over v0.42 with
+byte-identical output (container stays v22), merging two
+parallel tracks. Encode: exact scheme costing now costs
+only context rows that actually occur (most rows are
+empty; empty rows contribute their exact table cost),
+with derived mag1/flag6-hi histograms on large frames,
+shared flag 4-7 lo-row costing, snap-evaluation
+skipping, binary candidate dedupe and phase-B
+scheme-constant clones. Decode: the eighth schemes made
+mag7 the winner on real footage (27/30 frames
+f4/m7/s3/t0) but only m1 had specialised loops, so
+f4/m7/s3/t0 gets specialised scalar + AVX2/BMI2 Ylift
+loops, early mag/sign contexts generalise to sign3
+frames, and neighbour-state stores are scheme-gated.
+Merged interleaved A/B vs v0.42, median of 5 CPU:
+footage encode -6.1% single-thread / -5.4% default
+(CPU), decode -9.0% / -9.3%; encode also pan -4.5%,
+ball -15.7%, noise -8.5%, demo -11.3%, texture -13.4%
+(single-thread). Disclosed: pan decode +0.5%, ball
+decode +0.6% and texture decode +2.0% single-thread
+(within run-to-run spread; no old-mode/RGB-generic
+path changed except gated-store tests). Sizes
+byte-identical on every clip (footage still 30.02% of
+raw, 0.85x FFV1, 0.53x x264rgb).
 v0.42 is size work again (container v22), merging two
 parallel tracks: an eighth exact-costed context scheme
 per stream (flag hi rows split by NE-nonzero, sign by
@@ -379,9 +403,12 @@ ideas that were measured and rejected, is in [SPEC.md](SPEC.md).
 
 ZVX is developed in small, measured, incremental releases
 (v0.2, v0.3, …), each one benchmarked against FFV1 and lossless
-x264rgb before it ships. Current state: **v0.42** — smaller than
+x264rgb before it ships. Current state: **v0.43** — smaller than
 FFV1 on real footage (0.85×), still slower; closing the speed
-gap is the active work. (v0.42, container v22, is the
+gap is the active work. (v0.43 is a speed-recovery
+release over v0.42 with byte-identical output, container
+v22: footage encode -6.1% and decode -9.0% CPU
+single-thread in merged interleaved A/B. v0.42, container v22, is the
 size release described above: footage 30.05% -> 30.02%
 of raw, pan -1.9%, ball -2.4%, demo -2.3%, texture
 -0.82%, noise -0.24%. v0.41 is a speed-recovery

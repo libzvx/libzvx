@@ -1249,7 +1249,7 @@ static int decode_frame_v14(zvx_decoder *dec, const uint8_t *data,
     return ZVX_OK;
 }
 
-/* Container v22 file (v0.42): codec22.c, 8-bit RGB. */
+/* Container v22 file (v0.42/v0.43): codec22.c, 8-bit RGB. */
 static int decode_frame_v22(zvx_decoder *dec, const uint8_t *data,
                             size_t len, zvx_frame *frame)
 {

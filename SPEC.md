@@ -1,6 +1,6 @@
 # ZVX — Zero-loss Video eXtended
 
-## Specification v0.42 (DRAFT)
+## Specification v0.43 (DRAFT)
 
 - **Format name:** ZVX — *Zero-loss Video eXtended*
 - **File extension:** `.zvx`
@@ -8,7 +8,9 @@
 - **Magic bytes:** `ZVX1` (`0x5A 0x56 0x58 0x31`) at offset 0
 - **License:** MIT (see LICENSE)
 - **Status:** DRAFT — open questions marked with [?]. Container v22
-  is implemented in libzvx 0.42.0 (eighth exact-costed
+  is implemented in libzvx 0.42.0 (v0.43 is a
+  speed-recovery release over v0.42, bitstream
+  unchanged; eighth exact-costed
   context schemes, old-mode quant shifts 4-5 + EG-order
   choice, new-mode EG-order choice and mode/MV variants
   2a/2b via a second extension byte, gradient-branch
@@ -1651,6 +1653,31 @@ u32 tile_w, u32 tile_h, u8 tile_flags, then pixel data
     Footage encode +7.8% / decode +8.0% CPU vs v0.41
     (interleaved A/B, median of 5). Done (libzvx
     0.42.0).
+43. **v0.43** — Speed recovery, bitstream unchanged
+    (container stays v22, output byte-identical to
+    v0.42 on every bench clip at any thread count).
+    Encode: present-row exact costing (only context
+    rows with counts are costed; empty rows add their
+    exact table cost) for new-mode schemes and the
+    old-mode 234/60 structures, derived mag1/flag6-hi
+    histograms on frames >= 262,144 px, shared flag
+    4-7 lo-row costing, tile_qent union-row path for
+    every winner scheme, snap-evaluation version
+    skipping, binary candidate dedupe, phase-B
+    scheme-constant clones. Decode: specialised
+    f4/m7/s3/t0 Ylift loops (scalar + AVX2/BMI2; mag7
+    wins 27/30 footage frames but had no specialised
+    loop), early mag/sign contexts generalised to
+    sign3 frames, scheme-gated neighbour-state
+    stores. Merged interleaved A/B vs v0.42, median
+    of 5 CPU: footage encode -6.1% single-thread /
+    -5.4% default, decode -9.0% / -9.3%; encode pan
+    -4.5%, ball -15.7%, noise -8.5%, demo -11.3%,
+    texture -13.4% (single-thread). Disclosed: pan
+    decode +0.5%, ball decode +0.6%, texture decode
+    +2.0% single-thread (within spread). Sizes
+    unchanged (footage 30.02% of raw, 0.85x FFV1,
+    0.53x x264rgb). Done (libzvx 0.43.0).
 ## 9. Open questions [?]
 
 - Tile size default and maximum.
