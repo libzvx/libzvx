@@ -11,7 +11,7 @@ decodes faster.
 
 | | |
 |---|---|
-| **Version** | v0.41 (container v21) |
+| **Version** | v0.42 (container v22) |
 | **Extension / magic** | `.zvx` / `ZVX1` |
 | **Implementation** | C11, no dependencies |
 | **License** | MIT |
@@ -22,8 +22,11 @@ decodes faster.
   bit-exact by the test suite. Incompressible frames fall back to
   raw storage, so a frame never grows beyond its raw size.
 - **Intra + inter prediction.** MED intra prediction (with
-  a (3·AVG(W, N) + W + N − NW + 1)/4 + (NE − N)/8 blend in
-  the MED gradient branch) and
+  a gradient-branch blend retuned per domain in v0.42:
+  transformed tiles (13·AVG + 3·(W + N − NW) + 8)/16 plus
+  NE/WW/NNE neighbour terms, hard-clamped to [min(W,N),
+  max(W,N)]; RGB tiles the (3·AVG + W + N − NW + 1)/4
+  blend plus neighbour terms, clamped to ±2) and
   motion-compensated inter prediction (16×16 blocks, diamond
   search, half-pel), with the per-block mode chosen by estimated
   coded size rather than SAD — the decision that matters on noisy
@@ -60,7 +63,7 @@ decodes faster.
 - **Colour-transform selection** — each tile is coded in
   whichever of RGB, YCoCg-R, Gdiff or Rdiff estimates smallest,
   or the whole frame switches to the Ylift transform
-  (G + ((R−G)+(B−G))/4, R−G, (B−G) − 5(R−G)/16 — the
+  (G + ((R−G)+(B−G))/4, R−G, (B−G) − 85(R−G)/256 — the
   chroma-lift form) when the aggregated gate
   estimates say it wins — it does on real footage, where a
   per-tile five-way gate measured worse (split pooled table
@@ -87,10 +90,10 @@ shot on 65 mm film). Full method and numbers in
 
 | Clip | ZVX | FFV1 | x264rgb lossless | ZVX enc / dec | FFV1 enc / dec |
 |------|-----|------|------------------|---------------|----------------|
-| footage 1280×720×30 | **30.05%** | 35.23% | 56.59% | 8.98 / 3.30 | 2.16 / 1.87 |
-| pan 1280×720×30 | **0.03%** | 7.60% | 4.57% | 2.27 / 0.83 | — |
-| ball 320×240×60 | **0.24%** | 15.13% | 1.04% | 1.23 / 0.19 | — |
-| noise 320×240×30 | **100.26%** | 110.96% | 100.29% | 0.86 / 0.02 | — |
+| footage 1280×720×30 | **30.02%** | 35.23% | 56.59% | 9.98 / 3.92 | 2.09 / 2.22 |
+| pan 1280×720×30 | **0.03%** | 7.60% | 4.57% | 2.34 / 0.95 | — |
+| ball 320×240×60 | **0.24%** | 15.13% | 1.04% | 1.47 / 0.22 | — |
+| noise 320×240×30 | **100.02%** | 110.96% | 100.29% | 2.76 / 0.04 | — |
 
 On real footage ZVX is **0.85× the size of FFV1** and **0.53×
 lossless x264rgb**. That was not always true: the first honest
@@ -251,6 +254,28 @@ ERR_BUFFER. Intra residuals are now wrapped modulo the
 alphabet size and unwrapped on decode (a no-op for every
 previously valid pixel, so bench output is unchanged);
 a correlated-noise regression test covers it.
+v0.42 is size work again (container v22), merging two
+parallel tracks: an eighth exact-costed context scheme
+per stream (flag hi rows split by NE-nonzero, sign by
+N-magnitude >= 2, magnitude 1 by checkerboard phase,
+tail 4 by NW-nonzero), old-mode table-quantization
+shifts {0,1,2,3,4,5} jointly exact-costed with an
+Exp-Golomb order delta, a new-mode EG-order choice and
+mode/MV section variants 2a/2b signalled by a second
+extension byte (all exact-costed including the byte),
+a gradient-branch predictor retune split by domain
+(ported to every SIMD core), the Ylift c2 coefficient
+5/16 -> 85/256, an RGB branch-0/1 predictor term
+signalled per frame, and encoder-only mode-decision
+calibration (lambda 20480, intra x1.025, inter x1.20)
+with motion-search multistart seeds. Footage -0.09%
+(30.05% -> 30.02% of raw), pan -1.9%, ball -2.4%, demo
+-2.3%, a synthetic texture clip -0.82%, noise -0.24%;
+no bench clip regresses. The size win costs speed:
+interleaved A/B vs v0.41 on footage, median of 5 CPU,
+encode +7.8% and decode +8.0% (the eighth schemes and
+EG/quant costing on encode; generic scheme loops in
+place of the specialised f4/m1/s3 decode path).
 v0.41 is a speed-recovery release over v0.40 with
 byte-identical output (container stays v21), merging two
 parallel tracks. Encode: magnitude and sign scheme
@@ -327,7 +352,7 @@ gcc -std=c11 -O2 -Wall -Wextra -Iinclude -o zvxinfo tools/zvxinfo.c src/*.c -lm 
 
 ### Demo clip
 
-`demo/gradient-ball.zvx` is a 320×240, 30-frame clip (16,819
+`demo/gradient-ball.zvx` is a 320×240, 30-frame clip (16,438
 bytes). Decode and play it:
 
 ```sh
@@ -354,9 +379,12 @@ ideas that were measured and rejected, is in [SPEC.md](SPEC.md).
 
 ZVX is developed in small, measured, incremental releases
 (v0.2, v0.3, …), each one benchmarked against FFV1 and lossless
-x264rgb before it ships. Current state: **v0.41** — smaller than
+x264rgb before it ships. Current state: **v0.42** — smaller than
 FFV1 on real footage (0.85×), still slower; closing the speed
-gap is the active work. (v0.41 is a speed-recovery
+gap is the active work. (v0.42, container v22, is the
+size release described above: footage 30.05% -> 30.02%
+of raw, pan -1.9%, ball -2.4%, demo -2.3%, texture
+-0.82%, noise -0.24%. v0.41 is a speed-recovery
 release over v0.40 with byte-identical output, container
 v21. v0.40, container v21, is the
 size release described above: footage 30.14% -> 30.05%

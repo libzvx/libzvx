@@ -1,14 +1,24 @@
 # ZVX — Zero-loss Video eXtended
 
-## Specification v0.41 (DRAFT)
+## Specification v0.42 (DRAFT)
 
 - **Format name:** ZVX — *Zero-loss Video eXtended*
 - **File extension:** `.zvx`
 - **MIME type:** `video/x-zvx` (proposed)
 - **Magic bytes:** `ZVX1` (`0x5A 0x56 0x58 0x31`) at offset 0
 - **License:** MIT (see LICENSE)
-- **Status:** DRAFT — open questions marked with [?]. Container v21
-  is implemented in libzvx 0.40.0 (v0.41 is a
+- **Status:** DRAFT — open questions marked with [?]. Container v22
+  is implemented in libzvx 0.42.0 (eighth exact-costed
+  context schemes, old-mode quant shifts 4-5 + EG-order
+  choice, new-mode EG-order choice and mode/MV variants
+  2a/2b via a second extension byte, gradient-branch
+  predictor retune split by domain, Ylift c2 coefficient
+  85/256, RGB branch-0/1 term, encoder-only mode-decision
+  calibration; footage 30.05% -> 30.02% of raw, pan
+  -1.9%, ball -2.4%, demo -2.3%, texture -0.82%, noise
+  -0.24%; frame format in src/codec22.h, otherwise
+  identical to v21). Container v21
+  was implemented in libzvx 0.40.0 (v0.41 is a
   speed-recovery release over v0.40, bitstream
   unchanged; chroma-lift Ylift,
   RGB mode-shift bias splits, gradient-branch predictor
@@ -964,6 +974,40 @@ Pipeline per tile: **predict → residual → entropy-code**.
   (-2.7%), synthetic texture 3,258,077 -> 3,229,646
   (-0.87%), noise 6,929,968 -> 6,929,728 (-0.003%);
   no clip regresses. Speed is roughly unchanged within host-load noise (footage enc 8.98 s / dec 3.30 s in this bench vs 7.82 / 3.74 for v0.39 and FFV1 2.16 / 1.87; no interleaved A/B was run for this size release).
+- **Eighth schemes + EG choice + predictor retune
+  (v0.42, container v22):** flag 7 = flag 6 hi rows
+  split further by (NE residual magnitude > 0) (6,768);
+  sign 7 = sign 4 split by (N magnitude >= 2) (4,860);
+  magnitude 7 = magnitude 1 split by checkerboard phase
+  (756); tail 5 = tail 4 split by (NW magnitude > 0)
+  (1,200, ext2 bit 5 with field tail bits = 3 and ext
+  bit 4 clear). Old-mode quant shifts {0,1,2,3,4,5}
+  jointly exact-costed with an EG-order delta
+  {-1,0,+1} (old field: quant bits 0..2, EG choice
+  bits 3..4, bits 5..7 reserved). New-mode EG-order
+  choice via ext2 (flag/mag EG-1, sign EG+1, tail
+  EG-1/k/EG+1), exact-costed including the ext2 byte.
+  Mode/MV variants 2a (mode context split by NE
+  neighbour, halving 4096) and 2b (MV stage contexts by
+  previous diff class, value-bit contexts by higher
+  bits nonzero) via ext2 bits 6/7, exact-costed with
+  ext/ext2 charged. Ext bit 5 signals the RGB
+  branch-0/1 predictor term trunc((W-WW)/16); ext bit 6
+  reserved, bit 7 = ext2 present. Gradient-branch
+  predictor retuned split by domain (transformed:
+  (13*avg+3*t+8)/16 + NE/5 + WNW/16 terms, hard clamp
+  [min,max]; RGB: NE/4 + NNE/16, clamp +-2; all SIMD
+  cores ported). Ylift c2 coefficient 5/16 -> 85/256.
+  Encoder-only: mode-decision lambda 20480, intra cost
+  x1.025, inter cost x1.20, motion multistart seeds.
+  Measured: footage 24,923,234 -> 24,899,977 bytes
+  (30.05% -> 30.02% of raw, 0.85x FFV1), pan 25,351 ->
+  24,859 (-1.9%), ball 33,672 -> 32,853 (-2.4%), demo
+  16,819 -> 16,438 (-2.3%), synthetic texture
+  3,229,646 -> 3,203,279 (-0.82%), noise 6,929,728 ->
+  6,913,192 (-0.24%); no clip regresses. Interleaved
+  A/B vs v0.41 on footage, median of 5 CPU: encode
+  +7.8%, decode +8.0%.
 - **Raw fallback:** if the coded form is larger than the raw pixels,
   the tile is stored raw instead. A tile therefore never grows
   beyond raw size + 9 bytes. Pure noise hits this fallback. A tile
@@ -1589,6 +1633,24 @@ u32 tile_w, u32 tile_h, u8 tile_flags, then pixel data
     neutral within noise on footage; sizes unchanged
     (footage 30.05% of raw, 0.85x FFV1, 0.53x
     x264rgb). Done (libzvx 0.41.0).
+42. **v0.42** — Size work, container v22 (frame format
+    in src/codec22.h; otherwise identical to v21):
+    eighth exact-costed schemes flag7/sign7/mag7/tail5
+    (tail5 ext2 bit 5), old-mode quant shifts
+    {0,1,2,3,4,5} + EG-order delta jointly exact-costed
+    (old field bits 3..4), new-mode EG-order choice
+    and mode/MV variants 2a/2b via ext2 (ext bit 7),
+    gradient-branch predictor retune split by domain
+    (all SIMD cores), Ylift c2 85/256, RGB branch-0/1
+    term (ext bit 5, per-frame heuristic), encoder-only
+    mode-decision calibration (lambda 20480, intra
+    x1.025, inter x1.20) and motion multistart seeds.
+    Footage 30.05% -> 30.02% of raw (0.85x FFV1,
+    0.53x x264rgb), pan -1.9%, ball -2.4%, demo -2.3%,
+    texture -0.82%, noise -0.24%; no clip regresses.
+    Footage encode +7.8% / decode +8.0% CPU vs v0.41
+    (interleaved A/B, median of 5). Done (libzvx
+    0.42.0).
 ## 9. Open questions [?]
 
 - Tile size default and maximum.

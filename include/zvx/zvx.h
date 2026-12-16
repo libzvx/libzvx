@@ -11,16 +11,16 @@ extern "C" {
 #endif
 
 #define ZVX_VERSION_MAJOR 0
-#define ZVX_VERSION_MINOR 41
+#define ZVX_VERSION_MINOR 42
 #define ZVX_VERSION_PATCH 0
 
 /* Magic bytes at the start of every .zvx file: "ZVX1" */
 #define ZVX_MAGIC "ZVX1"
 #define ZVX_MAGIC_LEN 4
 
-/* Container version written in the file header (v21 for 8-bit
+/* Container version written in the file header (v22 for 8-bit
  * RGB, v3 when the stream needs HDR or alpha). */
-#define ZVX_CONTAINER_VERSION 21
+#define ZVX_CONTAINER_VERSION 22
 
 /* Error codes (0 = ok, negative = error). */
 #define ZVX_OK 0
@@ -78,12 +78,18 @@ typedef struct {
 typedef struct zvx_encoder zvx_encoder;
 typedef struct zvx_decoder zvx_decoder;
 
-/* Library version as "0.41.0". */
+/* Library version as "0.42.0". */
 const char *zvx_version_string(void);
 
-/* --- Encoder (v0.41: speed recovery over v0.40,
- * bitstream unchanged, container stays v21;
- * v0.40: container v21 -- chroma-lift
+/* --- Encoder (v0.42: container v22 -- eighth
+ * exact-costed context schemes, old-mode quant shifts
+ * 4-5 + EG-order choice, new-mode EG-order choice and
+ * mode/MV variants 2a/2b via a second extension byte,
+ * retuned gradient-branch predictor split by domain,
+ * Ylift c2 coefficient 85/256, RGB branch-0/1 term and
+ * encoder-only mode-decision calibration, over the
+ * v0.41/v0.40 container v21 codec (v0.41 speed
+ * recovery, bitstream unchanged from v0.40): chroma-lift
  * Ylift, RGB mode-shift bias splits, gradient-branch
  * predictor terms, mode/MV section variant, retuned
  * quantization sets, seventh exact-costed context
@@ -121,7 +127,7 @@ size_t zvx_encode_frame_max_size(const zvx_video_info *video);
  * The first frame, or one encoded without a previous frame, is
  * automatically a keyframe. RGB only, 8/10/12/16-bit, with or
  * without alpha; YCbCr is still rejected. 8-bit RGB without
- * alpha uses the v21 codec (per-tile gate among RGB /
+ * alpha uses the v22 codec (per-tile gate among RGB /
  * YCoCg-R / Gdiff / Rdiff, or per-frame forced Ylift
  * transform, + MED/gradient-branch prediction +
  * frame-pooled packed-bitstream frequency tables with a
@@ -138,8 +144,9 @@ int zvx_encode_keyframe(zvx_encoder *enc, const zvx_frame *frame,
 /* --- Decoder --- */
 zvx_decoder *zvx_decoder_create(void);
 void zvx_decoder_destroy(zvx_decoder *dec);
-/* Container version of the files this decoder reads: 21
- * (current, v0.40/v0.41 8-bit RGB), 20 (v0.38/v0.39 files),
+/* Container version of the files this decoder reads: 22
+ * (current, v0.42 8-bit RGB), 21 (v0.40/v0.41 files),
+ * 20 (v0.38/v0.39 files),
  * 19 (v0.36/v0.37 files), 18 (v0.34/v0.35 files),
  * 17 (v0.31-v0.33 files),
  * 16 (v0.30 files),
@@ -152,7 +159,7 @@ void zvx_decoder_destroy(zvx_decoder *dec);
  * (v0.15 files), 8 (v0.13/v0.14 files), 7 (v0.12 files), 6
  * (v0.11 files), 5 (v0.10 files), 4 (v0.8/v0.9 files), 3
  * (v0.4+ HDR/alpha files), 2 (v0.3 files) or 1 (v0.2 files,
- * single-tile Rice format). Defaults to 21. */
+ * single-tile Rice format). Defaults to 22. */
 void zvx_decoder_set_container_version(zvx_decoder *dec, int version);
 /* Decode one coded frame payload into frame. frame must have width,
  * height and planes[0..2] allocated (stride = width samples);

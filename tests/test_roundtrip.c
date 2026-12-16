@@ -617,7 +617,7 @@ static void test_inter_sequence(void)
     }
     /* The 8-bit frames below are v14 payloads; the decoder must be
      * told (in real use the version comes from the file header). */
-    zvx_decoder_set_container_version(dec, 21);
+    zvx_decoder_set_container_version(dec, 22);
     r = (uint16_t *)malloc(n * sizeof(uint16_t));
     g = (uint16_t *)malloc(n * sizeof(uint16_t));
     b = (uint16_t *)malloc(n * sizeof(uint16_t));
@@ -729,7 +729,7 @@ static void test_predicted_without_ref(void)
     vi.transfer = ZVX_TRANSFER_SDR;
     enc = zvx_encoder_create(&vi, NULL);
     dec = zvx_decoder_create();
-    zvx_decoder_set_container_version(dec, 21);
+    zvx_decoder_set_container_version(dec, 22);
     r = (uint16_t *)malloc(n * sizeof(uint16_t));
     g = (uint16_t *)malloc(n * sizeof(uint16_t));
     b = (uint16_t *)malloc(n * sizeof(uint16_t));
@@ -872,6 +872,7 @@ out:
 #include "codec19.h"
 #include "codec20.h"
 #include "codec21.h"
+#include "codec22.h"
 
 /* Gradient scaled to the bit depth, shifted by `shift` pixels. */
 static void fill_gradient_depth(uint16_t *r, uint16_t *g, uint16_t *b,
@@ -6687,13 +6688,13 @@ static void test_container_io(void)
           "container io: v14 payload written");
     rewind(f);
     rc = zvx_read_header_ex(f, &vi2, NULL, &has_audio, &version);
-    CHECK(rc == ZVX_OK && version == 21,
-          "container io: 8-bit file reads back as version 21");
+    CHECK(rc == ZVX_OK && version == 22,
+          "container io: 8-bit file reads back as version 22");
     rc = zvx_read_frame(f, &type, &frame_no, &payload, &payload_len);
     CHECK(rc == ZVX_OK && type == 'V',
           "container io: v14 frame read back");
     dec = zvx_decoder_create();
-    zvx_decoder_set_container_version(dec, 21);
+    zvx_decoder_set_container_version(dec, 22);
     memset(&frame, 0, sizeof(frame));
     frame.width = w;
     frame.height = h;
@@ -6773,7 +6774,7 @@ static void test_correlated_noise(void)
         enc = zvx_encoder_create(&vi, NULL);
         dec = zvx_decoder_create();
         if (dec != NULL)
-            zvx_decoder_set_container_version(dec, 21);
+            zvx_decoder_set_container_version(dec, 22);
         CHECK(enc != NULL && dec != NULL,
               "correlated noise contexts");
         if (enc != NULL && dec != NULL) {
@@ -6786,6 +6787,389 @@ static void test_correlated_noise(void)
         free(r);
         free(g);
         free(b);
+    }
+}
+
+
+/* Container v22 (v0.42): eighth schemes flag7/sign7/mag7
+ * (scheme field value 7), tail5 + EG-order choices + mode
+ * variants 2a/2b via the ext2 byte (ext bit 7), old-mode
+ * quant shifts 4-5 + EG choice in the old field, RGB
+ * branch-0/1 term (ext bit 5). Reserved ext bit 6,
+ * reserved tail EG choice 3, tail5+tail4 together and
+ * variant2a+2b together are rejected. */
+static void test_codec22_frames(void)
+{
+    /* Odd geometry: keyframe and predicted bit-exact. */
+    {
+        const uint32_t w = 127, h = 65;
+        size_t raw = (size_t)w * h * 3;
+        uint8_t *px = (uint8_t *)malloc(raw);
+        uint8_t *prev = (uint8_t *)malloc(raw);
+        uint8_t *dec = (uint8_t *)malloc(raw);
+        size_t max_coded = zvx_codec22_max_size(w, h);
+        uint8_t *coded = (uint8_t *)malloc(max_coded);
+        size_t len = 0;
+        CHECK(px != NULL && prev != NULL && dec != NULL &&
+                  coded != NULL,
+              "v22 127x65 setup");
+        if (px != NULL && prev != NULL && dec != NULL &&
+            coded != NULL) {
+            fill_v16_content(px, w, h, 1, 0);
+            len = zvx_codec22_encode_frame(px, NULL, 1, w, h,
+                                           coded, max_coded);
+            CHECK(len > 0 &&
+                      zvx_codec22_decode_frame(coded, len, NULL,
+                                               dec, w, h) == 0 &&
+                      memcmp(px, dec, raw) == 0,
+                  "v22 127x65 keyframe bit-exact");
+            memcpy(prev, px, raw);
+            fill_v16_content(px, w, h, 1, 1);
+            len = zvx_codec22_encode_frame(px, prev, 0, w, h,
+                                           coded, max_coded);
+            CHECK(len > 0 &&
+                      zvx_codec22_decode_frame(coded, len, prev,
+                                               dec, w, h) == 0 &&
+                      memcmp(px, dec, raw) == 0,
+                  "v22 127x65 predicted bit-exact");
+        }
+        free(px);
+        free(prev);
+        free(dec);
+        free(coded);
+    }
+
+    /* Forced eighth schemes 7/7/7/5: field carries 7/7/7
+     * with tail field 3, ext bit 7 marks ext2, ext2 bit 5
+     * marks tail5; both frames round-trip. */
+    {
+        const uint32_t w = 321, h = 241;
+        size_t raw = (size_t)w * h * 3;
+        uint8_t *px = (uint8_t *)malloc(raw);
+        uint8_t *prev = (uint8_t *)malloc(raw);
+        uint8_t *dec = (uint8_t *)malloc(raw);
+        size_t max_coded = zvx_codec22_max_size(w, h);
+        uint8_t *coded = (uint8_t *)malloc(max_coded);
+        size_t len = 0;
+        CHECK(px != NULL && prev != NULL && dec != NULL &&
+                  coded != NULL,
+              "v22 forced scheme7 setup");
+        if (px != NULL && prev != NULL && dec != NULL &&
+            coded != NULL) {
+            unsigned field;
+            uint32_t xs, ys, sd;
+            setenv("ZVX_SCHEME", "7,7,7,5", 1);
+            /* Textured content: new mode wins even with
+             * the eighth schemes forced. */
+            sd = 12345u;
+            for (ys = 0; ys < h; ys++)
+                for (xs = 0; xs < w; xs++) {
+                    size_t d = ((size_t)ys * w + xs) * 3;
+                    sd = sd * 1664525u + 1013904223u;
+                    px[d] = (uint8_t)((sd >> 24) % 64 +
+                                      ((xs + ys) % 2) * 100);
+                    sd = sd * 1664525u + 1013904223u;
+                    px[d + 1] = (uint8_t)((sd >> 24) % 64 +
+                                          ((xs / 8) % 2) * 80);
+                    sd = sd * 1664525u + 1013904223u;
+                    px[d + 2] = (uint8_t)((sd >> 24) % 64 +
+                                          ((ys / 8) % 2) * 80);
+                }
+            len = zvx_codec22_encode_frame(px, NULL, 1, w, h,
+                                           coded, max_coded);
+            field = len > 4 ? (unsigned)coded[1] |
+                                  ((unsigned)coded[2] << 8)
+                            : 0;
+            CHECK(len > 4 && (coded[0] & 0x8c) == 0x8c &&
+                      (field & 7u) == 7u &&
+                      ((field >> 3) & 7u) == 7u &&
+                      ((field >> 6) & 7u) == 7u &&
+                      ((field >> 9) & 3u) == 3u &&
+                      (coded[3] & 0x80) != 0 &&
+                      (coded[3] & 0x10) == 0 &&
+                      (coded[4] & 0x20) != 0,
+                  "v22 forced field schemes are 7/7/7/5");
+            CHECK(len > 0 &&
+                      zvx_codec22_decode_frame(coded, len, NULL,
+                                               dec, w, h) == 0 &&
+                      memcmp(px, dec, raw) == 0,
+                  "v22 forced scheme7 keyframe bit-exact");
+            memcpy(prev, px, raw);
+            px[0] ^= 1;
+            len = zvx_codec22_encode_frame(px, prev, 0, w, h,
+                                           coded, max_coded);
+            CHECK(len > 0 &&
+                      zvx_codec22_decode_frame(coded, len, prev,
+                                               dec, w, h) == 0 &&
+                      memcmp(px, dec, raw) == 0,
+                  "v22 forced scheme7 predicted bit-exact");
+            unsetenv("ZVX_SCHEME");
+            /* Corrupt variants of the forced keyframe. */
+            memcpy(px, prev, raw);
+            setenv("ZVX_SCHEME", "7,7,7,5", 1);
+            len = zvx_codec22_encode_frame(px, NULL, 1, w, h,
+                                           coded, max_coded);
+            unsetenv("ZVX_SCHEME");
+            if (len > 4 && (coded[0] & 0x88) == 0x88 &&
+                (coded[3] & 0x80) != 0) {
+                uint8_t ext = coded[3], ext2 = coded[4];
+                coded[3] = (uint8_t)(ext | 0x40);
+                CHECK(zvx_codec22_decode_frame(coded, len, NULL,
+                                               dec, w, h) != 0,
+                      "v22 reserved ext bit 6 rejected");
+                coded[3] = ext;
+                coded[4] = (uint8_t)((ext2 & ~0x03u) | 0x03u);
+                CHECK(zvx_codec22_decode_frame(coded, len, NULL,
+                                               dec, w, h) != 0,
+                      "v22 reserved tail EG choice 3 rejected");
+                coded[4] = ext2;
+                coded[3] = (uint8_t)(ext | 0x10);
+                CHECK(zvx_codec22_decode_frame(coded, len, NULL,
+                                               dec, w, h) != 0,
+                      "v22 tail5 with tail4 rejected");
+                coded[3] = ext;
+                coded[4] = (uint8_t)(ext2 | 0xc0);
+                CHECK(zvx_codec22_decode_frame(coded, len, NULL,
+                                               dec, w, h) != 0,
+                      "v22 variant2a+2b rejected");
+                coded[4] = (uint8_t)(ext2 | 0x40);
+                CHECK(zvx_codec22_decode_frame(coded, len, NULL,
+                                               dec, w, h) != 0,
+                      "v22 variant2a without coded section "
+                      "rejected");
+                coded[4] = ext2;
+                CHECK(zvx_codec22_decode_frame(coded, len / 2,
+                                               NULL, dec, w,
+                                               h) != 0,
+                      "v22 truncated frame rejected");
+            }
+        }
+        free(px);
+        free(prev);
+        free(dec);
+        free(coded);
+    }
+
+    /* Regression (v0.42 review): mag scheme 5 reads the
+     * NE residual magnitude class, but the decoder only
+     * stored that feature for tail >= 2 / mag 6 / sign >= 6
+     * / flag 7, so a flag0/sign2/mag5/tail1 frame (the
+     * auto choice on texture-like 128x96 content) decoded
+     * with a zero NE feature and desynchronised. Force
+     * that combination on texture-like content (value
+     * noise + checker detail; at 256x192 new mode wins
+     * with it forced and b01 on), assert the header
+     * really carries it in new mode, and round-trip; then
+     * the same content auto-schemed at a small crop grid
+     * of geometries including 128x96. */
+    {
+        static const uint32_t grid[][2] = {
+            { 128, 96 }, { 160, 120 }, { 96, 96 },
+            { 192, 144 }, { 127, 65 }, { 256, 192 },
+        };
+        size_t gi;
+        for (gi = 0; gi < sizeof(grid) / sizeof(grid[0]);
+             gi++) {
+            const uint32_t w = grid[gi][0], h = grid[gi][1];
+            size_t raw = (size_t)w * h * 3;
+            uint8_t *px = (uint8_t *)malloc(raw);
+            uint8_t *prev = (uint8_t *)malloc(raw);
+            uint8_t *dec = (uint8_t *)malloc(raw);
+            size_t max_coded = zvx_codec22_max_size(w, h);
+            uint8_t *coded = (uint8_t *)malloc(max_coded);
+            size_t len = 0;
+            uint32_t xs, ys, sd;
+            char msg[96];
+            CHECK(px != NULL && prev != NULL && dec != NULL &&
+                      coded != NULL,
+                  "v22 mag5 grid setup");
+            if (px == NULL || prev == NULL || dec == NULL ||
+                coded == NULL) {
+                free(px);
+                free(prev);
+                free(dec);
+                free(coded);
+                continue;
+            }
+            {
+                /* Bilinear value noise (8px cells) + small
+                 * noise + checker detail. */
+                uint32_t gw = w / 8 + 2, gh = h / 8 + 2;
+                uint8_t *gridpx =
+                    (uint8_t *)malloc((size_t)gw * gh * 3);
+                size_t i2;
+                CHECK(gridpx != NULL, "v22 mag5 grid noise");
+                if (gridpx == NULL) {
+                    free(px);
+                    free(prev);
+                    free(dec);
+                    free(coded);
+                    continue;
+                }
+                sd = 42u + (uint32_t)gi * 7919u;
+                for (i2 = 0; i2 < (size_t)gw * gh * 3; i2++) {
+                    sd = sd * 1664525u + 1013904223u;
+                    gridpx[i2] = (uint8_t)(sd >> 24);
+                }
+                for (ys = 0; ys < h; ys++)
+                    for (xs = 0; xs < w; xs++) {
+                        size_t d = ((size_t)ys * w + xs) * 3;
+                        uint32_t ix = xs / 8, iy = ys / 8;
+                        int fx = (int)(xs % 8) * 32;
+                        int fy = (int)(ys % 8) * 32;
+                        int ch;
+                        for (ch = 0; ch < 3; ch++) {
+                            int g00 = gridpx[((size_t)iy * gw +
+                                              ix) *
+                                                 3 +
+                                             ch];
+                            int g10 = gridpx[((size_t)iy * gw +
+                                              ix + 1) *
+                                                 3 +
+                                             ch];
+                            int g01 =
+                                gridpx[((size_t)(iy + 1) * gw +
+                                        ix) *
+                                           3 +
+                                       ch];
+                            int g11 =
+                                gridpx[((size_t)(iy + 1) * gw +
+                                        ix + 1) *
+                                           3 +
+                                       ch];
+                            int v = (g00 * (256 - fx) *
+                                         (256 - fy) +
+                                     g10 * fx * (256 - fy) +
+                                     g01 * (256 - fx) * fy +
+                                     g11 * fx * fy) /
+                                    65536;
+                            sd = sd * 1664525u + 1013904223u;
+                            v += (int)((sd >> 24) % 9) - 4 +
+                                 (((xs + ys) % 2) ? 12 : -12);
+                            px[d + ch] = (uint8_t)(v < 0 ? 0
+                                                   : v > 255
+                                                       ? 255
+                                                       : v);
+                        }
+                    }
+                free(gridpx);
+            }
+            if (w == 256 && h == 192) {
+                unsigned field;
+                setenv("ZVX_SCHEME", "0,2,5,1", 1);
+                len = zvx_codec22_encode_frame(px, NULL, 1, w,
+                                               h, coded,
+                                               max_coded);
+                unsetenv("ZVX_SCHEME");
+                field = len > 4 ? (unsigned)coded[1] |
+                                      ((unsigned)coded[2] << 8)
+                                : 0;
+                CHECK(len > 4 && (coded[0] & 0x0c) == 0x0c &&
+                          (field & 7u) == 0u &&
+                          ((field >> 3) & 7u) == 2u &&
+                          ((field >> 6) & 7u) == 5u &&
+                          ((field >> 9) & 3u) == 1u,
+                      "v22 forced field schemes are 0/2/5/1");
+                CHECK(len > 0 &&
+                          zvx_codec22_decode_frame(coded, len,
+                                                   NULL, dec, w,
+                                                   h) == 0 &&
+                          memcmp(px, dec, raw) == 0,
+                      "v22 forced mag5 256x192 bit-exact");
+                /* EG signalling invariant: with all schemes
+                 * forced to base, a nonzero EG delta must
+                 * still write the scheme field (ext2 EG
+                 * bits are rejected without it). */
+                setenv("ZVX_SCHEME", "0,0,0,0", 1);
+                len = zvx_codec22_encode_frame(px, NULL, 1, w,
+                                               h, coded,
+                                               max_coded);
+                unsetenv("ZVX_SCHEME");
+                if (len > 1 && (coded[0] & 0x80) != 0) {
+                    size_t q = 1;
+                    int have_field = (coded[0] & 0x08) != 0;
+                    if (have_field)
+                        q += (coded[0] & 0x04) ? 2 : 1;
+                    if (q < len && (coded[q] & 0x80) != 0 &&
+                        q + 1 < len)
+                        CHECK((coded[q + 1] & 0x1f) == 0 ||
+                                  (have_field &&
+                                   (coded[0] & 0x04) != 0),
+                              "v22 EG bits imply scheme field");
+                }
+                CHECK(len > 0 &&
+                          zvx_codec22_decode_frame(coded, len,
+                                                   NULL, dec, w,
+                                                   h) == 0 &&
+                          memcmp(px, dec, raw) == 0,
+                      "v22 forced base schemes bit-exact");
+            }
+            len = zvx_codec22_encode_frame(px, NULL, 1, w, h,
+                                           coded, max_coded);
+            snprintf(msg, sizeof(msg),
+                     "v22 textured %ux%u keyframe bit-exact", w,
+                     h);
+            CHECK(len > 0 &&
+                      zvx_codec22_decode_frame(coded, len, NULL,
+                                               dec, w, h) == 0 &&
+                      memcmp(px, dec, raw) == 0,
+                  msg);
+            memcpy(prev, px, raw);
+            px[0] ^= 1;
+            px[raw / 2] ^= 1;
+            len = zvx_codec22_encode_frame(px, prev, 0, w, h,
+                                           coded, max_coded);
+            snprintf(msg, sizeof(msg),
+                     "v22 textured %ux%u predicted bit-exact", w,
+                     h);
+            CHECK(len > 0 &&
+                      zvx_codec22_decode_frame(coded, len, prev,
+                                               dec, w, h) == 0 &&
+                      memcmp(px, dec, raw) == 0,
+                  msg);
+            free(px);
+            free(prev);
+            free(dec);
+            free(coded);
+        }
+    }
+
+    /* Rolled predicted frame (mode-section variants and
+     * motion multistart territory) round-trips. */
+    {
+        const uint32_t w = 320, h = 240;
+        size_t raw = (size_t)w * h * 3;
+        uint8_t *px = (uint8_t *)malloc(raw);
+        uint8_t *prev = (uint8_t *)malloc(raw);
+        uint8_t *dec = (uint8_t *)malloc(raw);
+        size_t max_coded = zvx_codec22_max_size(w, h);
+        uint8_t *coded = (uint8_t *)malloc(max_coded);
+        size_t len = 0;
+        uint32_t x, y;
+        CHECK(px != NULL && prev != NULL && dec != NULL &&
+                  coded != NULL,
+              "v22 rolled setup");
+        if (px != NULL && prev != NULL && dec != NULL &&
+            coded != NULL) {
+            fill_v16_content(prev, w, h, 1, 0);
+            for (y = 0; y < h; y++)
+                for (x = 0; x < w; x++)
+                    memcpy(px + ((size_t)y * w + x) * 3,
+                           prev + ((size_t)y * w +
+                                   (x + w - 1) % w) * 3,
+                           3);
+            len = zvx_codec22_encode_frame(px, prev, 0, w, h,
+                                           coded, max_coded);
+            CHECK(len > 0 &&
+                      zvx_codec22_decode_frame(coded, len, prev,
+                                               dec, w, h) == 0 &&
+                      memcmp(px, dec, raw) == 0,
+                  "v22 rolled predicted bit-exact");
+        }
+        free(px);
+        free(prev);
+        free(dec);
+        free(coded);
     }
 }
 
@@ -6830,7 +7214,7 @@ int main(void)
     dec = zvx_decoder_create();
     /* The 8-bit frames below are v14 payloads; the decoder must be
      * told (in real use the version comes from the file header). */
-    zvx_decoder_set_container_version(dec, 21);
+    zvx_decoder_set_container_version(dec, 22);
     CHECK(enc != NULL, "encoder context created");
     CHECK(dec != NULL, "decoder context created");
     if (enc == NULL || dec == NULL)
@@ -6975,6 +7359,7 @@ int main(void)
     test_codec20_frames();
     test_codec20_flip();
     test_codec21_frames();
+    test_codec22_frames();
     test_v20_backward_compat();
     test_correlated_noise();
     test_v19_backward_compat();

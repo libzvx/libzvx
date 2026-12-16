@@ -78,6 +78,7 @@
 #include "codec19.h"
 #include "codec20.h"
 #include "codec21.h"
+#include "codec22.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -184,7 +185,7 @@ struct zvx_encoder {
     int have_prev;
     uint16_t *prev_planes[4]; /* previous frame, planar (v3) */
     int have_prev_planes;
-    zvx_codec21_ent_state ent_state; /* v0.27 mode hint */
+    zvx_codec22_ent_state ent_state; /* v0.27 mode hint */
 };
 
 struct zvx_decoder {
@@ -194,7 +195,7 @@ struct zvx_decoder {
     uint16_t *ref_planes[4]; /* last decoded frame, planar (v3) */
     uint32_t ref_planes_w, ref_planes_h;
     int have_ref_planes;
-    int container_version; /* 1..21, default 21 */
+    int container_version; /* 1..22, default 22 */
 };
 
 /* Container version for a stream: v21 for 8-bit RGB without
@@ -205,7 +206,7 @@ struct zvx_decoder {
  * read, never written. */
 static int container_version_for(const zvx_video_info *video)
 {
-    return (video->bit_depth > 8 || video->has_alpha) ? 3 : 21;
+    return (video->bit_depth > 8 || video->has_alpha) ? 3 : 22;
 }
 
 /* Free a planar reference and null the pointers. */
@@ -306,7 +307,7 @@ void zvx_decoder_set_container_version(zvx_decoder *dec, int version)
 {
     if (dec == NULL)
         return;
-    if (version >= 1 && version <= 21)
+    if (version >= 1 && version <= 22)
         dec->container_version = version;
 }
 
@@ -317,7 +318,7 @@ size_t zvx_encode_frame_max_size(const zvx_video_info *video)
     if (!video_info_valid(video))
         return 0;
     if (video->bit_depth == 8 && !video->has_alpha)
-        return zvx_codec21_max_size(video->width, video->height);
+        return zvx_codec22_max_size(video->width, video->height);
     return zvx_codec3_max_size(video->width, video->height,
                                video->has_alpha);
 }
@@ -513,7 +514,7 @@ static void unpack_frame(const uint8_t *packed, zvx_frame *frame,
     }
 }
 
-static int encode_frame_v21(zvx_encoder *enc, const zvx_frame *frame,
+static int encode_frame_v22(zvx_encoder *enc, const zvx_frame *frame,
                            int keyframe, uint8_t *out, size_t out_cap,
                            size_t *out_len);
 static int encode_frame_v3(zvx_encoder *enc, const zvx_frame *frame,
@@ -547,7 +548,7 @@ static int encode_frame_inner(zvx_encoder *enc, const zvx_frame *frame,
         return ZVX_ERR_BAD_PARAM;
 
     if (enc->video.bit_depth == 8 && !enc->video.has_alpha)
-        return encode_frame_v21(enc, frame, keyframe, out, out_cap,
+        return encode_frame_v22(enc, frame, keyframe, out, out_cap,
                                out_len);
     return encode_frame_v3(enc, frame, keyframe, out, out_cap, out_len);
 }
@@ -564,7 +565,7 @@ static int encode_frame_inner(zvx_encoder *enc, const zvx_frame *frame,
  * intra bias, codec21.c). The packed-RGB24
  * reference handling is the same as the old v2 path; only the
  * frame codec changed. */
-static int encode_frame_v21(zvx_encoder *enc, const zvx_frame *frame,
+static int encode_frame_v22(zvx_encoder *enc, const zvx_frame *frame,
                            int keyframe, uint8_t *out, size_t out_cap,
                            size_t *out_len)
 {
@@ -572,14 +573,14 @@ static int encode_frame_v21(zvx_encoder *enc, const zvx_frame *frame,
     uint32_t w = enc->video.width, h = enc->video.height;
     size_t need, got;
 
-    need = zvx_codec21_max_size(w, h);
+    need = zvx_codec22_max_size(w, h);
     if (need == 0 || out_cap < need)
         return ZVX_ERR_BUFFER;
 
     packed = pack_frame(frame, w, h);
     if (packed == NULL)
         return ZVX_ERR_IO;
-    got = zvx_codec21_encode_frame_hint(packed,
+    got = zvx_codec22_encode_frame_hint(packed,
                                   keyframe ? NULL
                                            : (enc->have_prev ? enc->prev
                                                              : NULL),
@@ -691,6 +692,8 @@ static int decode_frame_v12(zvx_decoder *dec, const uint8_t *data,
                             size_t len, zvx_frame *frame);
 static int decode_frame_v13(zvx_decoder *dec, const uint8_t *data,
                             size_t len, zvx_frame *frame);
+static int decode_frame_v22(zvx_decoder *dec, const uint8_t *data,
+                           size_t len, zvx_frame *frame);
 static int decode_frame_v21(zvx_decoder *dec, const uint8_t *data,
                            size_t len, zvx_frame *frame);
 static int decode_frame_v20(zvx_decoder *dec, const uint8_t *data,
@@ -750,6 +753,8 @@ int zvx_decode_frame(zvx_decoder *dec, const uint8_t *data, size_t len,
         return decode_frame_v12(dec, data, len, frame);
     if (dec->container_version == 13)
         return decode_frame_v13(dec, data, len, frame);
+    if (dec->container_version == 22)
+        return decode_frame_v22(dec, data, len, frame);
     if (dec->container_version == 21)
         return decode_frame_v21(dec, data, len, frame);
     if (dec->container_version == 20)
@@ -1244,6 +1249,42 @@ static int decode_frame_v14(zvx_decoder *dec, const uint8_t *data,
     return ZVX_OK;
 }
 
+/* Container v22 file (v0.42): codec22.c, 8-bit RGB. */
+static int decode_frame_v22(zvx_decoder *dec, const uint8_t *data,
+                            size_t len, zvx_frame *frame)
+{
+    uint8_t *packed;
+    uint32_t w = frame->width, h = frame->height;
+    int rc;
+
+    packed = (uint8_t *)malloc((size_t)w * h * 3);
+    if (packed == NULL)
+        return ZVX_ERR_IO;
+    rc = zvx_codec22_decode_frame(data, len,
+                                  dec->have_ref ? dec->ref : NULL,
+                                  packed, w, h);
+    if (rc != 0) {
+        free(packed);
+        return ZVX_ERR_CORRUPT;
+    }
+    unpack_frame(packed, frame, w, h);
+    /* Keep this frame as the reference for the next one. */
+    if (dec->ref == NULL || dec->ref_w != w || dec->ref_h != h) {
+        free(dec->ref);
+        dec->ref = (uint8_t *)malloc((size_t)w * h * 3);
+        if (dec->ref == NULL) {
+            free(packed);
+            return ZVX_ERR_IO;
+        }
+        dec->ref_w = w;
+        dec->ref_h = h;
+    }
+    memcpy(dec->ref, packed, (size_t)w * h * 3);
+    dec->have_ref = 1;
+    free(packed);
+    return ZVX_OK;
+}
+
 /* Container v21 file (v0.40): codec21.c, 8-bit RGB. */
 static int decode_frame_v21(zvx_decoder *dec, const uint8_t *data,
                             size_t len, zvx_frame *frame)
@@ -1636,7 +1677,7 @@ int zvx_read_header_ex(FILE *f, zvx_video_info *video,
         return rc == ZVX_ERR_EOF ? ZVX_ERR_CORRUPT : rc;
     if (zvx_check_magic(hdr, ZVX_MAGIC_LEN) != ZVX_OK)
         return ZVX_ERR_BAD_MAGIC;
-    if (hdr[4] < 1 || hdr[4] > 21)
+    if (hdr[4] < 1 || hdr[4] > 22)
         return ZVX_ERR_CORRUPT;
     if (read_u16le(hdr + 6) != ZVX_HEADER_LEN)
         return ZVX_ERR_CORRUPT;
