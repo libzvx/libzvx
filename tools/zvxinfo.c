@@ -114,10 +114,15 @@ int main(int argc, char **argv)
         if (type == 'V') {
             video_frames++;
             video_bytes += payload_len;
-            /* v2 payloads carry the frame type in byte 8 (flags
-             * bit 0 = predicted); v1 frames are all keyframes. */
-            if (version >= 2 && payload_len >= 9 &&
-                (payload[8] & 0x01) != 0)
+            /* v2..v20 payloads carry the frame type in byte
+             * 8, v21 in byte 0 (flags bit 0 = predicted);
+             * v1 frames are all keyframes. HDR/alpha stay
+             * container v3, so version discriminates. */
+            if ((version >= 21 && payload_len >= 1 &&
+                 (payload[0] & 0x01) != 0) ||
+                (version >= 2 && version < 21 &&
+                 payload_len >= 9 &&
+                 (payload[8] & 0x01) != 0))
                 predicted++;
             else
                 keyframes++;

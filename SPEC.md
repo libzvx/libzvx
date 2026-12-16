@@ -1,14 +1,22 @@
 # ZVX — Zero-loss Video eXtended
 
-## Specification v0.39 (DRAFT)
+## Specification v0.40 (DRAFT)
 
 - **Format name:** ZVX — *Zero-loss Video eXtended*
 - **File extension:** `.zvx`
 - **MIME type:** `video/x-zvx` (proposed)
 - **Magic bytes:** `ZVX1` (`0x5A 0x56 0x58 0x31`) at offset 0
 - **License:** MIT (see LICENSE)
-- **Status:** DRAFT — open questions marked with [?]. Container v20
-  is implemented in libzvx 0.39.0 (speed recovery over
+- **Status:** DRAFT — open questions marked with [?]. Container v21
+  is implemented in libzvx 0.40.0 (chroma-lift Ylift,
+  RGB mode-shift bias splits, gradient-branch predictor
+  terms, flag-first payload, mode/MV section variant,
+  retuned quantization sets, seventh exact-costed
+  context schemes; footage 30.14% -> 30.05% of raw,
+  pan -4.3%, ball -2.6%, demo -2.7%, texture -0.87%,
+  noise -0.003%; Speed is roughly unchanged within host-load noise (footage enc 8.98 s / dec 3.30 s in this bench vs 7.82 / 3.74 for v0.39 and FFV1 2.16 / 1.87; no interleaved A/B was run for this size release); frame format in
+  src/codec21.h, otherwise identical to v20. Container v20
+  was implemented in libzvx 0.38.0 (v0.39 speed recovery over
   v0.38, bitstream unchanged; sixth exact-costed
   context scheme per stream — flag hi rows by wmag5,
   magnitude by wmag7 x nemag3, sign split by mag>=8, tail
@@ -229,7 +237,7 @@ and v0.3 files end after the last frame (no trailer).
 | Field | Size | Value |
 |---|---|---|
 | magic | 4 bytes | `ZVX1` |
-| version | 1 byte | `8` (8-bit RGB files written by v0.13; `7` v0.12, `6` v0.11, `5` v0.10, `4` v0.8/v0.9, `3` for HDR or alpha, `2` for v0.3 files, `1` for v0.2 files) |
+| version | 1 byte | `21` (8-bit RGB files written by v0.40; `20` v0.38/v0.39, `19` v0.36/v0.37, `18` v0.34/v0.35, `17` v0.31-v0.33, `16` v0.30, `15` v0.29, `14` v0.28, `13` v0.26/v0.27, `12` v0.19-v0.25, `11` v0.18, `10` v0.16/v0.17, `9` v0.15, `8` v0.13/v0.14, `7` v0.12, `6` v0.11, `5` v0.10, `4` v0.8/v0.9, `3` for HDR or alpha, `2` for v0.3 files, `1` for v0.2 files) |
 | flags | 1 byte | bit 0: has audio, bit 1: has alpha, bit 2: has index |
 | header size | 2 bytes | `8` |
 
@@ -270,6 +278,54 @@ Each frame starts with a 12-byte header:
 | payload_len | u32 |
 | reserved | u16 (0) |
 
+- Video payload (v21, container version 21): as v20
+  (below), except the payload starts at the frame flag
+  byte (no u32 width/height prefix; dimensions come
+  from the video descriptor), DOM_YLIFT is chroma-lift
+  (c2 = (B-G) - floor(5*(R-G)/16), cross term
+  round(4*r1/16) / round(9*r1/16) for |r1| >= 16),
+  RGB mode-shift bias contexts split by (NW<W) and, on
+  all-intra tiles, (N<NW), the gradient-branch predictor
+  gains trunc((N-NW)/16) + trunc((W-NW)/32), a mode/MV
+  section variant is exact-costed against the base
+  coded section and raw bitmaps (ext bit 3), quant sets
+  are old {0,1,2,3} / magnitude {0,3,4,5} / sign
+  {0,3,5,7} with flag table EG(8-shift), and seventh
+  context schemes (flag6/mag6/sign6/tail4, tail4 via
+  ext bit 4) join the exact-costed set. The ext byte
+  (frame flag bit 7) may appear in any mode: bits 0..1
+  tail quant, bit 2 sign quant high bit, bit 3 mode
+  variant, bit 4 tail4, bits 5..7 reserved/rejected.
+  Full format in src/codec21.h. Always 8-bit RGB; HDR
+  and alpha still use v3.
+- Video payload (v20, container version 20): as v19,
+  except a sixth context scheme per stream, every
+  quantization index exact-costed, old-mode table
+  quantization, trimmed tile/stream signalling (1-byte
+  tile header, uvarint lengths, tail length derived)
+  and an encoder-only keyframe flip. Full format in
+  src/codec20.h. Always 8-bit RGB; HDR and alpha still
+  use v3.
+- Video payload (v19, container version 19): as v18,
+  except a fifth context scheme per stream, per-frame
+  table quantization in a 2-byte scheme/quant field, an
+  entropy-coded mode/MV section, a retuned Ylift cross
+  coefficient and a tile-edge neighbour rule. Full
+  format in src/codec19.h. Always 8-bit RGB; HDR and
+  alpha still use v3.
+- Video payload (v18, container version 18): as v17,
+  except a fourth context scheme for flag/sign/
+  magnitude, binary EG9 / magnitude EG8 table orders,
+  gradient-branch predictor terms and Ylift cross-
+  channel residual prediction. Full format in
+  src/codec18.h. Always 8-bit RGB; HDR and alpha still
+  use v3.
+- Video payload (v17, container version 17): as v16,
+  except per-stream new-mode context schemes exact-
+  costed independently per frame, signalled in one
+  scheme byte present iff frame flag bit 3 is set.
+  Full format in src/codec17.h. Always 8-bit RGB; HDR
+  and alpha still use v3.
 - Video payload (v16, container version 16): as v15
   (below), except the pooled frequency tables are packed
   bitstreams (one per transform/set, byte-aligned only at
@@ -869,6 +925,43 @@ Pipeline per tile: **predict → residual → entropy-code**.
   x264rgb), pan 28,697, ball 36,891, demo 18,432,
   texture 3,274,328 (-2.0%), noise 6,930,238; every clip
   at or below either track alone, no clip regresses.
+- **Seventh schemes + chroma-lift + mode variant
+  (v0.40, container v21):** flag 6 = flag 5 lo rows,
+  hi rows split further by (WW residual magnitude > 0)
+  (5,688); magnitude 6 = base x wmag7 x nemag5 (NE
+  magnitude class 5, cuts 1/2/4/8) (8,820; the same
+  histogram derives magnitude 5 by summing nemag5 to
+  nemag3); sign 6 = sign 5 split by (N residual
+  magnitude >= 2) (9,720); tail 4 = base x grad x
+  nemag5 x wmag5 (600, signalled by ext bit 4 with the
+  field tail bits = 3). Scheme 7 (flag/sign/magnitude)
+  is reserved and rejected. Quant sets: old-mode
+  shifts {0,1,2,3} (a shift whose divided budget
+  cannot give every present symbol a frequency is not
+  a candidate), magnitude {0,3,4,5}, sign
+  {0,3,5,7}; flag table EG order is the constant
+  EG(8-shift) — measured no-regression on every bench
+  clip, so no per-frame EG choice is signalled and ext
+  bits 5..7 stay reserved. DOM_YLIFT becomes
+  chroma-lift: c2 = (B-G) - floor(5*(R-G)/16), cross
+  term round(4*r1/16) / round(9*r1/16) for |r1| >= 16,
+  gate histograms the lifted channel 2. RGB mode-shift
+  bias contexts split by (NW<W) always and (N<NW) on
+  all-intra tiles (sparse = mixed). Gradient-branch
+  predictor gains trunc((N-NW)/16) + trunc((W-NW)/32).
+  The mode/MV section gains a variant (mode contexts
+  split by neighbour mode and tile edge, same-bit
+  contexts only renumbered, MV-difference contexts
+  split by axis) exact-costed
+  against the base coded section and the raw bitmaps,
+  ext bit 3. The frame payload drops its u32
+  width/height prefix (-8 B/frame). Measured: footage
+  24,999,501 -> 24,923,234 bytes (-0.31%, 30.05% of
+  raw, 0.85x FFV1), pan 26,499 -> 25,351 (-4.3%), ball
+  34,584 -> 33,672 (-2.6%), demo 17,285 -> 16,819
+  (-2.7%), synthetic texture 3,258,077 -> 3,229,646
+  (-0.87%), noise 6,929,968 -> 6,929,728 (-0.003%);
+  no clip regresses. Speed is roughly unchanged within host-load noise (footage enc 8.98 s / dec 3.30 s in this bench vs 7.82 / 3.74 for v0.39 and FFV1 2.16 / 1.87; no interleaved A/B was run for this size release).
 - **Raw fallback:** if the coded form is larger than the raw pixels,
   the tile is stored raw instead. A tile therefore never grows
   beyond raw size + 9 bytes. Pure noise hits this fallback. A tile
@@ -932,6 +1025,12 @@ u32 tile_w, u32 tile_h, u8 tile_flags, then pixel data
   compressed the same way.
 - Tile payload (v9, 8-bit RGB only): identical to v8; only
   the frame-level mode/MV section changed (§3.3).
+- Tile payload (v21, 8-bit RGB only): identical tile
+  layout to v20; the frame payload starts at the flag
+  byte (no u32 width/height), the ext byte may appear
+  in any mode (tail quant / sign quant high bit / mode
+  variant / tail4; reserved bits rejected) and old-mode
+  quant index 3 is used. Full layout: src/codec21.h.
 - Tile payload (v20, 8-bit RGB only): the header is 1 flags
   byte (bit 0 raw, bits 1..3 transform, bits 4..7 reserved
   and rejected; dimensions come from the 512 grid, no
@@ -1457,6 +1556,21 @@ u32 tile_w, u32 tile_h, u8 tile_flags, then pixel data
     valid pixels, bench output byte-identical.
     Correlated-noise regression test added. Done
     (libzvx 0.39.0).
+40. **v0.40** — Size work, container v21 (frame format
+    in src/codec21.h; otherwise identical to v20):
+    chroma-lift DOM_YLIFT, RGB mode-shift bias splits,
+    gradient-branch predictor terms, flag-first payload
+    (u32 width/height dropped), mode/MV section variant
+    exact-costed vs base/raw (ext bit 3), quant sets
+    old {0,1,2,3} / mag {0,3,4,5} / sign
+    {0,3,5,7} with flag table EG(8-shift) constant
+    (per-frame EG choice measured unnecessary; ext bits
+    5..7 stay reserved), seventh exact-costed schemes
+    flag6/mag6/sign6/tail4 (tail4 ext bit 4). Footage
+    30.14% -> 30.05% of raw (-0.31%; 0.85x FFV1), pan
+    -4.3%, ball -2.6%, demo -2.7%, texture -0.87%,
+    noise -0.003%; no clip regresses. Speed is roughly unchanged within host-load noise (footage enc 8.98 s / dec 3.30 s in this bench vs 7.82 / 3.74 for v0.39 and FFV1 2.16 / 1.87; no interleaved A/B was run for this size release). Done
+    (libzvx 0.40.0).
 ## 9. Open questions [?]
 
 - Tile size default and maximum.

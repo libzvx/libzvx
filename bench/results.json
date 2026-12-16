@@ -8,54 +8,54 @@
       "raw_sha256": "8d48d6637fd41f55880e5a9bd1b50d9bd6f988951914301c0802af26597b1892",
       "codecs": {
         "zvx": {
-          "size_bytes": 34584,
-          "pct_of_raw": 0.25017361111111114,
+          "size_bytes": 33672,
+          "pct_of_raw": 0.24357638888888888,
           "encode_s": [
-            1.081844175000242,
-            1.0018487550000827,
-            1.0223524780003572
+            1.1944545440001093,
+            1.2341928200003167,
+            1.279513692999899
           ],
-          "encode_s_median": 1.0223524780003572,
+          "encode_s_median": 1.2341928200003167,
           "decode_s": [
-            0.1797059079999599,
-            0.20739172300000064,
-            0.25358260099983454
+            0.19386331099940435,
+            0.18299861699961184,
+            0.18888217699986853
           ],
-          "decode_s_median": 0.20739172300000064,
+          "decode_s_median": 0.18888217699986853,
           "bit_exact": true
         },
         "ffv1": {
           "size_bytes": 2091069,
           "pct_of_raw": 15.1263671875,
           "encode_s": [
-            0.24849911900037114,
-            0.2902160400003595,
-            0.3625918900002034
+            0.2521161220001886,
+            0.27842334199976904,
+            0.2974563349998789
           ],
-          "encode_s_median": 0.2902160400003595,
+          "encode_s_median": 0.27842334199976904,
           "decode_s": [
-            0.25794479000023784,
-            1.9865821640000831,
-            0.3002832740003214
+            0.22722893399986788,
+            0.27745778299959056,
+            0.30261234199952014
           ],
-          "decode_s_median": 0.3002832740003214,
+          "decode_s_median": 0.27745778299959056,
           "bit_exact": true
         },
         "x264rgb": {
           "size_bytes": 143747,
           "pct_of_raw": 1.0398365162037038,
           "encode_s": [
-            0.12152115399976537,
-            0.16279318600027182,
-            0.1265397879997181
+            0.12140343099963502,
+            0.15077919499981363,
+            0.11904202699952293
           ],
-          "encode_s_median": 0.1265397879997181,
+          "encode_s_median": 0.12140343099963502,
           "decode_s": [
-            0.1626073769998584,
-            0.13038987799973256,
-            0.136438619999808
+            0.11198112100009894,
+            0.10003154799960612,
+            0.09859134699945571
           ],
-          "decode_s_median": 0.136438619999808,
+          "decode_s_median": 0.10003154799960612,
           "bit_exact": true
         }
       }
@@ -68,54 +68,54 @@
       "raw_sha256": "27eb8eb06dab4e306037543bc2ba0a60a8673fe5f649a637d2d2b3ff6189438d",
       "codecs": {
         "zvx": {
-          "size_bytes": 26499,
-          "pct_of_raw": 0.03194806134259259,
+          "size_bytes": 25351,
+          "pct_of_raw": 0.0305639949845679,
           "encode_s": [
-            2.224679066000135,
-            2.187357052999687,
-            2.015880690999893
+            2.333163581000008,
+            2.212723276000361,
+            2.2679362139997465
           ],
-          "encode_s_median": 2.187357052999687,
+          "encode_s_median": 2.2679362139997465,
           "decode_s": [
-            1.2000168409999787,
-            0.9166243549998399,
-            0.8707219910002095
+            0.7796941910000896,
+            0.8260979899996528,
+            0.863137645000279
           ],
-          "decode_s_median": 0.9166243549998399,
+          "decode_s_median": 0.8260979899996528,
           "bit_exact": true
         },
         "ffv1": {
           "size_bytes": 6300313,
           "pct_of_raw": 7.595863474151234,
           "encode_s": [
-            1.2007124540000405,
-            0.9920548009999948,
-            0.871820168999875
+            1.1533761379996577,
+            1.1923783590000312,
+            0.9808874430000287
           ],
-          "encode_s_median": 0.9920548009999948,
+          "encode_s_median": 1.1533761379996577,
           "decode_s": [
-            0.9054952569999841,
-            0.9004612990001988,
-            0.9210791330001484
+            0.7149137449996488,
+            0.7908338589995765,
+            0.7670671020005102
           ],
-          "decode_s_median": 0.9054952569999841,
+          "decode_s_median": 0.7670671020005102,
           "bit_exact": true
         },
         "x264rgb": {
           "size_bytes": 3793024,
           "pct_of_raw": 4.572993827160494,
           "encode_s": [
-            3.437567731999934,
-            1.8204393389996767,
-            1.8066322499998932
+            1.543124275000082,
+            1.7136236850001296,
+            1.6647296490000372
           ],
-          "encode_s_median": 1.8204393389996767,
+          "encode_s_median": 1.6647296490000372,
           "decode_s": [
-            0.828448003000176,
-            0.8461383829999249,
-            1.5146211149999544
+            0.724630636999791,
+            0.8026563409994196,
+            0.7784334389998548
           ],
-          "decode_s_median": 0.8461383829999249,
+          "decode_s_median": 0.7784334389998548,
           "bit_exact": true
         }
       }
@@ -128,54 +128,54 @@
       "raw_sha256": "dba915f95a57abdb438d876d3d23d5dc01489820d6e87df3d97134dc382a38e2",
       "codecs": {
         "zvx": {
-          "size_bytes": 6929968,
-          "pct_of_raw": 100.2599537037037,
+          "size_bytes": 6929728,
+          "pct_of_raw": 100.25648148148149,
           "encode_s": [
-            0.6715185200000633,
-            0.6646193020001192,
-            0.8129968759999429
+            0.8815680030002113,
+            0.8145662440001615,
+            0.8632422820001011
           ],
-          "encode_s_median": 0.6715185200000633,
+          "encode_s_median": 0.8632422820001011,
           "decode_s": [
-            0.03816992600013691,
-            0.03472819799981153,
-            0.04511509300027683
+            0.060523788999489625,
+            0.01517459200022131,
+            0.014938487999643257
           ],
-          "decode_s_median": 0.03816992600013691,
+          "decode_s_median": 0.01517459200022131,
           "bit_exact": true
         },
         "ffv1": {
           "size_bytes": 7669607,
           "pct_of_raw": 110.9607494212963,
           "encode_s": [
-            0.25683778800021173,
-            0.3018345529999351,
-            0.3038730929997655
+            0.2851842480004052,
+            0.3921099019999019,
+            0.3086016209999798
           ],
-          "encode_s_median": 0.3018345529999351,
+          "encode_s_median": 0.3086016209999798,
           "decode_s": [
-            0.3375506940001287,
-            0.27469089200030794,
-            0.3027744740002163
+            0.2968894840005305,
+            0.292665594999562,
+            0.2353362809999453
           ],
-          "decode_s_median": 0.3027744740002163,
+          "decode_s_median": 0.292665594999562,
           "bit_exact": true
         },
         "x264rgb": {
           "size_bytes": 6931772,
           "pct_of_raw": 100.28605324074074,
           "encode_s": [
-            0.2557714780000424,
-            0.2167861670000093,
-            0.28178239800035954
+            0.23060158499993122,
+            0.2184940050001387,
+            0.291032985000129
           ],
-          "encode_s_median": 0.2557714780000424,
+          "encode_s_median": 0.23060158499993122,
           "decode_s": [
-            0.08739879499989911,
-            0.08761412699959692,
-            0.08965486099987174
+            0.10235716800070804,
+            0.09336996099955286,
+            0.0899296380002852
           ],
-          "decode_s_median": 0.08761412699959692,
+          "decode_s_median": 0.09336996099955286,
           "bit_exact": true
         }
       }
@@ -188,54 +188,54 @@
       "raw_sha256": "dc04ebf1aaf253927bd13d9211f64bb2778144c722bc35d4bcbe5373573a9112",
       "codecs": {
         "zvx": {
-          "size_bytes": 24999501,
-          "pct_of_raw": 30.140216290509258,
+          "size_bytes": 24923234,
+          "pct_of_raw": 30.04826630015432,
           "encode_s": [
-            7.861207191000176,
-            7.823396125000272,
-            7.305080912999983
+            8.807062476000283,
+            9.105326772999433,
+            8.981389410000702
           ],
-          "encode_s_median": 7.823396125000272,
+          "encode_s_median": 8.981389410000702,
           "decode_s": [
-            3.5898899769999844,
-            3.737269752999964,
-            3.8817661600000974
+            3.325885104000008,
+            3.299695181000061,
+            3.287272517999554
           ],
-          "decode_s_median": 3.737269752999964,
+          "decode_s_median": 3.299695181000061,
           "bit_exact": true
         },
         "ffv1": {
           "size_bytes": 29220607,
           "pct_of_raw": 35.229319782021605,
           "encode_s": [
-            2.185587435999878,
-            2.1864548389999072,
-            2.085058939999726
+            2.1630877269999473,
+            1.9323925819999204,
+            2.214825209999617
           ],
-          "encode_s_median": 2.185587435999878,
+          "encode_s_median": 2.1630877269999473,
           "decode_s": [
-            2.2604505499998595,
-            2.249038036999991,
-            2.164870332999726
+            1.8703203000004578,
+            1.8265318069998102,
+            1.8929923440000493
           ],
-          "decode_s_median": 2.249038036999991,
+          "decode_s_median": 1.8703203000004578,
           "bit_exact": true
         },
         "x264rgb": {
           "size_bytes": 46938162,
           "pct_of_raw": 56.59018373842593,
           "encode_s": [
-            10.697633101000065,
-            10.749695443000292,
-            10.864266652999959
+            10.76451907200044,
+            10.583437642000717,
+            10.717221351999797
           ],
-          "encode_s_median": 10.749695443000292,
+          "encode_s_median": 10.717221351999797,
           "decode_s": [
-            6.612070484999549,
-            6.858009331000176,
-            6.725299278999955
+            6.330646616000195,
+            6.431208329000583,
+            6.448594450999735
           ],
-          "decode_s_median": 6.725299278999955,
+          "decode_s_median": 6.431208329000583,
           "bit_exact": true
         }
       },
@@ -244,5 +244,5 @@
       "note": "ParkJoy, first 30 frames, decoded to RGB24"
     }
   },
-  "reading": "Measured on this VM, on ball ZVX is 0.02x the size of FFV1 (0.3% vs 15.1% of raw); on pan ZVX is 0.00x the size of FFV1 (0.0% vs 7.6% of raw); on noise ZVX is 0.90x the size of FFV1 (100.3% vs 111.0% of raw); on footage ZVX is 0.86x the size of FFV1 (30.1% vs 35.2% of raw). Against lossless x264rgb, on ball ZVX is 0.24x the size of lossless x264rgb; on pan ZVX is 0.01x the size of lossless x264rgb; on noise ZVX is 1.00x the size of lossless x264rgb; on footage ZVX is 0.53x the size of lossless x264rgb. On pure noise ZVX stores essentially the raw frame (raw fallback, as designed \u2014 incompressible data cannot be compressed losslessly), so it neither wins nor loses there; FFV1 behaves the same way. ZVX's win on smooth synthetic content comes from its inter prediction and rANS coding, but these are clean synthetic clips \u2014 real camera footage with sensor noise and fine texture compresses worse for every codec here. On real camera footage (ParkJoy, first 30 frames at 1280x720) ZVX is 0.86x the size of FFV1 (30.1% vs 35.2% of raw), so the synthetic-clip gap does not fully survive sensor noise and fine texture \u2014 that is the honest number to quote."
+  "reading": "Measured on this VM, on ball ZVX is 0.02x the size of FFV1 (0.2% vs 15.1% of raw); on pan ZVX is 0.00x the size of FFV1 (0.0% vs 7.6% of raw); on noise ZVX is 0.90x the size of FFV1 (100.3% vs 111.0% of raw); on footage ZVX is 0.85x the size of FFV1 (30.0% vs 35.2% of raw). Against lossless x264rgb, on ball ZVX is 0.23x the size of lossless x264rgb; on pan ZVX is 0.01x the size of lossless x264rgb; on noise ZVX is 1.00x the size of lossless x264rgb; on footage ZVX is 0.53x the size of lossless x264rgb. On pure noise ZVX stores essentially the raw frame (raw fallback, as designed \u2014 incompressible data cannot be compressed losslessly), so it neither wins nor loses there; FFV1 behaves the same way. ZVX's win on smooth synthetic content comes from its inter prediction and rANS coding, but these are clean synthetic clips \u2014 real camera footage with sensor noise and fine texture compresses worse for every codec here. On real camera footage (ParkJoy, first 30 frames at 1280x720) ZVX is 0.85x the size of FFV1 (30.0% vs 35.2% of raw), so the synthetic-clip gap does not fully survive sensor noise and fine texture \u2014 that is the honest number to quote."
 }

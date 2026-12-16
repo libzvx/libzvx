@@ -318,12 +318,12 @@ int main(int argc, char **argv)
             /* v0.38 keyframe flip: a requested predicted
              * frame with (near-)all-intra decisions may be
              * coded as a keyframe. Mark the index (and the
-             * stats) from the coded frame flag byte (8-bit
-             * RGB payload: u32 w, u32 h, u8 flags, bit 0 =
+             * stats) from the coded frame flag byte (v21
+             * 8-bit RGB payload: u8 flags first, bit 0 =
              * predicted) so seeking can start at flipped
              * frames. HDR/alpha (v3 codec) never flips. */
-            if (bit_depth == 8 && !has_alpha && out_len > 8)
-                is_key = (coded[8] & 0x01) == 0;
+            if (bit_depth == 8 && !has_alpha && out_len > 0)
+                is_key = (coded[0] & 0x01) == 0;
             {
                 long off = ftell(out);
                 if (off < 0) {

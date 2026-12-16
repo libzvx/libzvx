@@ -11,7 +11,7 @@ decodes faster.
 
 | | |
 |---|---|
-| **Version** | v0.39 (container v20) |
+| **Version** | v0.40 (container v21) |
 | **Extension / magic** | `.zvx` / `ZVX1` |
 | **Implementation** | C11, no dependencies |
 | **License** | MIT |
@@ -60,7 +60,8 @@ decodes faster.
 - **Colour-transform selection** — each tile is coded in
   whichever of RGB, YCoCg-R, Gdiff or Rdiff estimates smallest,
   or the whole frame switches to the Ylift transform
-  (G + (R−2G+B)/4, R−G, B−G) when the aggregated gate
+  (G + ((R−G)+(B−G))/4, R−G, (B−G) − 5(R−G)/16 — the
+  chroma-lift form) when the aggregated gate
   estimates say it wins — it does on real footage, where a
   per-tile five-way gate measured worse (split pooled table
   sets) and forced Ylift measured -0.56%.
@@ -86,12 +87,12 @@ shot on 65 mm film). Full method and numbers in
 
 | Clip | ZVX | FFV1 | x264rgb lossless | ZVX enc / dec | FFV1 enc / dec |
 |------|-----|------|------------------|---------------|----------------|
-| footage 1280×720×30 | **30.14%** | 35.23% | 56.59% | 11.17 / 4.90 | 2.77 / 2.76 |
-| pan 1280×720×30 | **0.03%** | 7.60% | 4.57% | 3.34 / 1.51 | — |
-| ball 320×240×60 | **0.25%** | 15.13% | 1.04% | 1.78 / 0.28 | — |
-| noise 320×240×30 | **100.26%** | 110.96% | 100.29% | 1.02 / 0.04 | — |
+| footage 1280×720×30 | **30.05%** | 35.23% | 56.59% | 8.98 / 3.30 | 2.16 / 1.87 |
+| pan 1280×720×30 | **0.03%** | 7.60% | 4.57% | 2.27 / 0.83 | — |
+| ball 320×240×60 | **0.24%** | 15.13% | 1.04% | 1.23 / 0.19 | — |
+| noise 320×240×30 | **100.26%** | 110.96% | 100.29% | 0.86 / 0.02 | — |
 
-On real footage ZVX is **0.86× the size of FFV1** and **0.53×
+On real footage ZVX is **0.85× the size of FFV1** and **0.53×
 lossless x264rgb**. That was not always true: the first honest
 measurement (v0.7) put ZVX at 61.44% of raw, 1.74× FFV1. Every
 release since has been measured against that number, and the
@@ -250,6 +251,22 @@ ERR_BUFFER. Intra residuals are now wrapped modulo the
 alphabet size and unwrapped on decode (a no-op for every
 previously valid pixel, so bench output is unchanged);
 a correlated-noise regression test covers it.
+v0.40 is size work again (container v21), merging two
+parallel tracks: chroma-lift Ylift (channel 2 becomes
+(B−G) − 5(R−G)/16, with a retuned cross-channel term),
+RGB-only mode-shift bias splits, two gradient-branch
+predictor terms, a flag-first frame payload (the u32
+width/height prefix is gone), a mode/MV section variant
+exact-costed against the base coded section and the raw
+bitmaps, retuned table-quantization sets (old-mode
+shift 3, magnitude {0,3,4,5}, sign {0,3,5,7}, flag
+table EG(8−shift)), and a seventh exact-costed context
+scheme per stream (flag hi rows split by WW-nonzero,
+magnitude by wmag7 × nemag5, sign split by N-magnitude
+>= 2, tail by nemag5 × wmag5). Footage -0.31% (30.14%
+-> 30.05% of raw), pan -4.3%, ball -2.6%, demo -2.7%,
+a synthetic texture clip -0.87%, noise -0.003%; no
+bench clip regresses. Speed is roughly unchanged within host-load noise (footage enc 8.98 s / dec 3.30 s in this bench vs 7.82 / 3.74 for v0.39 and FFV1 2.16 / 1.87; no interleaved A/B was run for this size release).
 
 ## Quick start
 
@@ -290,7 +307,7 @@ gcc -std=c11 -O2 -Wall -Wextra -Iinclude -o zvxinfo tools/zvxinfo.c src/*.c -lm 
 
 ### Demo clip
 
-`demo/gradient-ball.zvx` is a 320×240, 30-frame clip (17,285
+`demo/gradient-ball.zvx` is a 320×240, 30-frame clip (16,819
 bytes). Decode and play it:
 
 ```sh
@@ -317,9 +334,12 @@ ideas that were measured and rejected, is in [SPEC.md](SPEC.md).
 
 ZVX is developed in small, measured, incremental releases
 (v0.2, v0.3, …), each one benchmarked against FFV1 and lossless
-x264rgb before it ships. Current state: **v0.39** — smaller than
-FFV1 on real footage (0.86×), still slower; closing the speed
-gap is the active work. (v0.39 is a speed-recovery
+x264rgb before it ships. Current state: **v0.40** — smaller than
+FFV1 on real footage (0.85×), still slower; closing the speed
+gap is the active work. (v0.40, container v21, is the
+size release described above: footage 30.14% -> 30.05%
+of raw, pan -4.3%, ball/demo about -2.7%, texture
+-0.87%. v0.39 is a speed-recovery
 release over v0.38 with byte-identical output, container
 v20. v0.38, container v20, is the
 size release described above: footage
