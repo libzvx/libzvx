@@ -11,7 +11,7 @@ decodes faster.
 
 | | |
 |---|---|
-| **Version** | v0.40 (container v21) |
+| **Version** | v0.41 (container v21) |
 | **Extension / magic** | `.zvx` / `ZVX1` |
 | **Implementation** | C11, no dependencies |
 | **License** | MIT |
@@ -251,6 +251,26 @@ ERR_BUFFER. Intra residuals are now wrapped modulo the
 alphabet size and unwrapped on decode (a no-op for every
 previously valid pixel, so bench output is unchanged);
 a correlated-noise regression test covers it.
+v0.41 is a speed-recovery release over v0.40 with
+byte-identical output (container stays v21), merging two
+parallel tracks. Encode: magnitude and sign scheme
+histograms are stored as single union histograms (the
+seventh schemes derived from them) on frames of at
+least 262,144 pixels, binary table costing uses
+Exp-Golomb length tables, and phase-B context
+derivation gets fused fast paths for schemes 5/6.
+Decode: the AVX2 specialised Ylift loops drop RGB-only
+aux bits, reuse gradient diffs for activity, compile
+with BMI2 and dispatch on AVX2+BMI2 (scalar specialised
+fallback otherwise), and rANS renorm is an if-if
+instead of a loop (at most two bytes by construction).
+Merged interleaved A/B vs v0.40, median of 5 CPU:
+footage decode -2.6% single-thread / -2.8% default;
+encode is neutral within host-load noise on footage
+(pan/noise/demo measured 1-7% faster in the encode
+track's own A/B, ball ~1-2% slower); sizes
+byte-identical on every clip (footage still 30.05% of
+raw, 0.85x FFV1, 0.53x x264rgb).
 v0.40 is size work again (container v21), merging two
 parallel tracks: chroma-lift Ylift (channel 2 becomes
 (B−G) − 5(R−G)/16, with a retuned cross-channel term),
@@ -334,9 +354,11 @@ ideas that were measured and rejected, is in [SPEC.md](SPEC.md).
 
 ZVX is developed in small, measured, incremental releases
 (v0.2, v0.3, …), each one benchmarked against FFV1 and lossless
-x264rgb before it ships. Current state: **v0.40** — smaller than
+x264rgb before it ships. Current state: **v0.41** — smaller than
 FFV1 on real footage (0.85×), still slower; closing the speed
-gap is the active work. (v0.40, container v21, is the
+gap is the active work. (v0.41 is a speed-recovery
+release over v0.40 with byte-identical output, container
+v21. v0.40, container v21, is the
 size release described above: footage 30.14% -> 30.05%
 of raw, pan -4.3%, ball/demo about -2.7%, texture
 -0.87%. v0.39 is a speed-recovery

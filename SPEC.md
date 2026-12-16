@@ -1,6 +1,6 @@
 # ZVX — Zero-loss Video eXtended
 
-## Specification v0.40 (DRAFT)
+## Specification v0.41 (DRAFT)
 
 - **Format name:** ZVX — *Zero-loss Video eXtended*
 - **File extension:** `.zvx`
@@ -8,7 +8,9 @@
 - **Magic bytes:** `ZVX1` (`0x5A 0x56 0x58 0x31`) at offset 0
 - **License:** MIT (see LICENSE)
 - **Status:** DRAFT — open questions marked with [?]. Container v21
-  is implemented in libzvx 0.40.0 (chroma-lift Ylift,
+  is implemented in libzvx 0.40.0 (v0.41 is a
+  speed-recovery release over v0.40, bitstream
+  unchanged; chroma-lift Ylift,
   RGB mode-shift bias splits, gradient-branch predictor
   terms, flag-first payload, mode/MV section variant,
   retuned quantization sets, seventh exact-costed
@@ -1571,6 +1573,22 @@ u32 tile_w, u32 tile_h, u8 tile_flags, then pixel data
     -4.3%, ball -2.6%, demo -2.7%, texture -0.87%,
     noise -0.003%; no clip regresses. Speed is roughly unchanged within host-load noise (footage enc 8.98 s / dec 3.30 s in this bench vs 7.82 / 3.74 for v0.39 and FFV1 2.16 / 1.87; no interleaved A/B was run for this size release). Done
     (libzvx 0.40.0).
+41. **v0.41** — Speed recovery, bitstream unchanged
+    (container stays v21, output byte-identical to
+    v0.40 on every bench clip at any thread count).
+    Encode: magnitude/sign union histograms with
+    derived seventh schemes (frames >= 262,144 px;
+    smaller frames keep the v0.40 layout), EG-length
+    tables for binary table costing, fused phase-B
+    context fast paths for schemes 5/6. Decode: AVX2
+    specialised Ylift loop trims, BMI2 compilation
+    with AVX2+BMI2 dispatch (scalar specialised
+    fallback), if-if rANS renorm. Merged interleaved
+    A/B vs v0.40, median of 5 CPU: footage decode
+    -2.6% single-thread / -2.8% default; encode
+    neutral within noise on footage; sizes unchanged
+    (footage 30.05% of raw, 0.85x FFV1, 0.53x
+    x264rgb). Done (libzvx 0.41.0).
 ## 9. Open questions [?]
 
 - Tile size default and maximum.

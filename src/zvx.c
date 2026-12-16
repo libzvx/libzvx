@@ -1,4 +1,6 @@
-/* zvx.c - libzvx implementation (v0.40: container v21 --
+/* zvx.c - libzvx implementation (v0.41: speed recovery
+ * over v0.40, bitstream unchanged, container v21;
+ * v0.40: container v21 --
  * chroma-lift Ylift, RGB mode-shift bias splits,
  * gradient-branch predictor terms, a mode/MV section
  * variant, retuned quantization sets, seventh
