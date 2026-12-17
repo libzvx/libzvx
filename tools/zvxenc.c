@@ -82,6 +82,7 @@ int main(int argc, char **argv)
     size_t frames, i;
     size_t total_out = 0;
     size_t keyframes = 0, predicted = 0, key_bytes = 0, pred_bytes = 0;
+    zvx_container_state cstate;
     zvx_chapter *chapters = NULL;
     size_t nchapters = 0, chapters_cap = 0;
     zvx_index_entry *index_entries = NULL;
@@ -245,6 +246,7 @@ int main(int argc, char **argv)
         fprintf(stderr, "zvxenc: cannot write %s\n", out_path);
         goto done;
     }
+    zvx_container_state_init(&cstate, zvx_container_version_for(&vi));
     r = zvx_write_header(out, &vi, audio_path != NULL ? &ai : NULL);
     if (r != ZVX_OK) {
         fprintf(stderr, "zvxenc: cannot write header\n");
@@ -338,14 +340,15 @@ int main(int argc, char **argv)
                 index_entries[nindex].keyframe = is_key ? 1 : 0;
                 nindex++;
             }
-            r = zvx_write_frame_header(out, 'V', (uint32_t)i,
-                                       (uint32_t)out_len);
+            r = zvx_write_frame_header_ex(out, &cstate, 'V',
+                                          (uint32_t)i,
+                                          (uint32_t)out_len);
             if (r != ZVX_OK ||
                 fwrite(coded, 1, out_len, out) != out_len) {
                 fprintf(stderr, "zvxenc: cannot write frame %zu\n", i);
                 goto done;
             }
-            total_out += 12 + out_len;
+            total_out += out_len; /* header bytes counted at end */
             if (is_key) {
                 keyframes++;
                 key_bytes += out_len;
@@ -367,20 +370,24 @@ int main(int argc, char **argv)
         index_entries[nindex].type = 'A';
         index_entries[nindex].keyframe = 0;
         nindex++;
-        r = zvx_write_frame_header(out, 'A', 0, (uint32_t)pcm_len);
+        r = zvx_write_frame_header_ex(out, &cstate, 'A', 0,
+                                      (uint32_t)pcm_len);
         if (r != ZVX_OK ||
             fwrite(pcm, 1, pcm_len, out) != pcm_len) {
             fprintf(stderr, "zvxenc: cannot write audio frame\n");
             goto done;
         }
-        total_out += 12 + pcm_len;
+        total_out += pcm_len;
     }
 
-    if (zvx_write_index(out, index_entries, nindex, chapters,
-                        nchapters) != 0) {
+    r = zvx_write_index_ex(out, index_entries, nindex, chapters,
+                           nchapters, cstate.version);
+    if (r < 0) {
         fprintf(stderr, "zvxenc: cannot write index\n");
         goto done;
     }
+    if (r == 1)
+        printf("index: legacy form (entries not compactable)\n");
     {
         long end = ftell(out);
         if (end >= 0)

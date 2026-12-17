@@ -11,16 +11,19 @@ extern "C" {
 #endif
 
 #define ZVX_VERSION_MAJOR 0
-#define ZVX_VERSION_MINOR 43
+#define ZVX_VERSION_MINOR 44
 #define ZVX_VERSION_PATCH 0
 
 /* Magic bytes at the start of every .zvx file: "ZVX1" */
 #define ZVX_MAGIC "ZVX1"
 #define ZVX_MAGIC_LEN 4
 
-/* Container version written in the file header (v22 for 8-bit
- * RGB, v3 when the stream needs HDR or alpha). */
-#define ZVX_CONTAINER_VERSION 22
+/* Container version written in the file header (v23 for 8-bit
+ * RGB, v3 when the stream needs HDR or alpha). v23 keeps the
+ * v22 frame payload codec byte-for-byte; only the container
+ * framing is compact (tag + uvarint frame headers with implicit
+ * frame numbers, delta-coded index). */
+#define ZVX_CONTAINER_VERSION 23
 
 /* Error codes (0 = ok, negative = error). */
 #define ZVX_OK 0
@@ -78,11 +81,12 @@ typedef struct {
 typedef struct zvx_encoder zvx_encoder;
 typedef struct zvx_decoder zvx_decoder;
 
-/* Library version as "0.43.0". */
+/* Library version as "0.44.0". */
 const char *zvx_version_string(void);
 
-/* --- Encoder (v0.43: container v22 -- speed
- * recovery over v0.42, bitstream unchanged; v0.42:
+/* --- Encoder (container v23 framing over the v0.43
+ * container v22 payload codec -- speed
+ * recovery over v0.42, payload bitstream unchanged; v0.42:
  * eighth
  * exact-costed context schemes, old-mode quant shifts
  * 4-5 + EG-order choice, new-mode EG-order choice and
@@ -129,7 +133,8 @@ size_t zvx_encode_frame_max_size(const zvx_video_info *video);
  * The first frame, or one encoded without a previous frame, is
  * automatically a keyframe. RGB only, 8/10/12/16-bit, with or
  * without alpha; YCbCr is still rejected. 8-bit RGB without
- * alpha uses the v22 codec (per-tile gate among RGB /
+ * alpha uses the v22 codec, framed as container v23
+ * (per-tile gate among RGB /
  * YCoCg-R / Gdiff / Rdiff, or per-frame forced Ylift
  * transform, + MED/gradient-branch prediction +
  * frame-pooled packed-bitstream frequency tables with a
@@ -146,8 +151,9 @@ int zvx_encode_keyframe(zvx_encoder *enc, const zvx_frame *frame,
 /* --- Decoder --- */
 zvx_decoder *zvx_decoder_create(void);
 void zvx_decoder_destroy(zvx_decoder *dec);
-/* Container version of the files this decoder reads: 22
- * (current, v0.42/v0.43 8-bit RGB), 21 (v0.40/v0.41 files),
+/* Container version of the files this decoder reads: 23
+ * (current 8-bit RGB; v22 payload codec, compact framing),
+ * 22 (v0.42/v0.43 8-bit RGB), 21 (v0.40/v0.41 files),
  * 20 (v0.38/v0.39 files),
  * 19 (v0.36/v0.37 files), 18 (v0.34/v0.35 files),
  * 17 (v0.31-v0.33 files),
@@ -161,7 +167,7 @@ void zvx_decoder_destroy(zvx_decoder *dec);
  * (v0.15 files), 8 (v0.13/v0.14 files), 7 (v0.12 files), 6
  * (v0.11 files), 5 (v0.10 files), 4 (v0.8/v0.9 files), 3
  * (v0.4+ HDR/alpha files), 2 (v0.3 files) or 1 (v0.2 files,
- * single-tile Rice format). Defaults to 22. */
+ * single-tile Rice format). Defaults to 23. */
 void zvx_decoder_set_container_version(zvx_decoder *dec, int version);
 /* Decode one coded frame payload into frame. frame must have width,
  * height and planes[0..2] allocated (stride = width samples);
@@ -173,24 +179,68 @@ int zvx_decode_frame(zvx_decoder *dec, const uint8_t *data, size_t len,
 /* Check the 4 magic bytes. Returns ZVX_OK or ZVX_ERR_BAD_MAGIC. */
 int zvx_check_magic(const uint8_t *data, size_t len);
 
-/* --- Container I/O (see SPEC.md §3) --- */
+/* --- Container I/O (see SPEC.md section 3) --- */
+/* Container version zvx_write_header writes for this stream:
+ * 23 for 8-bit RGB without alpha, 3 for HDR or alpha. */
+int zvx_container_version_for(const zvx_video_info *video);
 /* Write the file header + stream descriptors. audio may be NULL. */
 int zvx_write_header(FILE *f, const zvx_video_info *video,
                      const zvx_audio_info *audio);
-/* Write one frame header. type is 'V' (video) or 'A' (audio). */
+
+/* Sequential container state for frame headers. Container v23
+ * frame headers are compact -- one tag byte ('V'/'A', or the
+ * lowercase 'v'/'a' when an explicit frame number follows),
+ * then a uvarint payload length -- and the frame number is
+ * implicit: video and audio frames each count up from 0 in
+ * file order, so interleaved audio keeps its own numbering.
+ * A frame whose number is not the next implicit one (a gap, a
+ * restart) is written with the lowercase tag and an explicit
+ * uvarint frame number, so any numbering stays representable.
+ * The state tracks the next implicit number per type; after a
+ * seek, set the counters from the index entry landed on (video:
+ * that entry's frame_no; audio: one past the last audio entry
+ * before it, or 0) before reading further frames. For container
+ * versions <= 22 the _ex functions read/write the legacy
+ * 12-byte frame header and keep the counters in sync. */
+typedef struct {
+    int version;                 /* container version, 1..23 */
+    uint32_t next_video_frame_no;
+    uint32_t next_audio_frame_no;
+} zvx_container_state;
+
+void zvx_container_state_init(zvx_container_state *state, int version);
+/* Write one frame header for the state's container version.
+ * type is 'V' (video) or 'A' (audio). */
+int zvx_write_frame_header_ex(FILE *f, zvx_container_state *state,
+                              uint8_t type, uint32_t frame_no,
+                              uint32_t payload_len);
+/* Legacy 12-byte frame header (container <= 22 only). Returns
+ * ZVX_ERR_BAD_PARAM on a v23 file, and also when the container
+ * version cannot be determined from the stream (write-only or
+ * non-seekable, or no header written yet) — use
+ * zvx_write_frame_header_ex with an explicit state there. */
 int zvx_write_frame_header(FILE *f, uint8_t type, uint32_t frame_no,
                            uint32_t payload_len);
 /* Read the file header + stream descriptors. audio is filled only
  * when *has_audio comes back 1. *version reports the container
- * version (1..21). */
+ * version (1..23). */
 int zvx_read_header_ex(FILE *f, zvx_video_info *video,
                        zvx_audio_info *audio, int *has_audio,
                        int *version);
 /* Same as zvx_read_header_ex, without the version. */
 int zvx_read_header(FILE *f, zvx_video_info *video,
                     zvx_audio_info *audio, int *has_audio);
-/* Read one frame: type, frame number and a malloc'd payload the
- * caller must free. Returns ZVX_ERR_EOF at a clean end of file. */
+/* Read one frame for the state's container version: type, frame
+ * number and a malloc'd payload the caller must free. Returns
+ * ZVX_ERR_EOF at a clean end of file, ZVX_ERR_CORRUPT on a
+ * truncated or implausible frame header/payload. */
+int zvx_read_frame_ex(FILE *f, zvx_container_state *state,
+                      uint8_t *type, uint32_t *frame_no,
+                      uint8_t **payload, size_t *payload_len);
+/* Legacy frame reader (container <= 22 only). Returns
+ * ZVX_ERR_BAD_PARAM on a v23 file, and also when the container
+ * version cannot be determined (non-seekable stream); use
+ * zvx_read_frame_ex with the version from zvx_read_header_ex. */
 int zvx_read_frame(FILE *f, uint8_t *type, uint32_t *frame_no,
                    uint8_t **payload, size_t *payload_len);
 

@@ -1,23 +1,21 @@
 # ZVX — Zero-loss Video eXtended
 
-## Specification v0.43 (DRAFT)
+## Specification v0.44 (DRAFT)
 
 - **Format name:** ZVX — *Zero-loss Video eXtended*
 - **File extension:** `.zvx`
 - **MIME type:** `video/x-zvx` (proposed)
 - **Magic bytes:** `ZVX1` (`0x5A 0x56 0x58 0x31`) at offset 0
 - **License:** MIT (see LICENSE)
-- **Status:** DRAFT — open questions marked with [?]. Container v22
-  is implemented in libzvx 0.42.0 (v0.43 is a
-  speed-recovery release over v0.42, bitstream
-  unchanged; eighth exact-costed
-  context schemes, old-mode quant shifts 4-5 + EG-order
-  choice, new-mode EG-order choice and mode/MV variants
-  2a/2b via a second extension byte, gradient-branch
-  predictor retune split by domain, Ylift c2 coefficient
-  85/256, RGB branch-0/1 term, encoder-only mode-decision
-  calibration; footage 30.05% -> 30.02% of raw, pan
-  -1.9%, ball -2.4%, demo -2.3%, texture -0.82%, noise
+- **Status:** DRAFT — open questions marked with [?]. Container v23
+  is implemented in libzvx 0.44.0: compact frame headers
+  (1-byte tag + uvarint payload_len, implicit per-type frame
+  numbers with an explicit-number escape) and a compact
+  `ZVXJ` index (uvarint offset-deltas + flags byte) around
+  the unchanged v22 payload codec, plus byte-identical
+  encode speed work. Footage -726 bytes (30.02% of raw,
+  0.85x FFV1), pan -3.2%, ball/demo -4.8%, texture -294 B,
+  noise -726 B; payloads byte-identical to v0.43.
   -0.24%; frame format in src/codec22.h, otherwise
   identical to v21). Container v21
   was implemented in libzvx 0.40.0 (v0.41 is a
@@ -251,7 +249,7 @@ and v0.3 files end after the last frame (no trailer).
 | Field | Size | Value |
 |---|---|---|
 | magic | 4 bytes | `ZVX1` |
-| version | 1 byte | `21` (8-bit RGB files written by v0.40; `20` v0.38/v0.39, `19` v0.36/v0.37, `18` v0.34/v0.35, `17` v0.31-v0.33, `16` v0.30, `15` v0.29, `14` v0.28, `13` v0.26/v0.27, `12` v0.19-v0.25, `11` v0.18, `10` v0.16/v0.17, `9` v0.15, `8` v0.13/v0.14, `7` v0.12, `6` v0.11, `5` v0.10, `4` v0.8/v0.9, `3` for HDR or alpha, `2` for v0.3 files, `1` for v0.2 files) |
+| version | 1 byte | `23` (8-bit RGB files written by v0.44; `22` v0.42/v0.43, `21` v0.40/v0.41, `20` v0.38/v0.39, `19` v0.36/v0.37, `18` v0.34/v0.35, `17` v0.31-v0.33, `16` v0.30, `15` v0.29, `14` v0.28, `13` v0.26/v0.27, `12` v0.19-v0.25, `11` v0.18, `10` v0.16/v0.17, `9` v0.15, `8` v0.13/v0.14, `7` v0.12, `6` v0.11, `5` v0.10, `4` v0.8/v0.9, `3` for HDR or alpha, `2` for v0.3 files, `1` for v0.2 files) |
 | flags | 1 byte | bit 0: has audio, bit 1: has alpha, bit 2: has index |
 | header size | 2 bytes | `8` |
 
@@ -282,7 +280,19 @@ Audio descriptor (8 bytes, present only when the audio flag is set):
 
 ### 3.3 Frame data
 
-Each frame starts with a 12-byte header:
+In container v23 each frame starts with a compact header: a
+1-byte tag (`V`/`A` = video/audio with implicit frame number,
+lowercase `v`/`a` = an explicit uvarint frame_no follows),
+then a uvarint payload_len. Video and audio frame numbers
+count separately from 0 in file order; the explicit form is
+used only when the number is not the next implicit one.
+Uvarints are canonical unsigned LEB128 (minimal form, at
+most 5 bytes); non-canonical, overflowing or truncated
+encodings are corrupt, and payload_len keeps the 512 MiB
+cap. The v23 video payload is the v22 payload codec
+unchanged (below); HDR/alpha stay container v3.
+
+In containers <= v22 each frame starts with a 12-byte header:
 
 | Field | Size |
 |---|---|
@@ -442,13 +452,27 @@ Footer (16 bytes, the last bytes of the file):
 
 | Field | Size | Value |
 |---|---|---|
-| magic | 4 bytes | `ZVXI` |
+| magic | 4 bytes | `ZVXJ` (compact index, container v23) or `ZVXI` (legacy index; also the fallback inside a v23 file when entries cannot be delta-coded) |
 | index_offset | u32 | absolute file offset of the index |
 | index_count | u32 | number of index entries |
 | metadata_offset | u32 | absolute file offset of the metadata, or 0 when there are no chapters |
 
-Index (at index_offset): `u32 count`, then `count` entries of
-20 bytes each:
+Compact index (footer magic `ZVXJ`, container v23 only):
+`index_count` entries with no count field, each a uvarint
+offset-delta (first entry: absolute offset), a flags byte
+(bit 0 type, bit 1 keyframe, bit 2 explicit frame_no
+follows, bits 3..7 reserved/rejected) and a uvarint
+frame_no only when bit 2 is set. Frame numbers are
+otherwise implicit per type in entry order; payload_len is
+not stored — the reader reads it from the frame header at
+the entry offset and cross-checks tag/type, frame number,
+payload bounds inside the frame region, strictly increasing
+non-overlapping offsets, and that the entries exactly fill
+the index region. A compact index in a non-v23 file is
+corrupt.
+
+Legacy index (footer magic `ZVXI`): `u32 count`, then
+`count` entries of 20 bytes each:
 
 | Field | Size |
 |---|---|
@@ -461,7 +485,7 @@ Index (at index_offset): `u32 count`, then `count` entries of
 
 A player seeks by reading the footer, loading the index, finding
 the last video keyframe at or before the wanted frame, and decoding
-forward from there. A file without the `ZVXI` footer has no index
+forward from there. A file without a `ZVXJ`/`ZVXI` footer has no index
 (older files); that is not an error. Readers must validate the
 offsets and counts (index_count <= 10,000,000, every entry must
 point at a frame inside the file); anything implausible is corrupt.

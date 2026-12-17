@@ -6552,7 +6552,7 @@ static void test_v7_backward_compat(void)
 }
 
 /* Container round-trip: a 10-bit file is written as version 3, an
- * 8-bit file as version 14; both read back and decode. */
+ * 8-bit file as version 23; both read back and decode. */
 static void test_container_io(void)
 {
     const uint32_t w = 64, h = 48;
@@ -6657,7 +6657,8 @@ static void test_container_io(void)
     free(coded);
     zvx_encoder_destroy(enc);
 
-    /* 8-bit -> container v14. */
+    /* 8-bit -> container v23 (v22 payload codec, compact
+     * framing). */
     vi.bit_depth = 8;
     enc = zvx_encoder_create(&vi, NULL);
     max_coded = zvx_encode_frame_max_size(&vi);
@@ -6680,21 +6681,30 @@ static void test_container_io(void)
         goto out;
     }
     CHECK(zvx_write_header(f, &vi, NULL) == ZVX_OK,
-          "container io: v14 header written");
-    CHECK(zvx_write_frame_header(f, 'V', 0, (uint32_t)out_len) ==
-              ZVX_OK,
-          "container io: v14 frame header written");
+          "container io: v23 header written");
+    {
+        zvx_container_state ws;
+        zvx_container_state_init(&ws, 23);
+        CHECK(zvx_write_frame_header_ex(f, &ws, 'V', 0,
+                                        (uint32_t)out_len) == ZVX_OK,
+              "container io: v23 frame header written");
+    }
     CHECK(fwrite(coded, 1, out_len, f) == out_len,
           "container io: v14 payload written");
     rewind(f);
     rc = zvx_read_header_ex(f, &vi2, NULL, &has_audio, &version);
-    CHECK(rc == ZVX_OK && version == 22,
-          "container io: 8-bit file reads back as version 22");
-    rc = zvx_read_frame(f, &type, &frame_no, &payload, &payload_len);
-    CHECK(rc == ZVX_OK && type == 'V',
-          "container io: v14 frame read back");
+    CHECK(rc == ZVX_OK && version == 23,
+          "container io: 8-bit file reads back as version 23");
+    {
+        zvx_container_state rs;
+        zvx_container_state_init(&rs, version);
+        rc = zvx_read_frame_ex(f, &rs, &type, &frame_no, &payload,
+                               &payload_len);
+    }
+    CHECK(rc == ZVX_OK && type == 'V' && frame_no == 0,
+          "container io: v23 frame read back");
     dec = zvx_decoder_create();
-    zvx_decoder_set_container_version(dec, 22);
+    zvx_decoder_set_container_version(dec, 23);
     memset(&frame, 0, sizeof(frame));
     frame.width = w;
     frame.height = h;
@@ -6707,7 +6717,7 @@ static void test_container_io(void)
               memcmp(r, dr, n * sizeof(uint16_t)) == 0 &&
               memcmp(g, dg, n * sizeof(uint16_t)) == 0 &&
               memcmp(b, db, n * sizeof(uint16_t)) == 0,
-          "container io: v14 frame bit-exact");
+          "container io: v23 frame bit-exact");
     zvx_decoder_destroy(dec);
     free(payload);
     fclose(f);
@@ -6721,6 +6731,352 @@ out:
     free(dr);
     free(dg);
     free(db);
+}
+
+/* Container v23 framing: implicit/explicit frame numbers with
+ * interleaved audio, a hand-built legacy v22 file carrying the
+ * same payload, legacy-API rejection on v23, and corrupt v23
+ * headers. Payloads here are dummy bytes except where noted;
+ * the codec payload itself is unchanged from v22. */
+static FILE *v23_file_with_frame_bytes(const uint8_t *bytes, size_t len)
+{
+    zvx_video_info vi;
+    FILE *f = tmpfile();
+    if (f == NULL)
+        return NULL;
+    memset(&vi, 0, sizeof(vi));
+    vi.width = 64;
+    vi.height = 48;
+    vi.fps_num = 30;
+    vi.fps_den = 1;
+    vi.color = ZVX_COLOR_RGB;
+    vi.bit_depth = 8;
+    if (zvx_write_header(f, &vi, NULL) != ZVX_OK ||
+        (len > 0 && fwrite(bytes, 1, len, f) != len)) {
+        fclose(f);
+        return NULL;
+    }
+    rewind(f);
+    return f;
+}
+
+static void test_container_v23(void)
+{
+    zvx_video_info vi, vi2;
+    zvx_audio_info ai;
+    zvx_container_state ws, rs;
+    FILE *f;
+    int has_audio, version, rc, i;
+    /* Sequence: V0, A0, V1, A5 (explicit gap), V7 (explicit
+     * gap), V8 (implicit again). */
+    static const struct {
+        uint8_t type;
+        uint32_t frame_no;
+        const char *payload;
+    } seq[] = {
+        { 'V', 0, "video-zero" }, { 'A', 0, "audio-zero" },
+        { 'V', 1, "video-one" },  { 'A', 5, "audio-five" },
+        { 'V', 7, "video-seven" }, { 'V', 8, "video-eight" },
+    };
+
+    memset(&vi, 0, sizeof(vi));
+    vi.width = 64;
+    vi.height = 48;
+    vi.fps_num = 30;
+    vi.fps_den = 1;
+    vi.color = ZVX_COLOR_RGB;
+    vi.bit_depth = 8;
+    memset(&ai, 0, sizeof(ai));
+    ai.sample_rate = 8000;
+    ai.channels = 1;
+    ai.bits_per_sample = 16;
+    CHECK(zvx_container_version_for(&vi) == 23,
+          "v23: 8-bit RGB maps to container 23");
+    vi.bit_depth = 10;
+    CHECK(zvx_container_version_for(&vi) == 3,
+          "v23: HDR still maps to container 3");
+    vi.bit_depth = 8;
+    vi.has_alpha = 1;
+    CHECK(zvx_container_version_for(&vi) == 3,
+          "v23: alpha still maps to container 3");
+    vi.has_alpha = 0;
+
+    f = tmpfile();
+    CHECK(f != NULL, "v23: tmpfile");
+    if (f == NULL)
+        return;
+    CHECK(zvx_write_header(f, &vi, &ai) == ZVX_OK,
+          "v23: header with audio written");
+    zvx_container_state_init(&ws, 23);
+    for (i = 0; i < 6; i++) {
+        size_t plen = strlen(seq[i].payload);
+        rc = zvx_write_frame_header_ex(f, &ws, seq[i].type,
+                                       seq[i].frame_no,
+                                       (uint32_t)plen);
+        CHECK(rc == ZVX_OK &&
+                  fwrite(seq[i].payload, 1, plen, f) == plen,
+              "v23: interleaved frame written");
+    }
+    /* The legacy writer must refuse to corrupt a v23 file. */
+    CHECK(zvx_write_frame_header(f, 'V', 9, 0) == ZVX_ERR_BAD_PARAM,
+          "v23: legacy frame writer rejected");
+    /* ... and on a write-only stream, where it cannot peek the
+     * header to tell v23 from legacy (review fix). */
+    {
+        FILE *wf = fopen("zvx-v23-writeonly.tmp", "wb");
+        CHECK(wf != NULL, "v23: write-only tmp opened");
+        if (wf != NULL) {
+            CHECK(zvx_write_header(wf, &vi, NULL) == ZVX_OK,
+                  "v23: write-only header written");
+            CHECK(zvx_write_frame_header(wf, 'V', 0, 0) ==
+                      ZVX_ERR_BAD_PARAM,
+                  "v23: legacy writer rejected on write-only stream");
+            fclose(wf);
+            remove("zvx-v23-writeonly.tmp");
+        }
+    }
+    rewind(f);
+    rc = zvx_read_header_ex(f, &vi2, &ai, &has_audio, &version);
+    CHECK(rc == ZVX_OK && version == 23 && has_audio,
+          "v23: header reads back as version 23 with audio");
+    /* The legacy reader must refuse a v23 file too. */
+    {
+        uint8_t type;
+        uint32_t frame_no;
+        uint8_t *payload = NULL;
+        size_t payload_len = 0;
+        long pos = ftell(f);
+        CHECK(zvx_read_frame(f, &type, &frame_no, &payload,
+                             &payload_len) == ZVX_ERR_BAD_PARAM &&
+                  ftell(f) == pos,
+              "v23: legacy frame reader rejected, position kept");
+    }
+    zvx_container_state_init(&rs, version);
+    for (i = 0; i < 6; i++) {
+        uint8_t type;
+        uint32_t frame_no;
+        uint8_t *payload = NULL;
+        size_t payload_len = 0;
+        rc = zvx_read_frame_ex(f, &rs, &type, &frame_no, &payload,
+                               &payload_len);
+        CHECK(rc == ZVX_OK && type == seq[i].type &&
+                  frame_no == seq[i].frame_no &&
+                  payload_len == strlen(seq[i].payload) &&
+                  memcmp(payload, seq[i].payload, payload_len) == 0,
+              "v23: interleaved frame read back exact");
+        free(payload);
+    }
+    {
+        uint8_t type;
+        uint32_t frame_no;
+        uint8_t *payload = NULL;
+        size_t payload_len = 0;
+        CHECK(zvx_read_frame_ex(f, &rs, &type, &frame_no, &payload,
+                                &payload_len) == ZVX_ERR_EOF,
+              "v23: clean EOF after last frame");
+    }
+    fclose(f);
+
+    /* Corrupt v23 frame headers are rejected, never crash. */
+    {
+        static const struct {
+            const char *name;
+            uint8_t bytes[8];
+            size_t len;
+        } bad[] = {
+            { "bad tag", { 'X', 0x00 }, 2 },
+            { "non-canonical payload_len", { 'V', 0x80, 0x00 }, 3 },
+            { "overflowing payload_len",
+              { 'V', 0xff, 0xff, 0xff, 0xff, 0xff, 0x01 }, 7 },
+            { "truncated payload", { 'V', 0x0a, 'a', 'b', 'c' }, 5 },
+            { "truncated explicit frame_no", { 'v', 0x80 }, 2 },
+            { "non-canonical frame_no",
+              { 'v', 0x80, 0x00, 0x00 }, 4 },
+            /* payload_len = 512 MiB + 1, over the cap */
+            { "payload over cap",
+              { 'V', 0x81, 0x80, 0x80, 0x80, 0x02 }, 5 },
+        };
+        for (i = 0; i < 7; i++) {
+            uint8_t type;
+            uint32_t frame_no;
+            uint8_t *payload = NULL;
+            size_t payload_len = 0;
+            char name[80];
+            f = v23_file_with_frame_bytes(bad[i].bytes, bad[i].len);
+            snprintf(name, sizeof(name), "v23 corrupt: %s", bad[i].name);
+            if (f == NULL) {
+                CHECK(0, name);
+                continue;
+            }
+            rc = zvx_read_header_ex(f, &vi2, NULL, &has_audio,
+                                    &version);
+            zvx_container_state_init(&rs, 23);
+            rc = rc == ZVX_OK
+                     ? zvx_read_frame_ex(f, &rs, &type, &frame_no,
+                                         &payload, &payload_len)
+                     : rc;
+            CHECK(rc == ZVX_ERR_CORRUPT && payload == NULL, name);
+            free(payload);
+            fclose(f);
+        }
+    }
+
+    /* Corrupt v23 file headers: unknown version, reserved flag,
+     * reserved descriptor field, HDR depth in a v23 file. */
+    {
+        static const struct {
+            const char *name;
+            long offset;
+            int byte;
+        } patch[] = {
+            { "version 24", 4, 24 },
+            { "reserved flag bit", 5, 0x04 },
+            { "reserved descriptor byte", 28, 1 },
+            { "10-bit depth", 25, 10 },
+            { "alpha byte 2", 27, 2 },
+        };
+        for (i = 0; i < 5; i++) {
+            char name[80];
+            f = v23_file_with_frame_bytes(NULL, 0);
+            snprintf(name, sizeof(name), "v23 corrupt header: %s",
+                     patch[i].name);
+            if (f == NULL) {
+                CHECK(0, name);
+                continue;
+            }
+            if (fseek(f, patch[i].offset, SEEK_SET) != 0 ||
+                fputc(patch[i].byte, f) == EOF) {
+                CHECK(0, name);
+                fclose(f);
+                continue;
+            }
+            rewind(f);
+            rc = zvx_read_header_ex(f, &vi2, NULL, &has_audio,
+                                    &version);
+            CHECK(rc == ZVX_ERR_CORRUPT, name);
+            fclose(f);
+        }
+    }
+
+    /* The same encoded payload in a hand-built legacy v22 file
+     * and a v23 file: payloads byte-identical, both decode
+     * bit-exact (decoder versions 22 and 23). */
+    {
+        const uint32_t w = 64, h = 48;
+        size_t n = (size_t)w * h;
+        uint16_t *r = (uint16_t *)malloc(n * sizeof(uint16_t));
+        uint16_t *g = (uint16_t *)malloc(n * sizeof(uint16_t));
+        uint16_t *b = (uint16_t *)malloc(n * sizeof(uint16_t));
+        uint16_t *dr = (uint16_t *)malloc(n * sizeof(uint16_t));
+        uint16_t *dg = (uint16_t *)malloc(n * sizeof(uint16_t));
+        uint16_t *db = (uint16_t *)malloc(n * sizeof(uint16_t));
+        zvx_encoder *enc;
+        uint8_t *coded;
+        size_t out_len = 0;
+        int ver;
+        CHECK(r != NULL && g != NULL && b != NULL && dr != NULL &&
+                  dg != NULL && db != NULL,
+              "v23/v22 payload: setup");
+        if (r == NULL || g == NULL || b == NULL || dr == NULL ||
+            dg == NULL || db == NULL) {
+            free(r); free(g); free(b);
+            free(dr); free(dg); free(db);
+            return;
+        }
+        fill_gradient(r, g, b, w, h);
+        enc = zvx_encoder_create(&vi, NULL);
+        coded = (uint8_t *)malloc(zvx_encode_frame_max_size(&vi));
+        {
+            zvx_frame frame;
+            memset(&frame, 0, sizeof(frame));
+            frame.width = w;
+            frame.height = h;
+            frame.planes[0] = r;
+            frame.planes[1] = g;
+            frame.planes[2] = b;
+            frame.stride[0] = frame.stride[1] = frame.stride[2] = w;
+            rc = zvx_encode_frame(enc, &frame, coded,
+                                  zvx_encode_frame_max_size(&vi),
+                                  &out_len);
+        }
+        CHECK(rc == ZVX_OK && out_len > 0, "v23/v22 payload: encodes");
+        for (ver = 22; ver <= 23; ver++) {
+            uint8_t type;
+            uint32_t frame_no;
+            uint8_t *payload = NULL;
+            size_t payload_len = 0;
+            zvx_decoder *dec;
+            zvx_frame frame;
+            char name[80];
+            f = tmpfile();
+            if (f == NULL) {
+                CHECK(0, "v23/v22 payload: tmpfile");
+                continue;
+            }
+            zvx_write_header(f, &vi, NULL);
+            if (ver == 22) {
+                /* Downgrade the header to a legacy v22 file and
+                 * use the legacy frame writer. */
+                fseek(f, 4, SEEK_SET);
+                fputc(22, f);
+                fseek(f, 0, SEEK_END);
+                rc = zvx_write_frame_header(f, 'V', 0,
+                                            (uint32_t)out_len);
+            } else {
+                zvx_container_state_init(&ws, 23);
+                rc = zvx_write_frame_header_ex(f, &ws, 'V', 0,
+                                               (uint32_t)out_len);
+            }
+            snprintf(name, sizeof(name),
+                     "v%d file: frame header written", ver);
+            CHECK(rc == ZVX_OK &&
+                      fwrite(coded, 1, out_len, f) == out_len,
+                  name);
+            rewind(f);
+            rc = zvx_read_header_ex(f, &vi2, NULL, &has_audio,
+                                    &version);
+            snprintf(name, sizeof(name),
+                     "v%d file: header version", ver);
+            CHECK(rc == ZVX_OK && version == ver, name);
+            if (ver == 22) {
+                rc = zvx_read_frame(f, &type, &frame_no, &payload,
+                                    &payload_len);
+            } else {
+                zvx_container_state_init(&rs, 23);
+                rc = zvx_read_frame_ex(f, &rs, &type, &frame_no,
+                                       &payload, &payload_len);
+            }
+            snprintf(name, sizeof(name),
+                     "v%d file: payload byte-identical", ver);
+            CHECK(rc == ZVX_OK && payload_len == out_len &&
+                      memcmp(payload, coded, out_len) == 0,
+                  name);
+            dec = zvx_decoder_create();
+            zvx_decoder_set_container_version(dec, ver);
+            memset(&frame, 0, sizeof(frame));
+            frame.width = w;
+            frame.height = h;
+            frame.planes[0] = dr;
+            frame.planes[1] = dg;
+            frame.planes[2] = db;
+            frame.stride[0] = frame.stride[1] = frame.stride[2] = w;
+            rc = zvx_decode_frame(dec, payload, payload_len, &frame);
+            snprintf(name, sizeof(name),
+                     "v%d file: decode bit-exact", ver);
+            CHECK(rc == ZVX_OK &&
+                      memcmp(r, dr, n * sizeof(uint16_t)) == 0 &&
+                      memcmp(g, dg, n * sizeof(uint16_t)) == 0 &&
+                      memcmp(b, db, n * sizeof(uint16_t)) == 0,
+                  name);
+            zvx_decoder_destroy(dec);
+            free(payload);
+            fclose(f);
+        }
+        free(coded);
+        zvx_encoder_destroy(enc);
+        free(r); free(g); free(b);
+        free(dr); free(dg); free(db);
+    }
 }
 
 /* Correlated-noise regression (v0.39): channels derived
@@ -7377,6 +7733,7 @@ int main(void)
     test_v6_backward_compat();
     test_v7_backward_compat();
     test_container_io();
+    test_container_v23();
     test_hdr_sequence(10, 0);
     test_hdr_sequence(12, 0);
     test_hdr_sequence(16, 0);

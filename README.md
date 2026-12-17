@@ -11,7 +11,7 @@ decodes faster.
 
 | | |
 |---|---|
-| **Version** | v0.43 (container v22) |
+| **Version** | v0.44 (container v23) |
 | **Extension / magic** | `.zvx` / `ZVX1` |
 | **Implementation** | C11, no dependencies |
 | **License** | MIT |
@@ -254,6 +254,39 @@ ERR_BUFFER. Intra residuals are now wrapped modulo the
 alphabet size and unwrapped on decode (a no-op for every
 previously valid pixel, so bench output is unchanged);
 a correlated-noise regression test covers it.
+v0.44 is container work plus encode speed, merging two
+parallel tracks. Container v23 (8-bit RGB; HDR/alpha stay
+v3) compacts the framing around the unchanged v22 payload
+codec: a frame header is now a 1-byte tag (`V`/`A` implicit
+frame number, lowercase `v`/`a` with an explicit uvarint
+number for gaps/restarts; video and audio count separately)
+plus a uvarint payload length, and the index (`ZVXJ` footer)
+stores uvarint offset-deltas + a flags byte per entry, with
+payload length recovered from and cross-checked against the
+frame header (non-compactable entries fall back to a legacy
+`ZVXI` index inside the v23 file). Payload bytes are
+byte-identical to v0.43; only framing shrinks: footage
+-726 bytes (24,899,251, still 30.02% of raw, 0.85x FFV1,
+0.53x x264rgb), pan -785 (-3.2%), ball -1,565 (-4.8%),
+demo -785 (15,653 bytes, -4.8%), texture -294, noise -726;
+no clip regresses. Old containers v1-v22 still decode and
+seek bit-exact; corrupt v23 framing is rejected (canonical
+uvarints, bounds/type/frame-number cross-checks; 6,468-run
+fuzz, 0 crashes). API note: implicit frame numbers need
+state, so sequential I/O moves to `zvx_container_state` +
+the `_ex` frame/index functions; the legacy frame API keeps
+its exact behaviour on <= v22 files and returns
+`ZVX_ERR_BAD_PARAM` on v23 instead of misreading it.
+Encode also gets byte-identical speed work in codec22.c
+(exact-cost micro-optimisations, direct penta/pair
+prediction indexing): interleaved A/B vs v0.43, median of
+5 CPU, footage encode -0.9% single-thread / -1.7% default,
+noise -5.9%, texture -2.4%, ball -1.3%, demo -1.9%, pan
+neutral single-thread / -3.5% default; decode unchanged.
+A flag-union histogram bundle was measured and rejected
+(default-threads regression). Official bench median of 3,
+bit-exact: footage encode 9.39 s decode 3.39 s (FFV1
+2.11/1.92).
 v0.43 is a speed-recovery release over v0.42 with
 byte-identical output (container stays v22), merging two
 parallel tracks. Encode: exact scheme costing now costs
@@ -376,7 +409,7 @@ gcc -std=c11 -O2 -Wall -Wextra -Iinclude -o zvxinfo tools/zvxinfo.c src/*.c -lm 
 
 ### Demo clip
 
-`demo/gradient-ball.zvx` is a 320×240, 30-frame clip (16,438
+`demo/gradient-ball.zvx` is a 320×240, 30-frame clip (15,653
 bytes). Decode and play it:
 
 ```sh
@@ -403,9 +436,12 @@ ideas that were measured and rejected, is in [SPEC.md](SPEC.md).
 
 ZVX is developed in small, measured, incremental releases
 (v0.2, v0.3, …), each one benchmarked against FFV1 and lossless
-x264rgb before it ships. Current state: **v0.43** — smaller than
+x264rgb before it ships. Current state: **v0.44** — smaller than
 FFV1 on real footage (0.85×), still slower; closing the speed
-gap is the active work. (v0.43 is a speed-recovery
+gap is the active work. (v0.44, container v23, compacts
+frame headers + index around the unchanged v22 payload
+codec (footage -726 bytes, demo -4.8%) and adds
+byte-identical encode speed work. v0.43 is a speed-recovery
 release over v0.42 with byte-identical output, container
 v22: footage encode -6.1% and decode -9.0% CPU
 single-thread in merged interleaved A/B. v0.42, container v22, is the

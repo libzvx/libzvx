@@ -535,7 +535,7 @@ static inline int wmag3_from7(int w7)
 static inline int mag3_of_sym(uint32_t sym)
 {
     /* magnitude (sym+1)/2: 0 -> 0, 1..2 -> 1, >=3 -> 2 */
-    return sym == 0 ? 0 : sym <= 4 ? 1 : 2;
+    return (int)((sym != 0) + (sym > 4));
 }
 static inline int sign3_of_sym(uint32_t sym)
 {
@@ -545,9 +545,12 @@ static inline int sign3_of_sym(uint32_t sym)
  * (the v19 tail-2 N-residual feature). */
 static inline int mag5_of_sym(uint32_t sym)
 {
-    uint32_t mag = (sym + 1u) >> 1;
-    return (int)((mag > 0) + (mag > 1) + (mag > 3) +
-                 (mag > 7));
+    /* Saturates at magnitude 8 (symbol 15), like
+     * wmag7_of_sym: table values are the threshold-sum
+     * formula's for every symbol. */
+    static const int8_t m[16] = { 0, 1, 1, 2, 2, 2, 2, 3,
+                                  3, 3, 3, 3, 3, 3, 3, 4 };
+    return m[sym < 15 ? sym : 15];
 }
 static inline int mag3_from5(int m5)
 {
@@ -3257,9 +3260,10 @@ static ZVX_ALWAYS_INLINE uint32_t block_sad(const uint8_t *cur, const uint8_t *r
                           uint32_t w, uint32_t h,
                           uint32_t x0, uint32_t x1,
                           uint32_t y0, uint32_t y1, int dx, int dy,
-                          uint32_t limit)
+                          uint32_t limit, int use_avx2)
 {
     uint32_t x, y, sad = 0;
+    (void)use_avx2;
 
     /* Fast path: the whole reference window is in-frame, so the
      * per-sample clamps are dead. Both paths load each pixel's
@@ -3279,7 +3283,7 @@ static ZVX_ALWAYS_INLINE uint32_t block_sad(const uint8_t *cur, const uint8_t *r
             __m128i acc = _mm_setzero_si128();
             int group = 0;
 #if ZVX_HAVE_AVX2_RT
-            if (zvx_cpu_avx2())
+            if (use_avx2)
                 return block_sad_avx2(cur, ref, w, x0, y0, y1,
                                       dx, dy, limit);
 #endif
@@ -3345,9 +3349,10 @@ static ZVX_ALWAYS_INLINE uint32_t block_sad_hp(const uint8_t *cur, const uint8_t
                              uint32_t w, uint32_t h,
                              uint32_t x0, uint32_t x1,
                              uint32_t y0, uint32_t y1, int mx, int my,
-                             uint32_t limit)
+                             uint32_t limit, int use_avx2)
 {
     uint32_t x, y, sad = 0;
+    (void)use_avx2;
     int ix = mx >> 1, iy = my >> 1;
     int fx = mx & 1, fy = my & 1;
 
@@ -3367,7 +3372,7 @@ static ZVX_ALWAYS_INLINE uint32_t block_sad_hp(const uint8_t *cur, const uint8_t
             __m128i acc = _mm_setzero_si128();
             int group = 0;
 #if ZVX_HAVE_AVX2_RT
-            if (zvx_cpu_avx2())
+            if (use_avx2)
                 return block_sad_hp_avx2(cur, ref, w, x0, y0, y1,
                                          ix, iy, fx, fy, limit);
 #endif
@@ -4731,8 +4736,12 @@ static ZVX_ALWAYS_INLINE uint32_t motion_search(const uint8_t *cur, const uint8_
     uint32_t x0 = bx * BLOCK_SIZE, y0 = by * BLOCK_SIZE;
     uint32_t x1 = x0 + BLOCK_SIZE < w ? x0 + BLOCK_SIZE : w;
     uint32_t y1 = y0 + BLOCK_SIZE < h ? y0 + BLOCK_SIZE : h;
+    /* AVX2 dispatch checked once per search instead of
+     * per candidate (the thread-local cached check was
+     * paid ~43 times per block on footage). */
+    int use_avx2 = zvx_cpu_avx2();
     uint32_t best = block_sad(cur, ref, w, h, x0, x1, y0, y1,
-                              0, 0, UINT32_MAX);
+                              0, 0, UINT32_MAX, use_avx2);
     /* Candidates already evaluated (v0.14): the diamond walk
      * revisits positions after the centre moves. Skipping a
      * repeat cannot change the outcome — best only decreases,
@@ -4774,7 +4783,8 @@ static ZVX_ALWAYS_INLINE uint32_t motion_search(const uint8_t *cur, const uint8_
         for (si = 0; si < 8; si++) {
             uint32_t s2 = block_sad(cur, ref, w, h, x0, x1,
                                     y0, y1, seeds[si][0],
-                                    seeds[si][1], best);
+                                    seeds[si][1], best,
+                                    use_avx2);
             if (s2 < best) {
                 best = s2;
                 dx = seeds[si][0];
@@ -4798,7 +4808,7 @@ static ZVX_ALWAYS_INLINE uint32_t motion_search(const uint8_t *cur, const uint8_
                 continue;
             visited_stamp[ndy + MV_RANGE][ndx + MV_RANGE] = gen;
             s = block_sad(cur, ref, w, h, x0, x1, y0, y1, ndx, ndy,
-                          best);
+                          best, use_avx2);
             if (s < best) {
                 best = s;
                 dx = ndx;
@@ -4821,7 +4831,7 @@ static ZVX_ALWAYS_INLINE uint32_t motion_search(const uint8_t *cur, const uint8_
             my < -(MV_RANGE * 2 + 1) || my > MV_RANGE * 2 + 1)
             continue;
         s = block_sad_hp(cur, ref, w, h, x0, x1, y0, y1, mx, my,
-                         best);
+                         best, use_avx2);
         if (s < best) {
             best = s;
             *out_mx = mx;
@@ -5209,8 +5219,8 @@ static _Thread_local uint8_t enc_cursign3[TILE_SIZE * 3];
         uint8_t *prevprevsign3 = enc_prevprevsign3;                            \
         uint8_t *prevsign3 = enc_prevsign3;                                    \
         uint8_t *cursign3 = enc_cursign3;                                      \
-        int pair_pred[12], pair_k[12], pair_ctxbase[12];                       \
-        int pair_ctxstep[12], pair_auxbase[12];                                \
+        int pair_pred[16], pair_k[16], pair_ctxbase[16];                       \
+        int pair_ctxstep[16], pair_auxbase[16];                                \
         int have_pair = 0, pair_pos = 0;                                       \
         int use_avx2 = zvx_cpu_avx2();                                         \
         (void)pair_pred; (void)pair_k; (void)pair_ctxbase;                     \
@@ -5454,98 +5464,97 @@ static _Thread_local uint8_t enc_cursign3[TILE_SIZE * 3];
                     }                                                          \
                     pc0++;                                                     \
                 } else {                                                       \
-                    int pred3[3], k3[3];                                       \
-                    int ctxbase3[3], ctxstep3[3], auxbase3[3];                 \
-                    if (have_pair) {                                           \
-                        int pc_;                                               \
-                        for (pc_ = 0; pc_ < 3; pc_++) {                        \
-                            pred3[pc_] = pair_pred[pair_pos + pc_];            \
-                            k3[pc_] = pair_k[pair_pos + pc_];                  \
-                            ctxbase3[pc_] =                                    \
-                                pair_ctxbase[pair_pos + pc_];                  \
-                            ctxstep3[pc_] =                                    \
-                                pair_ctxstep[pair_pos + pc_];                  \
-                            auxbase3[pc_] =                                    \
-                                pair_auxbase[pair_pos + pc_];                  \
-                        }                                                      \
-                        pair_pos += 3;                                         \
-                        have_pair--;                                           \
-                    } else if (use_avx2 && !IS_RGB && row_interior &&          \
-                               lx >= 2 && lx + 5 < tw &&                       \
-                               (MODE == 1 || lx + 4 < run_end)) {               \
-                        int pp15[16], pk15[16], pc15[16];                      \
-                        int ps15[16], pa15[16];                                \
-                        int pc_;                                               \
-                        intra_pred3_i16_avx2_penta(                        \
-                            tp, (size_t)tw * 3, pp15, pk15,                \
-                            pc15, ps15, pa15);                             \
-                        for (pc_ = 0; pc_ < 3; pc_++) {                        \
-                            pred3[pc_] = pp15[pc_];                            \
-                            k3[pc_] = pk15[pc_];                               \
-                            ctxbase3[pc_] = pc15[pc_];                         \
-                            ctxstep3[pc_] = ps15[pc_];                         \
-                            auxbase3[pc_] = pa15[pc_];                         \
-                        }                                                      \
-                        for (pc_ = 0; pc_ < 12; pc_++) {                       \
-                            pair_pred[pc_] = pp15[pc_ + 3];                    \
-                            pair_k[pc_] = pk15[pc_ + 3];                       \
-                            pair_ctxbase[pc_] = pc15[pc_ + 3];                 \
-                            pair_ctxstep[pc_] = ps15[pc_ + 3];                 \
-                            pair_auxbase[pc_] = pa15[pc_ + 3];                 \
-                        }                                                      \
-                        pair_pos = 0;                                          \
-                        have_pair = 4;                                         \
-                    } else if (ZVX_PAIR_PRED && row_interior &&                \
-                               lx >= 2 && lx + 2 < tw &&                       \
-                               (MODE == 1 || lx + 1 < run_end) &&               \
-                               (!IS_RGB || y + 1 < h)) {                       \
-                        int pp6[6], pk6[6], pc6[6], ps6[6], pa6[6];           \
-                        int pc_;                                               \
-                        if (IS_RGB)                                            \
-                            intra_pred3_u8_sse_pair(                           \
-                                cp, (size_t)w * 3, b01, pp6, pk6,              \
-                                pc6, ps6, pa6);                                \
-                        else                                                   \
-                            intra_pred3_i16_sse_pair(                          \
-                                tp, (size_t)tw * 3, pp6, pk6, pc6,             \
-                                ps6, pa6);                                     \
-                        for (pc_ = 0; pc_ < 3; pc_++) {                        \
-                            pred3[pc_] = pp6[pc_];                             \
-                            k3[pc_] = pk6[pc_];                                \
-                            ctxbase3[pc_] = pc6[pc_];                          \
-                            ctxstep3[pc_] = ps6[pc_];                          \
-                            auxbase3[pc_] = pa6[pc_];                          \
-                            pair_pred[pc_] = pp6[pc_ + 3];                     \
-                            pair_k[pc_] = pk6[pc_ + 3];                        \
-                            pair_ctxbase[pc_] = pc6[pc_ + 3];                  \
-                            pair_ctxstep[pc_] = ps6[pc_ + 3];                  \
-                            pair_auxbase[pc_] = pa6[pc_ + 3];                  \
-                        }                                                      \
-                        pair_pos = 0;                                          \
-                        have_pair = 1;                                         \
-                    } else if (row_interior && lx >= 2 && lx + 1 < tw) {       \
-                        if (IS_RGB)                                            \
-                            intra_pred3_u8(cp, (size_t)w * 3, 1,               \
-                                           y + 1 < h, b01, pred3, k3,          \
-                                           ctxbase3, ctxstep3,                 \
-                                           auxbase3);                          \
-                        else                                                   \
-                            intra_pred3_i16(tp, (size_t)tw * 3,                \
-                                            1, pred3, k3,                      \
-                                            ctxbase3, ctxstep3,                \
-                                            auxbase3);                         \
-                    } else {                                                   \
-                        int nb[7][3];                                          \
-                        if (IS_RGB)                                            \
-                            intra_neighbors3(rgb, w, x, y, lx,                 \
-                                             ly, tw, th, nb,                   \
-                                             edge_variant);                    \
-                        else                                                   \
-                            intra_neighbors3_t(tcur, lx, ly, tw,               \
-                                               th, nb, edge_variant);          \
-                        intra_pred3(nb, 1, IS_RGB, b01, pred3, k3,             \
-                                    ctxbase3, ctxstep3, auxbase3);             \
-                    }                                                          \
+                    int loc_pred[3], loc_k[3];                       \
+                    int loc_ctxbase[3], loc_ctxstep[3];              \
+                    int loc_auxbase[3];                              \
+                    const int *pred3, *k3;                           \
+                    const int *ctxbase3, *ctxstep3, *auxbase3;       \
+                    /* Penta/pair prediction writes straight      \
+                     * into the pair buffers and the channel     \
+                     * loop indexes them at pair_pos: the        \
+                     * former per-pixel copy of 15 ints into     \
+                     * pred3/k3/... locals (plus the 60-int      \
+                     * staging copy on penta pixels) is gone.    \
+                     * Same values at the same offsets. */       \
+                    if (have_pair) {                                 \
+                        pred3 = pair_pred + pair_pos;                \
+                        k3 = pair_k + pair_pos;                      \
+                        ctxbase3 = pair_ctxbase + pair_pos;          \
+                        ctxstep3 = pair_ctxstep + pair_pos;          \
+                        auxbase3 = pair_auxbase + pair_pos;          \
+                        pair_pos += 3;                               \
+                        have_pair--;                                 \
+                    } else if (use_avx2 && !IS_RGB && row_interior && \
+                               lx >= 2 && lx + 5 < tw &&             \
+                               (MODE == 1 || lx + 4 < run_end)) {    \
+                        intra_pred3_i16_avx2_penta(                  \
+                            tp, (size_t)tw * 3, pair_pred, pair_k,   \
+                            pair_ctxbase, pair_ctxstep,              \
+                            pair_auxbase);                           \
+                        pred3 = pair_pred;                           \
+                        k3 = pair_k;                                 \
+                        ctxbase3 = pair_ctxbase;                     \
+                        ctxstep3 = pair_ctxstep;                     \
+                        auxbase3 = pair_auxbase;                     \
+                        pair_pos = 3;                                \
+                        have_pair = 4;                               \
+                    } else if (ZVX_PAIR_PRED && row_interior &&      \
+                               lx >= 2 && lx + 2 < tw &&             \
+                               (MODE == 1 || lx + 1 < run_end) &&    \
+                               (!IS_RGB || y + 1 < h)) {             \
+                        if (IS_RGB)                                  \
+                            intra_pred3_u8_sse_pair(                 \
+                                cp, (size_t)w * 3, b01, pair_pred,   \
+                                pair_k, pair_ctxbase,                \
+                                pair_ctxstep, pair_auxbase);         \
+                        else                                         \
+                            intra_pred3_i16_sse_pair(                \
+                                tp, (size_t)tw * 3, pair_pred,       \
+                                pair_k, pair_ctxbase,                \
+                                pair_ctxstep, pair_auxbase);         \
+                        pred3 = pair_pred;                           \
+                        k3 = pair_k;                                 \
+                        ctxbase3 = pair_ctxbase;                     \
+                        ctxstep3 = pair_ctxstep;                     \
+                        auxbase3 = pair_auxbase;                     \
+                        pair_pos = 3;                                \
+                        have_pair = 1;                               \
+                    } else if (row_interior && lx >= 2 && lx + 1 < tw) { \
+                        if (IS_RGB)                                  \
+                            intra_pred3_u8(cp, (size_t)w * 3, 1,    \
+                                           y + 1 < h, b01, loc_pred, \
+                                           loc_k, loc_ctxbase,       \
+                                           loc_ctxstep,              \
+                                           loc_auxbase);             \
+                        else                                         \
+                            intra_pred3_i16(tp, (size_t)tw * 3,     \
+                                            1, loc_pred, loc_k,      \
+                                            loc_ctxbase,             \
+                                            loc_ctxstep,             \
+                                            loc_auxbase);            \
+                        pred3 = loc_pred;                            \
+                        k3 = loc_k;                                  \
+                        ctxbase3 = loc_ctxbase;                      \
+                        ctxstep3 = loc_ctxstep;                      \
+                        auxbase3 = loc_auxbase;                      \
+                    } else {                                         \
+                        int nb[7][3];                                \
+                        if (IS_RGB)                                  \
+                            intra_neighbors3(rgb, w, x, y, lx,       \
+                                             ly, tw, th, nb,         \
+                                             edge_variant);          \
+                        else                                         \
+                            intra_neighbors3_t(tcur, lx, ly, tw,    \
+                                               th, nb, edge_variant); \
+                        intra_pred3(nb, 1, IS_RGB, b01, loc_pred,    \
+                                    loc_k, loc_ctxbase,              \
+                                    loc_ctxstep, loc_auxbase);       \
+                        pred3 = loc_pred;                            \
+                        k3 = loc_k;                                  \
+                        ctxbase3 = loc_ctxbase;                      \
+                        ctxstep3 = loc_ctxstep;                      \
+                        auxbase3 = loc_auxbase;                      \
+                    }                                                \
                     { int xprev_r = 0;                                         \
                     for (ch = 0; ch < 3; ch++) {                               \
                         int r0 = cur3[ch] - pred3[ch];                         \
@@ -5853,11 +5862,35 @@ static void tile_residuals(const uint8_t *rgb, const uint8_t *ref,
  * the integer total are identical to the scalar scan.
  * Small rows (binary/magnitude contexts) keep the scalar
  * loop. */
+/* cost_dbits[qs][f] = cost_bits[f << qs] -
+ * cost_bits[(f + 1) << qs] for f >= 1 with
+ * (f + 1) << qs <= 4096, built in tables_init. The
+ * freq-opt gain/loss marginals read one difference
+ * instead of two cost_bits entries and a subtraction;
+ * values are exactly the differences the marginal
+ * formulas computed. exact_cost_counts is only ever
+ * called with bits == cost_bits. */
+static int32_t cost_dbits[8][4097];
+
 static int present_scan(const uint32_t *cc, int nsyms,
                         uint16_t *present, uint64_t *total_out)
 {
     int npresent = 0, s2 = 0;
     uint64_t total = 0;
+    if (nsyms == 9) {
+        /* Magnitude rows: unrolled branchless scan, same
+         * present order and total. */
+        int j;
+        for (j = 0; j < 9; j++) {
+            uint32_t v = cc[j];
+            present[npresent] = (uint16_t)j;
+            npresent += v != 0;
+            total += v;
+        }
+        if (total_out != NULL)
+            *total_out = total;
+        return npresent;
+    }
 #if defined(__SSE2__)
     if (nsyms >= 32) {
         __m128i zero = _mm_setzero_si128();
@@ -6198,14 +6231,26 @@ static uint64_t exact_cost_counts(const uint32_t *counts, int nctx,
                  * freqs clamped to >= 1, sum adjusted to
                  * 4096 (decrement the largest > 1, ties to
                  * the lowest index; increment the largest). */
-                uint64_t inv =
-                    UINT64_MAX / (uint32_t)total;
-                int f0 = (int)div_recip(
-                    (uint64_t)c0 * (uint64_t)psize + total / 2,
-                    (uint32_t)total, inv);
-                int f1 = (int)div_recip(
-                    (uint64_t)c1 * (uint64_t)psize + total / 2,
-                    (uint32_t)total, inv);
+                /* One division for both rounded splits:
+                 * with A = c1 * psize + total / 2,
+                 * f1 = A / total and the c0 numerator is
+                 * total * (psize + 1) - A, so
+                 * f0 = psize + 1 - f1 - ((A % total != 0) ||
+                 * (total & 1)): the c0 numerator is
+                 * total * (psize + 1) - A - (total & 1),
+                 * since both rounded splits add total / 2
+                 * (floor). Identical quotients to the two
+                 * div_recip evaluations this replaces
+                 * (review-caught: without the odd-total term
+                 * f0 was one too large when A % total == 0,
+                 * changing the written row on exact cost
+                 * ties). */
+                uint64_t a1 = (uint64_t)c1 * (uint64_t)psize +
+                              total / 2;
+                int f1 = (int)(a1 / total);
+                int f0 = psize + 1 - f1 -
+                         (int)((a1 % total != 0) ||
+                               (total & 1u));
                 fstar = f1;
                 int sum;
                 if (f0 < 1)
@@ -6320,9 +6365,14 @@ static uint64_t exact_cost_counts(const uint32_t *counts, int nctx,
              * entries of the stack row are ever read, so
              * the zeroing memset is skipped (sampled and
              * EG re-costing paths). */
-            if (freq_out != NULL)
-                memset(frow, 0,
-                       (size_t)nsyms * sizeof(uint16_t));
+            if (freq_out != NULL) {
+                if (nsyms == 9) {
+                    static const uint16_t z9[9] = { 0 };
+                    memcpy(frow, z9, sizeof(z9));
+                } else
+                    memset(frow, 0,
+                           (size_t)nsyms * sizeof(uint16_t));
+            }
             table_tot += (uint64_t)(set_kind == TSET_BINARY
                                         ? 2
                                         : 1) *
@@ -6341,9 +6391,14 @@ static uint64_t exact_cost_counts(const uint32_t *counts, int nctx,
              * machinery. */
             size_t table1;
             s = present[0];
-            if (freq_out != NULL)
-                memset(frow, 0,
-                       (size_t)nsyms * sizeof(uint16_t));
+            if (freq_out != NULL) {
+                if (nsyms == 9) {
+                    static const uint16_t z9[9] = { 0 };
+                    memcpy(frow, z9, sizeof(z9));
+                } else
+                    memset(frow, 0,
+                           (size_t)nsyms * sizeof(uint16_t));
+            }
             frow[s] = 4096;
             if (set_kind == TSET_MAG)
                 table1 = 1 + 8;
@@ -6359,8 +6414,14 @@ static uint64_t exact_cost_counts(const uint32_t *counts, int nctx,
         }
         /* Normalized row + qent_norm in one present pass
          * (see the function header). */
-        if (freq_out != NULL)
-            memset(frow, 0, (size_t)nsyms * sizeof(uint16_t));
+        if (freq_out != NULL) {
+            if (nsyms == 9) {
+                static const uint16_t z9[9] = { 0 };
+                memcpy(frow, z9, sizeof(z9));
+            } else
+                memset(frow, 0,
+                       (size_t)nsyms * sizeof(uint16_t));
+        }
         {
             uint64_t inv = UINT64_MAX / (uint32_t)total;
             for (j = 0; j < npresent; j++) {
@@ -6506,7 +6567,11 @@ static uint64_t exact_cost_counts(const uint32_t *counts, int nctx,
                         if (nf == fs)
                             continue;
                         nfd = fd + (fs - nf);
-                        if (nfd < 1 || nfd > psize)
+                        if (nfd < 1)
+                            break; /* snap_vals ascending:
+                                    * later candidates only
+                                    * shrink nfd further */
+                        if (nfd > psize)
                             continue;
                         delta =
                             cc_s * (snap_bits[vi] - bits_fs) +
@@ -6567,9 +6632,7 @@ static uint64_t exact_cost_counts(const uint32_t *counts, int nctx,
                 gain[j] = f >= psize
                               ? INT64_MIN / 4
                               : (int64_t)cc[s] *
-                                        (bits[f << quant_shift] -
-                                         bits[(f + 1)
-                                              << quant_shift]) -
+                                        cost_dbits[quant_shift][f] -
                                     (int64_t)COST_SCALE *
                                         (s == last_s
                                              ? 0
@@ -6578,9 +6641,8 @@ static uint64_t exact_cost_counts(const uint32_t *counts, int nctx,
                 loss[j] = f <= 1
                               ? INT64_MAX / 4
                               : (int64_t)cc[s] *
-                                        (bits[(f - 1)
-                                              << quant_shift] -
-                                         bits[f << quant_shift]) +
+                                        cost_dbits[quant_shift]
+                                                  [f - 1] +
                                     (int64_t)COST_SCALE *
                                         (s == last_s
                                              ? 0
@@ -6588,28 +6650,39 @@ static uint64_t exact_cost_counts(const uint32_t *counts, int nctx,
                                                    eg_tab[f - 1]);
             }
             for (iter = 0; iter < 96; iter++) {
-                int bj = -1, bi2 = -1, j2;
+                int bj = -1, bi2 = -1;
                 int bj_pos = -1, bi_pos = -1;
+                int sg_pos = -1, sl_pos = -1;
                 int64_t best_gain = INT64_MIN / 4;
                 int64_t best_loss = INT64_MAX / 4;
                 int64_t second_gain = INT64_MIN / 4;
                 int64_t second_loss = INT64_MAX / 4;
+                /* Runner-up positions tracked during the
+                 * scan (first position attaining the
+                 * second value among positions other than
+                 * the winner's -- exactly what the former
+                 * runner-up rescan found), so the
+                 * bj == bi2 case needs no second pass. */
                 for (j = 0; j < npresent; j++) {
                     if (gain[j] > best_gain) {
                         second_gain = best_gain;
+                        sg_pos = bj_pos;
                         best_gain = gain[j];
                         bj = present[j];
                         bj_pos = j;
                     } else if (gain[j] > second_gain) {
                         second_gain = gain[j];
+                        sg_pos = j;
                     }
                     if (loss[j] < best_loss) {
                         second_loss = best_loss;
+                        sl_pos = bi_pos;
                         best_loss = loss[j];
                         bi2 = present[j];
                         bi_pos = j;
                     } else if (loss[j] < second_loss) {
                         second_loss = loss[j];
+                        sl_pos = j;
                     }
                 }
                 if (bj < 0 || bi2 < 0)
@@ -6620,28 +6693,15 @@ static uint64_t exact_cost_counts(const uint32_t *counts, int nctx,
                      * pairings. */
                     if (best_gain - second_loss >=
                         second_gain - best_loss) {
-                        /* keep bj, find the loss runner-up */
                         best_loss = second_loss;
-                        bi2 = -1;
-                        for (j2 = 0; j2 < npresent; j2++) {
-                            s = present[j2];
-                            if (s != bj && loss[j2] == best_loss) {
-                                bi2 = s;
-                                bi_pos = j2;
-                                break;
-                            }
-                        }
+                        bi_pos = sl_pos;
+                        bi2 = bi_pos >= 0 ? present[bi_pos]
+                                          : -1;
                     } else {
                         best_gain = second_gain;
-                        bj = -1;
-                        for (j2 = 0; j2 < npresent; j2++) {
-                            s = present[j2];
-                            if (s != bi2 && gain[j2] == best_gain) {
-                                bj = s;
-                                bj_pos = j2;
-                                break;
-                            }
-                        }
+                        bj_pos = sg_pos;
+                        bj = bj_pos >= 0 ? present[bj_pos]
+                                         : -1;
                     }
                     if (bj < 0 || bi2 < 0)
                         break;
@@ -6682,18 +6742,14 @@ static uint64_t exact_cost_counts(const uint32_t *counts, int nctx,
                             f >= psize
                                 ? INT64_MIN / 4
                                 : (int64_t)cc[s] *
-                                          (bits[f << quant_shift] -
-                                           bits[(f + 1)
-                                                << quant_shift]) -
+                                          cost_dbits[quant_shift][f] -
                                       (int64_t)COST_SCALE *
                                           (s == last_s ? 0 : eg_tab[f] - eg_tab[f - 1]);
                         loss[pos2[t2]] =
                             f <= 1
                                 ? INT64_MAX / 4
                                 : (int64_t)cc[s] *
-                                          (bits[(f - 1)
-                                                << quant_shift] -
-                                           bits[f << quant_shift]) +
+                                          cost_dbits[quant_shift][f - 1] +
                                       (int64_t)COST_SCALE *
                                           (s == last_s ? 0 : eg_tab[f - 2] - eg_tab[f - 1]);
                     }
@@ -13232,6 +13288,14 @@ static void tables_init(void)
             (uint32_t)llround((12.0 - log2((double)f)) *
                               (double)COST_SCALE);
     build_ctx234_to_60(ctxmap234);
+    {
+        int qs;
+        for (qs = 0; qs < 8; qs++)
+            for (f = 1; (f + 1) << qs <= 4096; f++)
+                cost_dbits[qs][f] =
+                    (int32_t)cost_bits[f << qs] -
+                    (int32_t)cost_bits[(f + 1) << qs];
+    }
 
     for (f = 0; f <= 4096; f++) {
         eg2_tab[f] = (uint8_t)eg2_bits((uint32_t)f);

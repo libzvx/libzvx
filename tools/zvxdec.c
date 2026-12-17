@@ -73,6 +73,7 @@ int main(int argc, char **argv)
     int found_target = 0;
     int nch, sb;
     size_t frame_bytes;
+    zvx_container_state cstate;
     zvx_index_entry *index_entries = NULL;
     size_t index_count = 0;
     zvx_chapter *index_chapters = NULL;
@@ -136,6 +137,7 @@ int main(int argc, char **argv)
         goto done;
     }
     r = zvx_read_header_ex(in, &vi, &ai, &has_audio, &version);
+    zvx_container_state_init(&cstate, version);
     if (r != ZVX_OK) {
         fprintf(stderr, "zvxdec: bad header in %s (%d)\n", in_path, r);
         goto done;
@@ -205,6 +207,16 @@ int main(int argc, char **argv)
             fprintf(stderr, "zvxdec: cannot seek to keyframe\n");
             goto done;
         }
+        /* v23 frame numbers are implicit: resume counting from
+         * the index entry landed on (audio: one past the last
+         * audio entry before it). */
+        cstate.next_video_frame_no = index_entries[kpos].frame_no;
+        cstate.next_audio_frame_no = 0;
+        for (i = 0; i < kpos; i++) {
+            if (index_entries[i].type == 'A')
+                cstate.next_audio_frame_no =
+                    index_entries[i].frame_no + 1;
+        }
     }
 
     for (;;) {
@@ -216,7 +228,8 @@ int main(int argc, char **argv)
         /* Stop at the index trailer instead of parsing its bytes. */
         if (frames_end >= 0 && ftell(in) >= frames_end)
             break;
-        r = zvx_read_frame(in, &type, &frame_no, &payload, &payload_len);
+        r = zvx_read_frame_ex(in, &cstate, &type, &frame_no,
+                              &payload, &payload_len);
         if (r == ZVX_ERR_EOF)
             break;
         if (r != ZVX_OK) {
@@ -224,7 +237,7 @@ int main(int argc, char **argv)
             free(payload);
             goto done;
         }
-        total_in += 12 + payload_len;
+        total_in += payload_len;
         if (type == 'V') {
             zvx_frame frame;
             uint8_t *packed;

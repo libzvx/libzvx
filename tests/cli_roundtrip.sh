@@ -102,6 +102,32 @@ with open(sys.argv[2], "rb") as f:
 assert got == frame7, "seek frame 7 mismatch"
 PYEOF
 echo "cli chapters/seek ok: chapters listed, --seek 7 bit-exact"
+# Container v23 (compact frame headers + index): 8-bit files are
+# v23, seek works at both ends, and audio + chapters together
+# round-trip (audio frame numbering is implicit and separate).
+"$ZVXINFO" "$TMP/chap.zvx" | grep -q "container v23"
+"$ZVXDEC" --seek 0 -o "$TMP/seek0.raw" "$TMP/chap.zvx"
+"$ZVXDEC" --seek 11 -o "$TMP/seek11.raw" "$TMP/chap.zvx"
+python3 - "$TMP/move.raw" "$TMP/seek0.raw" "$TMP/seek11.raw" <<'PYEOF2'
+import sys
+fb = 64 * 48 * 3
+with open(sys.argv[1], "rb") as f:
+    raw = f.read()
+assert open(sys.argv[2], "rb").read() == raw[:fb], "seek 0 mismatch"
+assert open(sys.argv[3], "rb").read() == raw[11 * fb:], "seek 11 mismatch"
+PYEOF2
+"$ZVXENC" -w 64 -h 48 -r 30 -a "$TMP/test.pcm" --rate 8000 \
+    --channels 1 --chapter 0:Intro --chapter 6:Chase \
+    -o "$TMP/full.zvx" "$TMP/move.raw"
+"$ZVXINFO" "$TMP/full.zvx" | grep -q "container v23"
+"$ZVXINFO" "$TMP/full.zvx" | grep -q "chapter 6: Chase"
+"$ZVXINFO" "$TMP/full.zvx" | grep -q "index: 13 entries"
+"$ZVXDEC" -o "$TMP/full-out.raw" -a "$TMP/full-out.pcm" "$TMP/full.zvx"
+cmp "$TMP/move.raw" "$TMP/full-out.raw"
+cmp "$TMP/test.pcm" "$TMP/full-out.pcm"
+"$ZVXDEC" --seek 7 -o "$TMP/full-seek7.raw" "$TMP/full.zvx"
+cmp "$TMP/seek7.raw" "$TMP/full-seek7.raw"
+echo "cli container v23 ok: v23 framing, seek ends, audio+chapters"
 
 # HDR + alpha (v0.4): 10-bit RGBA clip, encode and decode bit-exact.
 python3 - "$TMP/hdr.raw" <<'PYEOF'

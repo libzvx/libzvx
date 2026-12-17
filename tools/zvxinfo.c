@@ -45,6 +45,7 @@ int main(int argc, char **argv)
     size_t video_frames = 0, audio_frames = 0, video_bytes = 0,
            audio_bytes = 0, keyframes = 0, predicted = 0;
     long frames_end = -1;
+    zvx_container_state cstate;
     zvx_index_entry *index_entries = NULL;
     zvx_chapter *index_chapters = NULL;
     size_t index_count = 0, index_nchapters = 0, i;
@@ -74,6 +75,7 @@ int main(int argc, char **argv)
         return 1;
     }
     r = zvx_read_header_ex(f, &vi, &ai, &has_audio, &version);
+    zvx_container_state_init(&cstate, version);
     if (r != ZVX_OK) {
         fprintf(stderr, "zvxinfo: %s is not a valid ZVX file (%d)\n",
                 argv[1], r);
@@ -102,7 +104,8 @@ int main(int argc, char **argv)
         /* Stop at the index trailer instead of parsing its bytes. */
         if (frames_end >= 0 && ftell(f) >= frames_end)
             break;
-        r = zvx_read_frame(f, &type, &frame_no, &payload, &payload_len);
+        r = zvx_read_frame_ex(f, &cstate, &type, &frame_no,
+                              &payload, &payload_len);
         if (r == ZVX_ERR_EOF)
             break;
         if (r != ZVX_OK) {
@@ -115,7 +118,7 @@ int main(int argc, char **argv)
             video_frames++;
             video_bytes += payload_len;
             /* v2..v20 payloads carry the frame type in byte
-             * 8, v21+ in byte 0 (flags bit 0 = predicted);
+             * 8, v21..v23 in byte 0 (flags bit 0 = predicted);
              * v1 frames are all keyframes. HDR/alpha stay
              * container v3, so version discriminates. */
             if ((version >= 21 && payload_len >= 1 &&

@@ -1,10 +1,10 @@
 # Demo clip
 
 `gradient-ball.zvx` — a 320x240, 30-frame clip at 30 fps: a smooth RGB
-gradient with a white ball moving across it. Encoded with ZVX 0.42.0 (container v22; 0.43.0 is a speed-recovery release and re-encodes it byte-identical; eighth schemes, EG-order choice, predictor retune and mode-decision calibration shrink it from 16,819 bytes in 0.40.0/0.41.0 and 17,285 bytes in 0.38.0/0.39.0 and 18,432 bytes in 0.36.0/0.37.0, and the entropy-coded mode/MV section from 20,457 bytes in 0.34.0/0.35.0 and 20,599 bytes in 0.31.0-0.33.0 and 23,819 bytes in 0.26.0-0.29.0 — the same clip was 27,528 bytes with 0.19.0-0.25.0, 27,216 bytes with 0.18.0, 27,186 bytes with 0.16.0/0.17.0, 46,041 bytes with 0.15.0, 68,806 bytes with 0.13.0/0.14.0, 79,152 bytes with 0.12.0, 89,943 bytes with 0.11.0 and 128,468 bytes with 0.10.0).
+gradient with a white ball moving across it. Encoded with ZVX 0.44.0 (container v23 compact framing over the v22 payload codec, -785 bytes vs the 16,438-byte 0.42.0/0.43.0 file; eighth schemes, EG-order choice, predictor retune and mode-decision calibration shrink it from 16,819 bytes in 0.40.0/0.41.0 and 17,285 bytes in 0.38.0/0.39.0 and 18,432 bytes in 0.36.0/0.37.0, and the entropy-coded mode/MV section from 20,457 bytes in 0.34.0/0.35.0 and 20,599 bytes in 0.31.0-0.33.0 and 23,819 bytes in 0.26.0-0.29.0 — the same clip was 27,528 bytes with 0.19.0-0.25.0, 27,216 bytes with 0.18.0, 27,186 bytes with 0.16.0/0.17.0, 46,041 bytes with 0.15.0, 68,806 bytes with 0.13.0/0.14.0, 79,152 bytes with 0.12.0, 89,943 bytes with 0.11.0 and 128,468 bytes with 0.10.0).
 
 - Raw size: 6,912,000 bytes (320 x 240 x 3 bytes x 30 frames)
-- ZVX size: 16,438 bytes (**0.24% of raw**)
+- ZVX size: 15,653 bytes (**0.23% of raw**)
 - 1 keyframe + 29 predicted frames; decodes bit-exact.
 
 ## Play it
