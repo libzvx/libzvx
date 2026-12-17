@@ -11,7 +11,7 @@ decodes faster.
 
 | | |
 |---|---|
-| **Version** | v0.44 (container v23) |
+| **Version** | v0.45 (container v24) |
 | **Extension / magic** | `.zvx` / `ZVX1` |
 | **Implementation** | C11, no dependencies |
 | **License** | MIT |
@@ -90,10 +90,10 @@ shot on 65 mm film). Full method and numbers in
 
 | Clip | ZVX | FFV1 | x264rgb lossless | ZVX enc / dec | FFV1 enc / dec |
 |------|-----|------|------------------|---------------|----------------|
-| footage 1280×720×30 | **30.02%** | 35.23% | 56.59% | 9.80 / 3.38 | 2.09 / 2.22 |
-| pan 1280×720×30 | **0.03%** | 7.60% | 4.57% | 2.45 / 0.95 | — |
-| ball 320×240×60 | **0.24%** | 15.13% | 1.04% | 1.23 / 0.18 | — |
-| noise 320×240×30 | **100.02%** | 110.96% | 100.29% | 2.57 / 0.01 | — |
+| footage 1280×720×30 | **30.01%** | 35.23% | 56.59% | 8.86 / 3.70 | 2.13 / 2.24 |
+| pan 1280×720×30 | **0.03%** | 7.60% | 4.57% | 2.16 / 1.00 | — |
+| ball 320×240×60 | **0.22%** | 15.13% | 1.04% | 1.19 / 0.23 | — |
+| noise 320×240×30 | **100.01%** | 110.96% | 100.29% | 2.57 / 0.04 | — |
 
 On real footage ZVX is **0.85× the size of FFV1** and **0.53×
 lossless x264rgb**. That was not always true: the first honest
@@ -254,6 +254,42 @@ ERR_BUFFER. Intra residuals are now wrapped modulo the
 alphabet size and unwrapped on decode (a no-op for every
 previously valid pixel, so bench output is unchanged);
 a correlated-noise regression test covers it.
+v0.45 is container v24 plus the v23 payload codec, merging
+two parallel tracks. Container v24 (8-bit RGB; HDR/alpha
+stay v3) packs the header/descriptors (uvarint dimensions,
+one packed video byte, audio channels in a packed byte with
+a >63-channel escape), the frame header (one packed
+uvarint: payload_len<<2 | tag, explicit frame number as a
+following uvarint), the index (entries tile the frame
+region exactly; delta<<3 | flags per entry) and the footer
+(metadata_len/index_len uvarints + tail_len byte, counted
+back from EOF; non-tiling entries fall back to the legacy
+`ZVXI` index, told apart by magic + exact region bounds).
+Payload v23: lane-gated rANS tiles (tile-header lane code;
+2 lanes for coded tiles estimated under 4096 bytes, 4
+otherwise — the per-stream state header halves where the
+flush dominates), sign scheme 8 (sign3 x WW-sign, 7290
+contexts, ext bit 6 with sign field 3, exact-costed
+including the ext byte), old-mode EG dk=-2 (old-field
+value 3; exact-costed, wins rarely — the scout model's
+ball/demo gain was against a dk=0-only base), and encode
+speed work (always_inline emit, pool/threading with the
+calling thread working and a default cap at online CPUs,
+exact-division binary costing, AVX2 clones). Sizes vs
+v0.44: footage -4,201 bytes (24,895,050, 30.01% of
+raw, 0.85x FFV1), pan -1,513 (-6.3%), ball -589 (-1.9%),
+demo -301 (15,352 bytes), texture -45, noise -92; no clip
+regresses. Interleaved A/B vs v0.44, median of 5 CPU:
+footage encode -1.3% single-thread / -3.3% default,
+decode -1.7% / -2.0% (sign8 specialised loops; the first
+merged decode was +9% before them); pan encode +0.4% /
+-4.2%, decode +0.4% / +2.2% (lane-gated tiles; inter/
+sparse lane variants added after a +4-9% first merge);
+ball/demo encode/decode within ~1-3% either way. Old
+containers v1-v23 still decode and seek bit-exact;
+corrupt v24 framing is rejected (canonical uvarints,
+tiling/cross-checks; 3,000-run fuzz + 800 ASan/UBSan,
+0 crashes).
 v0.44 is container work plus encode speed, merging two
 parallel tracks. Container v23 (8-bit RGB; HDR/alpha stay
 v3) compacts the framing around the unchanged v22 payload
@@ -409,7 +445,7 @@ gcc -std=c11 -O2 -Wall -Wextra -Iinclude -o zvxinfo tools/zvxinfo.c src/*.c -lm 
 
 ### Demo clip
 
-`demo/gradient-ball.zvx` is a 320×240, 30-frame clip (15,653
+`demo/gradient-ball.zvx` is a 320×240, 30-frame clip (15,352
 bytes). Decode and play it:
 
 ```sh
@@ -436,9 +472,12 @@ ideas that were measured and rejected, is in [SPEC.md](SPEC.md).
 
 ZVX is developed in small, measured, incremental releases
 (v0.2, v0.3, …), each one benchmarked against FFV1 and lossless
-x264rgb before it ships. Current state: **v0.44** — smaller than
+x264rgb before it ships. Current state: **v0.45** — smaller than
 FFV1 on real footage (0.85×), still slower; closing the speed
-gap is the active work. (v0.44, container v23, compacts
+gap is the active work. (v0.45, container v24, packs the
+framing and adds lane-gated tiles + sign scheme 8
+(footage -4,201 bytes, pan -6.3%, demo -301) with encode
+speed work. v0.44, container v23, compacts
 frame headers + index around the unchanged v22 payload
 codec (footage -726 bytes, demo -4.8%) and adds
 byte-identical encode speed work. v0.43 is a speed-recovery

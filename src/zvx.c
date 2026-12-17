@@ -1,6 +1,8 @@
-/* zvx.c - libzvx implementation (v0.44: compact
- * container v23 framing over the v22 payload codec +
- * byte-identical encode speed; v0.43 speed recovery,
+/* zvx.c - libzvx implementation (v0.45: packed
+ * container v24 framing over the v23 payload codec
+ * (lane-gated rANS tiles, sign scheme 8, old-mode EG
+ * dk=-2) + encode speed work; v0.44: compact container
+ * v23 framing over the v22 payload codec; v0.43 speed recovery,
  * container v22; v0.42 container v22; v0.41 speed
  * recovery over v0.40, bitstream unchanged, container v21;
  * v0.40: container v21 --
@@ -82,6 +84,7 @@
 #include "codec20.h"
 #include "codec21.h"
 #include "codec22.h"
+#include "codec23.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -94,10 +97,23 @@
 #endif
 
 /* Container layout (SPEC.md section 3), all integers little-endian:
- *   header:  "ZVX1" u8 version u8 flags u16 header_size (= 8)
- *   video:   u32 w u32 h u32 fps_num u32 fps_den
- *            u8 color u8 bit_depth u8 transfer u8 has_alpha u32 reserved
- *   audio:   u32 sample_rate u16 channels u8 bits u8 reserved
+ *   v24 header: "ZVX1" u8 version u8 flags (bit 0 = audio;
+ *            other bits reserved, zero)
+ *   v24 video:  uvarint w/h/fps_num/fps_den, u8 packed
+ *            (bits 0..1 color, 2..3 depth index 8/10/12/16,
+ *            4..5 transfer, 6 alpha, 7 reserved zero)
+ *   v24 audio:  uvarint sample_rate, u8 packed (bits 0..5
+ *            channels-1, 63 = escape + uvarint channels,
+ *            bit 6 = 24-bit, bit 7 reserved zero)
+ *   v24 frame:  uvarint (payload_len << 2) | tag (bit 0 =
+ *            audio, bit 1 = explicit [uvarint frame_no])
+ *   header (<= v23): "ZVX1" u8 version u8 flags
+ *            u16 header_size (= 8)
+ *   video (<= v23): u32 w u32 h u32 fps_num u32 fps_den
+ *            u8 color u8 bit_depth u8 transfer u8 has_alpha
+ *            u32 reserved
+ *   audio (<= v23): u32 sample_rate u16 channels u8 bits
+ *            u8 reserved
  *   frame (v23): u8 tag ('V'/'A' implicit frame_no, 'v'/'a'
  *            explicit) [uvarint frame_no] uvarint payload_len
  *   frame (<= v22): u8 type u8 flags u32 frame_no
@@ -191,7 +207,7 @@ struct zvx_encoder {
     int have_prev;
     uint16_t *prev_planes[4]; /* previous frame, planar (v3) */
     int have_prev_planes;
-    zvx_codec22_ent_state ent_state; /* v0.27 mode hint */
+    zvx_codec23_ent_state ent_state; /* v0.27 mode hint */
 };
 
 struct zvx_decoder {
@@ -201,7 +217,7 @@ struct zvx_decoder {
     uint16_t *ref_planes[4]; /* last decoded frame, planar (v3) */
     uint32_t ref_planes_w, ref_planes_h;
     int have_ref_planes;
-    int container_version; /* 1..23, default 23 */
+    int container_version; /* 1..24, default 24 */
 };
 
 /* Free a planar reference and null the pointers. */
@@ -302,7 +318,7 @@ void zvx_decoder_set_container_version(zvx_decoder *dec, int version)
 {
     if (dec == NULL)
         return;
-    if (version >= 1 && version <= 23)
+    if (version >= 1 && version <= 24)
         dec->container_version = version;
 }
 
@@ -313,7 +329,7 @@ size_t zvx_encode_frame_max_size(const zvx_video_info *video)
     if (!video_info_valid(video))
         return 0;
     if (video->bit_depth == 8 && !video->has_alpha)
-        return zvx_codec22_max_size(video->width, video->height);
+        return zvx_codec23_max_size(video->width, video->height);
     return zvx_codec3_max_size(video->width, video->height,
                                video->has_alpha);
 }
@@ -509,7 +525,7 @@ static void unpack_frame(const uint8_t *packed, zvx_frame *frame,
     }
 }
 
-static int encode_frame_v22(zvx_encoder *enc, const zvx_frame *frame,
+static int encode_frame_v23(zvx_encoder *enc, const zvx_frame *frame,
                            int keyframe, uint8_t *out, size_t out_cap,
                            size_t *out_len);
 static int encode_frame_v3(zvx_encoder *enc, const zvx_frame *frame,
@@ -543,7 +559,7 @@ static int encode_frame_inner(zvx_encoder *enc, const zvx_frame *frame,
         return ZVX_ERR_BAD_PARAM;
 
     if (enc->video.bit_depth == 8 && !enc->video.has_alpha)
-        return encode_frame_v22(enc, frame, keyframe, out, out_cap,
+        return encode_frame_v23(enc, frame, keyframe, out, out_cap,
                                out_len);
     return encode_frame_v3(enc, frame, keyframe, out, out_cap, out_len);
 }
@@ -560,7 +576,7 @@ static int encode_frame_inner(zvx_encoder *enc, const zvx_frame *frame,
  * intra bias, codec21.c). The packed-RGB24
  * reference handling is the same as the old v2 path; only the
  * frame codec changed. */
-static int encode_frame_v22(zvx_encoder *enc, const zvx_frame *frame,
+static int encode_frame_v23(zvx_encoder *enc, const zvx_frame *frame,
                            int keyframe, uint8_t *out, size_t out_cap,
                            size_t *out_len)
 {
@@ -568,14 +584,14 @@ static int encode_frame_v22(zvx_encoder *enc, const zvx_frame *frame,
     uint32_t w = enc->video.width, h = enc->video.height;
     size_t need, got;
 
-    need = zvx_codec22_max_size(w, h);
+    need = zvx_codec23_max_size(w, h);
     if (need == 0 || out_cap < need)
         return ZVX_ERR_BUFFER;
 
     packed = pack_frame(frame, w, h);
     if (packed == NULL)
         return ZVX_ERR_IO;
-    got = zvx_codec22_encode_frame_hint(packed,
+    got = zvx_codec23_encode_frame_hint(packed,
                                   keyframe ? NULL
                                            : (enc->have_prev ? enc->prev
                                                              : NULL),
@@ -687,6 +703,8 @@ static int decode_frame_v12(zvx_decoder *dec, const uint8_t *data,
                             size_t len, zvx_frame *frame);
 static int decode_frame_v13(zvx_decoder *dec, const uint8_t *data,
                             size_t len, zvx_frame *frame);
+static int decode_frame_v23(zvx_decoder *dec, const uint8_t *data,
+                           size_t len, zvx_frame *frame);
 static int decode_frame_v22(zvx_decoder *dec, const uint8_t *data,
                            size_t len, zvx_frame *frame);
 static int decode_frame_v21(zvx_decoder *dec, const uint8_t *data,
@@ -748,6 +766,8 @@ int zvx_decode_frame(zvx_decoder *dec, const uint8_t *data, size_t len,
         return decode_frame_v12(dec, data, len, frame);
     if (dec->container_version == 13)
         return decode_frame_v13(dec, data, len, frame);
+    if (dec->container_version == 24)
+        return decode_frame_v23(dec, data, len, frame);
     if (dec->container_version == 22 ||
         dec->container_version == 23)
         return decode_frame_v22(dec, data, len, frame);
@@ -1245,6 +1265,42 @@ static int decode_frame_v14(zvx_decoder *dec, const uint8_t *data,
     return ZVX_OK;
 }
 
+/* Container v24 file (v0.45): codec23.c, 8-bit RGB. */
+static int decode_frame_v23(zvx_decoder *dec, const uint8_t *data,
+                            size_t len, zvx_frame *frame)
+{
+    uint8_t *packed;
+    uint32_t w = frame->width, h = frame->height;
+    int rc;
+
+    packed = (uint8_t *)malloc((size_t)w * h * 3);
+    if (packed == NULL)
+        return ZVX_ERR_IO;
+    rc = zvx_codec23_decode_frame(data, len,
+                                  dec->have_ref ? dec->ref : NULL,
+                                  packed, w, h);
+    if (rc != 0) {
+        free(packed);
+        return ZVX_ERR_CORRUPT;
+    }
+    unpack_frame(packed, frame, w, h);
+    /* Keep this frame as the reference for the next one. */
+    if (dec->ref == NULL || dec->ref_w != w || dec->ref_h != h) {
+        free(dec->ref);
+        dec->ref = (uint8_t *)malloc((size_t)w * h * 3);
+        if (dec->ref == NULL) {
+            free(packed);
+            return ZVX_ERR_IO;
+        }
+        dec->ref_w = w;
+        dec->ref_h = h;
+    }
+    memcpy(dec->ref, packed, (size_t)w * h * 3);
+    dec->have_ref = 1;
+    free(packed);
+    return ZVX_OK;
+}
+
 /* Container v22 file (v0.42/v0.43): codec22.c, 8-bit RGB. */
 static int decode_frame_v22(zvx_decoder *dec, const uint8_t *data,
                             size_t len, zvx_frame *frame)
@@ -1595,8 +1651,10 @@ int zvx_container_version_for(const zvx_video_info *video)
 {
     if (video == NULL)
         return 0;
-    return (video->bit_depth > 8 || video->has_alpha) ? 3 : 23;
+    return (video->bit_depth > 8 || video->has_alpha) ? 3 : 24;
 }
+
+static size_t write_uvarint32(uint8_t *buf, uint32_t v);
 
 int zvx_write_header(FILE *f, const zvx_video_info *video,
                      const zvx_audio_info *audio)
@@ -1612,6 +1670,55 @@ int zvx_write_header(FILE *f, const zvx_video_info *video,
         (audio->sample_rate == 0 || audio->channels == 0 ||
          (audio->bits_per_sample != 16 && audio->bits_per_sample != 24)))
         return ZVX_ERR_BAD_PARAM;
+
+    if (zvx_container_version_for(video) == 24) {
+        /* Packed v24 header + descriptors (see the layout
+         * comment at the top of this file). The packed
+         * fields need in-range enum values, unlike the
+         * legacy descriptor's unchecked byte casts. */
+        uint8_t buf[48];
+        size_t n = 0;
+        int depth_idx = video->bit_depth == 8 ? 0
+                        : video->bit_depth == 10 ? 1
+                        : video->bit_depth == 12 ? 2 : 3;
+        /* v24 is defined only for 8-bit RGB without alpha
+         * (the reader rejects anything else as corrupt),
+         * so refuse to write what cannot be read back;
+         * negative enum casts would set reserved bits. */
+        if (video->color != ZVX_COLOR_RGB ||
+            video->transfer < ZVX_TRANSFER_SDR ||
+            video->transfer > ZVX_TRANSFER_HLG)
+            return ZVX_ERR_BAD_PARAM;
+        memcpy(buf, ZVX_MAGIC, ZVX_MAGIC_LEN);
+        buf[4] = 24;
+        buf[5] = (uint8_t)(audio != NULL ? ZVX_FLAG_HAS_AUDIO : 0);
+        n = 6;
+        n += write_uvarint32(buf + n, video->width);
+        n += write_uvarint32(buf + n, video->height);
+        n += write_uvarint32(buf + n, video->fps_num);
+        n += write_uvarint32(buf + n, video->fps_den);
+        buf[n++] = (uint8_t)((unsigned)video->color |
+                             ((unsigned)depth_idx << 2) |
+                             ((unsigned)video->transfer << 4) |
+                             (video->has_alpha ? 0x40u : 0u));
+        if (audio != NULL) {
+            n += write_uvarint32(buf + n, audio->sample_rate);
+            if (audio->channels <= 63) {
+                buf[n++] = (uint8_t)(
+                    (unsigned)(audio->channels - 1) |
+                    (audio->bits_per_sample == 24 ? 0x40u : 0u));
+            } else {
+                /* Escape: field 63, then the channel count
+                 * as a uvarint (keeps >63-channel streams
+                 * representable). */
+                buf[n++] = (uint8_t)(
+                    63u |
+                    (audio->bits_per_sample == 24 ? 0x40u : 0u));
+                n += write_uvarint32(buf + n, audio->channels);
+            }
+        }
+        return write_all(f, buf, n);
+    }
 
     memcpy(hdr, ZVX_MAGIC, ZVX_MAGIC_LEN);
     hdr[4] = (uint8_t)zvx_container_version_for(video);
@@ -1742,14 +1849,24 @@ int zvx_write_frame_header_ex(FILE *f, zvx_container_state *state,
 
     if (f == NULL || state == NULL)
         return ZVX_ERR_BAD_PARAM;
-    if (state->version < 1 || state->version > 23)
+    if (state->version < 1 || state->version > 24)
         return ZVX_ERR_BAD_PARAM;
     if (type != ZVX_FRAME_VIDEO && type != ZVX_FRAME_AUDIO)
         return ZVX_ERR_BAD_PARAM;
     if (payload_len > ZVX_MAX_PAYLOAD)
         return ZVX_ERR_BAD_PARAM;
 
-    if (state->version == 23) {
+    if (state->version == 24) {
+        /* Packed header: uvarint (payload_len << 2) | tag,
+         * then [uvarint frame_no] when explicit. The payload
+         * cap above keeps the packed value inside u32. */
+        int explicit_no = frame_no != *state_counter(state, type);
+        uint32_t tag = (type == ZVX_FRAME_AUDIO ? 1u : 0u) |
+                       (explicit_no ? 2u : 0u);
+        n = write_uvarint32(hdr, (payload_len << 2) | tag);
+        if (explicit_no)
+            n += write_uvarint32(hdr + n, frame_no);
+    } else if (state->version == 23) {
         /* Compact header: tag, [explicit frame_no], payload_len.
          * The lowercase tag marks the explicit form, used only
          * when frame_no is not the next implicit number. */
@@ -1784,14 +1901,16 @@ int zvx_write_frame_header(FILE *f, uint8_t type, uint32_t frame_no,
 
     if (f == NULL)
         return ZVX_ERR_BAD_PARAM;
-    /* Writing the legacy header into a v23 file would silently
-     * corrupt it; refuse and point at the _ex function. */
+    /* Writing the legacy header into a v23/v24 file would
+     * silently corrupt it; refuse and point at the _ex
+     * function. */
     version = peek_container_version(f);
-    if (version == 23 || version == -1)
+    if (version >= 23 || version == -1)
         /* -1: version undeterminable (write-only or
          * non-seekable stream, or no header yet). Refuse
-         * rather than risk a legacy header in a v23 file;
-         * the _ex function takes the version explicitly. */
+         * rather than risk a legacy header in a v23/v24
+         * file; the _ex function takes the version
+         * explicitly. */
         return ZVX_ERR_BAD_PARAM;
     if (version == -2)
         return ZVX_ERR_IO;
@@ -1811,19 +1930,98 @@ int zvx_read_header_ex(FILE *f, zvx_video_info *video,
 
     if (f == NULL || video == NULL || has_audio == NULL)
         return ZVX_ERR_BAD_PARAM;
-    rc = read_all(f, hdr, sizeof(hdr));
+    rc = read_all(f, hdr, 6);
     if (rc != ZVX_OK)
         return rc == ZVX_ERR_EOF ? ZVX_ERR_CORRUPT : rc;
     if (zvx_check_magic(hdr, ZVX_MAGIC_LEN) != ZVX_OK)
         return ZVX_ERR_BAD_MAGIC;
     ver = hdr[4];
-    if (ver < 1 || ver > 23)
-        return ZVX_ERR_CORRUPT;
-    if (read_u16le(hdr + 6) != ZVX_HEADER_LEN)
+    if (ver < 1 || ver > 24)
         return ZVX_ERR_CORRUPT;
     if (version != NULL)
         *version = ver;
     *has_audio = (hdr[5] & ZVX_FLAG_HAS_AUDIO) != 0;
+
+    if (ver == 24) {
+        /* Packed v24 descriptors (see the layout comment at
+         * the top of this file). v24 is defined only for
+         * 8-bit RGB without alpha (HDR and alpha stay on
+         * container v3); reserved bits must be zero. */
+        static const uint8_t depth_of_idx[4] = { 8, 10, 12, 16 };
+        uint32_t *fields[4];
+        int i, c;
+        unsigned packed;
+
+        if ((hdr[5] & ~ZVX_FLAG_HAS_AUDIO) != 0)
+            return ZVX_ERR_CORRUPT;
+        fields[0] = &video->width;
+        fields[1] = &video->height;
+        fields[2] = &video->fps_num;
+        fields[3] = &video->fps_den;
+        for (i = 0; i < 4; i++) {
+            int urc = read_uvarint32(f, fields[i]);
+            if (urc != 0)
+                return urc == -2 ? ZVX_ERR_IO : ZVX_ERR_CORRUPT;
+        }
+        c = fgetc(f);
+        if (c == EOF)
+            return feof(f) ? ZVX_ERR_CORRUPT : ZVX_ERR_IO;
+        packed = (unsigned)c;
+        if ((packed & 0x80u) != 0)
+            return ZVX_ERR_CORRUPT;
+        video->color = (zvx_color_format)(packed & 0x03u);
+        video->bit_depth = depth_of_idx[(packed >> 2) & 0x03u];
+        video->transfer = (zvx_transfer)((packed >> 4) & 0x03u);
+        video->has_alpha = (packed & 0x40u) != 0 ? 1 : 0;
+        if (!video_info_valid(video))
+            return ZVX_ERR_CORRUPT;
+        if (video->transfer > ZVX_TRANSFER_HLG)
+            return ZVX_ERR_CORRUPT;
+        if (video->bit_depth != 8 || video->has_alpha ||
+            video->color != ZVX_COLOR_RGB)
+            return ZVX_ERR_CORRUPT;
+        if (*has_audio) {
+            unsigned apacked, ch_field;
+            int urc;
+            if (audio == NULL)
+                return ZVX_ERR_BAD_PARAM;
+            urc = read_uvarint32(f, &audio->sample_rate);
+            if (urc != 0)
+                return urc == -2 ? ZVX_ERR_IO : ZVX_ERR_CORRUPT;
+            c = fgetc(f);
+            if (c == EOF)
+                return feof(f) ? ZVX_ERR_CORRUPT : ZVX_ERR_IO;
+            apacked = (unsigned)c;
+            if ((apacked & 0x80u) != 0)
+                return ZVX_ERR_CORRUPT;
+            ch_field = apacked & 0x3fu;
+            audio->bits_per_sample =
+                (apacked & 0x40u) != 0 ? 24 : 16;
+            if (ch_field < 63) {
+                audio->channels = (uint16_t)(ch_field + 1);
+            } else {
+                uint32_t channels;
+                urc = read_uvarint32(f, &channels);
+                if (urc != 0)
+                    return urc == -2 ? ZVX_ERR_IO
+                                     : ZVX_ERR_CORRUPT;
+                /* The escape is only for counts the direct
+                 * field cannot hold. */
+                if (channels < 64 || channels > 0xffffu)
+                    return ZVX_ERR_CORRUPT;
+                audio->channels = (uint16_t)channels;
+            }
+            if (audio->sample_rate == 0)
+                return ZVX_ERR_CORRUPT;
+        }
+        return ZVX_OK;
+    }
+
+    rc = read_all(f, hdr + 6, 2);
+    if (rc != ZVX_OK)
+        return rc == ZVX_ERR_EOF ? ZVX_ERR_CORRUPT : rc;
+    if (read_u16le(hdr + 6) != ZVX_HEADER_LEN)
+        return ZVX_ERR_CORRUPT;
 
     rc = read_all(f, desc, sizeof(desc));
     if (rc != ZVX_OK)
@@ -1908,12 +2106,28 @@ int zvx_read_frame_ex(FILE *f, zvx_container_state *state,
     if (f == NULL || state == NULL || type == NULL ||
         frame_no == NULL || payload == NULL || payload_len == NULL)
         return ZVX_ERR_BAD_PARAM;
-    if (state->version < 1 || state->version > 23)
+    if (state->version < 1 || state->version > 24)
         return ZVX_ERR_BAD_PARAM;
     *payload = NULL;
     *payload_len = 0;
 
-    if (state->version == 23) {
+    if (state->version == 24) {
+        uint32_t packed;
+        int urc = read_uvarint32(f, &packed);
+        if (urc == 1)
+            return ZVX_ERR_EOF; /* clean end before a header */
+        if (urc != 0)
+            return ZVX_ERR_CORRUPT;
+        ftype = (packed & 1u) != 0 ? ZVX_FRAME_AUDIO
+                                   : ZVX_FRAME_VIDEO;
+        len = packed >> 2;
+        if ((packed & 2u) != 0) {
+            if (read_uvarint32(f, &fno) != 0)
+                return ZVX_ERR_CORRUPT;
+        } else {
+            fno = *state_counter(state, ftype);
+        }
+    } else if (state->version == 23) {
         int c = fgetc(f);
         int explicit_no;
         if (c == EOF)
@@ -1980,11 +2194,11 @@ int zvx_read_frame(FILE *f, uint8_t *type, uint32_t *frame_no,
         payload == NULL || payload_len == NULL)
         return ZVX_ERR_BAD_PARAM;
     version = peek_container_version(f);
-    if (version == 23 || version == -1)
+    if (version >= 23 || version == -1)
         /* -1: version undeterminable (non-seekable stream
-         * or no header); refuse rather than misread a v23
-         * file. Use zvx_read_frame_ex with the version
-         * from zvx_read_header_ex. */
+         * or no header); refuse rather than misread a
+         * v23/v24 file. Use zvx_read_frame_ex with the
+         * version from zvx_read_header_ex. */
         return ZVX_ERR_BAD_PARAM;
     if (version == -2)
         return ZVX_ERR_IO;

@@ -1,14 +1,23 @@
 # ZVX — Zero-loss Video eXtended
 
-## Specification v0.44 (DRAFT)
+## Specification v0.45 (DRAFT)
 
 - **Format name:** ZVX — *Zero-loss Video eXtended*
 - **File extension:** `.zvx`
 - **MIME type:** `video/x-zvx` (proposed)
 - **Magic bytes:** `ZVX1` (`0x5A 0x56 0x58 0x31`) at offset 0
 - **License:** MIT (see LICENSE)
-- **Status:** DRAFT — open questions marked with [?]. Container v23
-  is implemented in libzvx 0.44.0: compact frame headers
+- **Status:** DRAFT — open questions marked with [?]. Container v24
+  is implemented in libzvx 0.45.0: packed header/descriptors,
+  packed frame headers ((payload_len << 2) | tag uvarint),
+  packed tiling index + length-prefixed footer (legacy `ZVXI`
+  fallback), and the v23 payload codec (lane-gated rANS
+  tiles, sign scheme 8 = sign3 x WW-sign via ext bit 6,
+  old-mode EG dk=-2 via old-field value 3; frame format in
+  src/codec23.h). Footage -4,201 bytes (24,895,050, 30.02%
+  of raw, 0.85x FFV1), pan -6.3%, ball -1.9%, demo -301 B,
+  texture -45 B, noise -92 B vs v0.44; no clip regresses.
+  Container v23 was implemented in libzvx 0.44.0: compact frame headers
   (1-byte tag + uvarint payload_len, implicit per-type frame
   numbers with an explicit-number escape) and a compact
   `ZVXJ` index (uvarint offset-deltas + flags byte) around
@@ -236,26 +245,48 @@
 All integers are little-endian. A `.zvx` file is:
 
 ```
-[ File Header (8 bytes) ] [ Video Descriptor (24 bytes) ]
-[ Audio Descriptor (8 bytes, only if the audio flag is set) ]
+[ File Header ] [ Video Descriptor ]
+[ Audio Descriptor (only if the audio flag is set) ]
 [ Frame ... ] [ Metadata (only if chapters exist) ] [ Index ] [ Footer ]
 ```
+
+Container v24 packs the header/descriptors/frame headers/
+index/footer (§3.1-3.5); containers <= v23 use the fixed
+8-byte header, 24-byte video descriptor and 8-byte audio
+descriptor described there.
 
 The index and metadata sections are defined in §3.4/§3.5; v0.2
 and v0.3 files end after the last frame (no trailer).
 
-### 3.1 File header (8 bytes, fixed size)
+### 3.1 File header
+
+Container v24 header (6 bytes): magic (4), version (1,
+`24`), flags (1; bit 0 has audio, other bits reserved and
+must be zero). Containers <= v23: 8 bytes (magic, version,
+flags, u16 header size = 8).
 
 | Field | Size | Value |
 |---|---|---|
 | magic | 4 bytes | `ZVX1` |
-| version | 1 byte | `23` (8-bit RGB files written by v0.44; `22` v0.42/v0.43, `21` v0.40/v0.41, `20` v0.38/v0.39, `19` v0.36/v0.37, `18` v0.34/v0.35, `17` v0.31-v0.33, `16` v0.30, `15` v0.29, `14` v0.28, `13` v0.26/v0.27, `12` v0.19-v0.25, `11` v0.18, `10` v0.16/v0.17, `9` v0.15, `8` v0.13/v0.14, `7` v0.12, `6` v0.11, `5` v0.10, `4` v0.8/v0.9, `3` for HDR or alpha, `2` for v0.3 files, `1` for v0.2 files) |
-| flags | 1 byte | bit 0: has audio, bit 1: has alpha, bit 2: has index |
+| version | 1 byte | `24` (8-bit RGB files written by v0.45; `23` v0.44, `22` v0.42/v0.43, `21` v0.40/v0.41, `20` v0.38/v0.39, `19` v0.36/v0.37, `18` v0.34/v0.35, `17` v0.31-v0.33, `16` v0.30, `15` v0.29, `14` v0.28, `13` v0.26/v0.27, `12` v0.19-v0.25, `11` v0.18, `10` v0.16/v0.17, `9` v0.15, `8` v0.13/v0.14, `7` v0.12, `6` v0.11, `5` v0.10, `4` v0.8/v0.9, `3` for HDR or alpha, `2` for v0.3 files, `1` for v0.2 files) |
+| flags | 1 byte | bit 0: has audio; other bits reserved, must be zero (v24). Containers <= v23: bit 1 has alpha, bit 2 has index |
 | header size | 2 bytes | `8` |
 
 ### 3.2 Stream descriptors
 
-Video descriptor (24 bytes):
+Container v24 video descriptor: uvarint width, height,
+fps_num, fps_den, then one packed byte (bits 0..1 colour,
+2..3 depth index 8/10/12/16, 4..5 transfer, 6 alpha,
+7 reserved zero). v24 is defined only for 8-bit RGB
+without alpha (transfer <= 2); other combinations are
+corrupt. Container v24 audio descriptor (audio flag set):
+uvarint sample_rate, then one packed byte (bits 0..5
+channels-1 for 1..63 channels, value 63 = escape followed
+by a uvarint channel count 64..65535, bit 6 = 24-bit
+samples (else 16), bit 7 reserved zero). Uvarints are
+canonical unsigned LEB128, at most 5 bytes.
+
+Video descriptor (24 bytes, containers <= v23):
 
 | Field | Size |
 |---|---|
@@ -269,7 +300,7 @@ Video descriptor (24 bytes):
 | has_alpha | u8 (0 or 1) |
 | reserved | u32 (0) |
 
-Audio descriptor (8 bytes, present only when the audio flag is set):
+Audio descriptor (8 bytes, containers <= v23, present only when the audio flag is set):
 
 | Field | Size |
 |---|---|
@@ -279,6 +310,16 @@ Audio descriptor (8 bytes, present only when the audio flag is set):
 | reserved | u8 (0) |
 
 ### 3.3 Frame data
+
+In container v24 each frame starts with a packed header:
+one uvarint `(payload_len << 2) | tag` (tag bit 0 = audio,
+bit 1 = explicit frame number), followed by a uvarint
+frame_no only when tag bit 1 is set. Frame numbers are
+otherwise implicit per type in file order, as in v23.
+Uvarints are canonical (minimal, at most 5 bytes);
+payload_len keeps the 512 MiB cap. The v24 video payload
+is the v23 payload codec (below); HDR/alpha stay
+container v3.
 
 In container v23 each frame starts with a compact header: a
 1-byte tag (`V`/`A` = video/audio with implicit frame number,
@@ -302,6 +343,28 @@ In containers <= v22 each frame starts with a 12-byte header:
 | payload_len | u32 |
 | reserved | u16 (0) |
 
+- Video payload (v23, container version 24): as v22
+  (below), except tile headers carry a lane code in bits
+  4..5 (0 = 4 rANS lanes, 1 = 2, 2 = 1, 3 reserved/
+  rejected; bits 6..7 reserved, raw tiles are exactly
+  0x01; the encoder writes 2 lanes for coded tiles
+  estimated under 4096 bytes), sign scheme 8 (sign3 x
+  WW-sign class, 7290 contexts) is signalled by ext bit 6
+  with the scheme-field sign bits = 3 (ext bit 6 otherwise
+  rejected), and old-mode EG dk=-2 is old-field EG choice
+  value 3. Full format in src/codec23.h. Always 8-bit
+  RGB; HDR and alpha still use v3.
+- Video payload (v22, container versions 22/23): as v21
+  (below), except eighth exact-costed context schemes
+  (flag7/sign7/mag7/tail5, tail5 via ext2 bit 5), old-mode
+  quant shifts {0..5} jointly exact-costed with an
+  EG-order delta {-1,0,+1} in the old field byte,
+  new-mode EG-order choice and mode/MV variants 2a/2b via
+  ext2, a domain-split gradient-branch predictor retune,
+  Ylift c2 = floor(85*(R-G)/256), an RGB branch-0/1 term
+  (ext bit 5) and encoder-only mode-decision calibration.
+  Full format in src/codec22.h. Always 8-bit RGB; HDR
+  and alpha still use v3.
 - Video payload (v21, container version 21): as v20
   (below), except the payload starts at the frame flag
   byte (no u32 width/height prefix; dimensions come
@@ -440,7 +503,7 @@ In containers <= v22 each frame starts with a 12-byte header:
 
 ### 3.4 Index
 
-The file ends with an index and a 16-byte footer, written by the
+The file ends with an index and a footer, written by the
 encoder after the last frame (v0.4 and later). The full trailer
 layout is:
 
@@ -448,11 +511,37 @@ layout is:
 [ Frame ... ] [ Metadata (only if chapters exist) ] [ Index ] [ Footer ]
 ```
 
-Footer (16 bytes, the last bytes of the file):
+Packed index + footer (container v24): entries tile the
+frame region exactly (first entry at the first frame, each
+next entry where the previous frame ended, last frame
+ending at the trailer; no entries only when the frame
+region is empty). Each entry is a uvarint
+`(offset_delta << 3) | flags` (flags bit 0 type, bit 1
+keyframe, bit 2 explicit frame_no follows; the first
+entry's delta is from the frame-region start, so 0) plus a
+uvarint frame_no only when bit 2 is set. The footer is the
+last bytes of the file: uvarint metadata_len, uvarint
+index_len, u8 tail_len (the footer's own length, 3..11),
+so the metadata/index regions are located by counting back
+from EOF; the count is implicit in the index region
+length. The reader validates exact tiling, exact region
+consumption and cross-checks every entry against its frame
+header. Entries that cannot tile (or a write-only stream,
+where the frame-region start cannot be peeked) fall back
+to the legacy `ZVXI` index/footer inside the v24 file;
+the reader tells it apart by the magic plus the legacy
+index region ending exactly at EOF-16. A structurally
+plausible packed footer whose index/metadata then fails
+validation is corrupt; a tail that cannot be a packed
+footer at all (tail_len out of range, non-canonical
+lengths, regions exceeding the file) means no index.
+
+Footer (16 bytes, containers <= v23 and the legacy
+fallback; the last bytes of the file):
 
 | Field | Size | Value |
 |---|---|---|
-| magic | 4 bytes | `ZVXJ` (compact index, container v23) or `ZVXI` (legacy index; also the fallback inside a v23 file when entries cannot be delta-coded) |
+| magic | 4 bytes | `ZVXJ` (compact index, container v23) or `ZVXI` (legacy index; also the fallback inside a v23/v24 file when entries cannot be delta-coded / cannot tile) |
 | index_offset | u32 | absolute file offset of the index |
 | index_count | u32 | number of index entries |
 | metadata_offset | u32 | absolute file offset of the metadata, or 0 when there are no chapters |
@@ -485,14 +574,19 @@ Legacy index (footer magic `ZVXI`): `u32 count`, then
 
 A player seeks by reading the footer, loading the index, finding
 the last video keyframe at or before the wanted frame, and decoding
-forward from there. A file without a `ZVXJ`/`ZVXI` footer has no index
-(older files); that is not an error. Readers must validate the
-offsets and counts (index_count <= 10,000,000, every entry must
-point at a frame inside the file); anything implausible is corrupt.
+forward from there. A file without an index trailer (no
+`ZVXJ`/`ZVXI` footer, and for v24 no plausible packed
+footer) has no index (older files); that is not an error.
+Readers must validate the offsets and counts (index_count
+<= 10,000,000, every entry must point at a frame inside
+the file); anything implausible is corrupt.
 
 ### 3.5 Metadata
 
-Metadata (at metadata_offset, present only when chapters exist):
+Metadata (at metadata_offset, or the metadata_len region
+before the index in v24; present only when chapters
+exist). In v24 the region must parse exactly to its
+length and chapter_count must be nonzero:
 
 | Field | Size |
 |---|---|

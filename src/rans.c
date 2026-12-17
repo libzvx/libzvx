@@ -602,6 +602,62 @@ size_t zvx_rans_encode_ctx_packed4_stride(
 #undef RANS4_LOOP
 #undef RANS4_STEP
 
+/* Lane-count variant (see rans.h): the generic reverse loop
+ * with the lane chosen by i & (lanes - 1); used for the
+ * 1/2-lane small-tile streams, where the unrolled packed4
+ * loop's ILP does not matter. Same renorm emission order
+ * (shared backward buffer), so the stream is exactly the
+ * packed4 layout with fewer header states. */
+size_t zvx_rans_encode_ctx_packed_lanes(
+    const uint32_t *packed_syms, size_t n, const uint32_t *fc,
+    const uint8_t *ctxmap, int fc_shift, int lanes,
+    uint8_t *out, size_t out_cap)
+{
+    size_t tpos, i;
+    uint32_t x[4] = { ZVX_RANS_L, ZVX_RANS_L, ZVX_RANS_L,
+                      ZVX_RANS_L };
+    int lane;
+    size_t hdr;
+
+    if (packed_syms == NULL || fc == NULL || out == NULL ||
+        n == 0 || fc_shift < 0 || fc_shift > 10 ||
+        (lanes != 1 && lanes != 2 && lanes != 4))
+        return 0;
+    if (out_cap < 2 * n + 16)
+        return 0;
+    pthread_once(&rans_inv_once, rans_inv_init);
+    tpos = out_cap;
+    hdr = (size_t)lanes * 4;
+    for (i = n; i-- > 0;) {
+        uint32_t pk = packed_syms[i];
+        uint32_t ctx = ctxmap != NULL
+                           ? (uint32_t)ctxmap[pk >> 16]
+                           : pk >> 16;
+        uint32_t packed_fc =
+            fc[(ctx << fc_shift) | (pk & 0xffffu)];
+        uint32_t f = packed_fc & 0x1fffu;
+        uint32_t cc = packed_fc >> 13;
+        uint32_t x_max =
+            ((ZVX_RANS_L >> ZVX_RANS_PROB_BITS) << 8) * f;
+        uint32_t rem, st;
+        int li = (int)(i & (size_t)(lanes - 1));
+        if (f == 0)
+            return 0;
+        st = x[li];
+        while (st >= x_max) {
+            out[--tpos] = (uint8_t)(st & 0xffu);
+            st >>= 8;
+        }
+        x[li] = (rans_divmod_fast(st, f, &rem)
+                 << ZVX_RANS_PROB_BITS) +
+                rem + cc;
+    }
+    memmove(out + hdr, out + tpos, out_cap - tpos);
+    for (lane = 0; lane < lanes; lane++)
+        write_u32le(out + 4 * lane, x[lane]);
+    return hdr + (out_cap - tpos);
+}
+
 int zvx_rans_decoder_init(zvx_rans_decoder *d, const uint8_t *data,
                           size_t len)
 {

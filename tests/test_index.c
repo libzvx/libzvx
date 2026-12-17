@@ -587,6 +587,262 @@ static void test_compact_corrupt(void)
     }
 }
 
+
+/* --- packed (container v24) index --- */
+
+/* Minimal v24 header with audio: 64x64, 30/1 fps, packed
+ * video byte 0, 48000 Hz 2-channel 16-bit audio. 15 bytes. */
+static void write_v24_header(FILE *f)
+{
+    static const uint8_t hdr[] = {
+        'Z', 'V', 'X', '1', 24, 0x01, /* magic, version, audio */
+        64, 64, 30, 1, 0x00,         /* w h fps packed */
+        0x80, 0xf7, 0x02,            /* 48000 uvarint */
+        0x01                          /* 2 channels, 16-bit */
+    };
+    fwrite(hdr, 1, sizeof(hdr), f);
+}
+
+static void write_uvarint_test(FILE *f, uint32_t v)
+{
+    do {
+        uint8_t b = (uint8_t)(v & 0x7fu);
+        v >>= 7;
+        if (v != 0)
+            b = (uint8_t)(b | 0x80u);
+        fputc(b, f);
+    } while (v != 0);
+}
+
+/* One packed v24 frame: (payload_len << 2) | tag, [frame_no],
+ * payload bytes. */
+static void write_v24_frame(FILE *f, int is_audio, int explicit_no,
+                            uint32_t frame_no, uint32_t payload_len)
+{
+    uint32_t i;
+    write_uvarint_test(f, (payload_len << 2) |
+                              (is_audio ? 1u : 0u) |
+                              (explicit_no ? 2u : 0u));
+    if (explicit_no)
+        write_uvarint_test(f, frame_no);
+    for (i = 0; i < payload_len; i++)
+        fputc(0, f);
+}
+
+/* V0 key, V1, A0, V7 explicit, with chapters; frames tile
+ * [15, 344). Returns frames-end offset. */
+static long build_packed_file(FILE *f)
+{
+    static const zvx_index_entry entries[] = {
+        { 0, 15, 100, 'V', 1 },
+        { 1, 117, 90, 'V', 0 },
+        { 0, 209, 50, 'A', 0 },
+        { 7, 261, 80, 'V', 1 },
+    };
+    static const zvx_chapter chapters[] = {
+        { 0, (char *)"Intro" },
+        { 7, (char *)"Finale" },
+    };
+    write_v24_header(f);
+    write_v24_frame(f, 0, 0, 0, 100);
+    write_v24_frame(f, 0, 0, 0, 90);
+    write_v24_frame(f, 1, 0, 0, 50);
+    write_v24_frame(f, 0, 1, 7, 80);
+    if (ftell(f) != 344)
+        return -1;
+    if (zvx_write_index_ex(f, entries, 4, chapters, 2, 24) != 0)
+        return -1;
+    return 344;
+}
+
+static void free_index_result(zvx_index_entry *entries,
+                              zvx_chapter *chapters, size_t nch)
+{
+    size_t i;
+    for (i = 0; i < nch; i++)
+        free(chapters[i].title);
+    free(chapters);
+    free(entries);
+}
+
+static void test_packed_roundtrip(void)
+{
+    static const zvx_index_entry expect[] = {
+        { 0, 15, 100, 'V', 1 },
+        { 1, 117, 90, 'V', 0 },
+        { 0, 209, 50, 'A', 0 },
+        { 7, 261, 80, 'V', 1 },
+    };
+    FILE *f = tmpfile();
+    zvx_index_entry *back = NULL;
+    zvx_chapter *back_ch = NULL;
+    size_t count = 0, nchapters = 0, i, pos = 0;
+    int rc;
+
+    if (f == NULL) {
+        CHECK(0, "packed tmpfile");
+        return;
+    }
+    CHECK(build_packed_file(f) == 344, "packed index written");
+    CHECK(zvx_index_frames_end(f) == 344,
+          "packed frames end is metadata start");
+    rc = zvx_read_index(f, &back, &count, &back_ch, &nchapters);
+    CHECK(rc == 0 && count == 4 && nchapters == 2,
+          "packed index read back");
+    for (i = 0; i < 4 && i < count; i++) {
+        char name[64];
+        snprintf(name, sizeof(name), "packed entry %zu matches", i);
+        CHECK(back[i].frame_no == expect[i].frame_no &&
+                  back[i].offset == expect[i].offset &&
+                  back[i].payload_len == expect[i].payload_len &&
+                  back[i].type == expect[i].type &&
+                  back[i].keyframe == expect[i].keyframe,
+              name);
+    }
+    if (nchapters == 2)
+        CHECK(back_ch[1].start_frame == 7 &&
+                  strcmp(back_ch[1].title, "Finale") == 0,
+              "packed chapters match");
+    CHECK(zvx_index_find_keyframe(back, count, 5, &pos) == 0 &&
+              pos == 0,
+          "packed find keyframe before gap");
+    free_index_result(back, back_ch, nchapters);
+    fclose(f);
+}
+
+static void test_packed_fallback_empty(void)
+{
+    /* A subset index cannot tile: legacy fallback in v24. */
+    static const zvx_index_entry subset[] = {
+        { 1, 117, 90, 'V', 0 },
+    };
+    static const zvx_chapter chapters[] = {
+        { 0, (char *)"Only" },
+    };
+    FILE *f = tmpfile();
+    zvx_index_entry *back = NULL;
+    zvx_chapter *back_ch = NULL;
+    size_t count = 0, nchapters = 0;
+    int rc;
+
+    if (f == NULL) {
+        CHECK(0, "packed fallback tmpfile");
+        return;
+    }
+    write_v24_header(f);
+    write_v24_frame(f, 0, 0, 0, 100);
+    write_v24_frame(f, 0, 0, 0, 90);
+    rc = zvx_write_index_ex(f, subset, 1, NULL, 0, 24);
+    CHECK(rc == 1, "subset entries fall back to legacy index");
+    rc = zvx_read_index(f, &back, &count, &back_ch, &nchapters);
+    CHECK(rc == 0 && count == 1 && back[0].frame_no == 1 &&
+              back[0].payload_len == 90,
+          "packed fallback index read back");
+    free_index_result(back, back_ch, nchapters);
+    back = NULL;
+    back_ch = NULL;
+    fclose(f);
+
+    /* Empty index, no frames: packed form. */
+    f = tmpfile();
+    if (f == NULL) {
+        CHECK(0, "packed empty tmpfile");
+        return;
+    }
+    write_v24_header(f);
+    rc = zvx_write_index_ex(f, NULL, 0, NULL, 0, 24);
+    CHECK(rc == 0, "packed empty index written");
+    CHECK(zvx_index_frames_end(f) == 15,
+          "packed empty frames end is header end");
+    rc = zvx_read_index(f, &back, &count, &back_ch, &nchapters);
+    CHECK(rc == 0 && count == 0 && nchapters == 0,
+          "packed empty index read back");
+    free_index_result(back, back_ch, nchapters);
+    back = NULL;
+    back_ch = NULL;
+    fclose(f);
+
+    /* Chapters only, no frames. */
+    f = tmpfile();
+    if (f == NULL) {
+        CHECK(0, "packed chapters-only tmpfile");
+        return;
+    }
+    write_v24_header(f);
+    rc = zvx_write_index_ex(f, NULL, 0, chapters, 1, 24);
+    CHECK(rc == 0, "packed chapters-only index written");
+    rc = zvx_read_index(f, &back, &count, &back_ch, &nchapters);
+    CHECK(rc == 0 && count == 0 && nchapters == 1 &&
+              strcmp(back_ch[0].title, "Only") == 0,
+          "packed chapters-only index read back");
+    free_index_result(back, back_ch, nchapters);
+    fclose(f);
+
+    /* No trailer at all: last payload byte 0 is not a
+     * plausible tail_len, so this is "no index", not corrupt. */
+    f = tmpfile();
+    if (f == NULL) {
+        CHECK(0, "packed no-index tmpfile");
+        return;
+    }
+    write_v24_header(f);
+    write_v24_frame(f, 0, 0, 0, 100);
+    rc = zvx_read_index(f, &back, &count, &back_ch, &nchapters);
+    CHECK(rc == 1, "v24 file without trailer returns 1");
+    CHECK(zvx_index_frames_end(f) == -1,
+          "v24 frames end is -1 without trailer");
+    fclose(f);
+}
+
+static void test_packed_corrupt(void)
+{
+    /* Patch one byte of a valid packed file at a time. The
+     * metadata region is 27 bytes and the index 8 bytes
+     * (entries 1+2+2+3), footer 3 bytes: file size 382. */
+    static const struct {
+        const char *name;
+        long offset; /* absolute, or negative from EOF */
+        int byte;
+        int expect;  /* read_index return */
+    } patch[] = {
+        { "tail_len out of range", -1, 12, 1 },
+        { "first delta nonzero", 344 + 27, 10, -1 },
+        { "metadata_len non-canonical", -3, 0x9b, -2 },
+        { "index_len too large", -2, 0x7f, -2 },
+    };
+    size_t i;
+
+    for (i = 0; i < 4; i++) {
+        FILE *f = tmpfile();
+        zvx_index_entry *back = NULL;
+        zvx_chapter *back_ch = NULL;
+        size_t count = 0, nchapters = 0;
+        char name[80];
+        int rc;
+
+        snprintf(name, sizeof(name), "packed corrupt: %s",
+                 patch[i].name);
+        if (f == NULL || build_packed_file(f) < 0) {
+            CHECK(0, name);
+            if (f != NULL)
+                fclose(f);
+            continue;
+        }
+        if (patch[i].offset < 0)
+            fseek(f, patch[i].offset, SEEK_END);
+        else
+            fseek(f, patch[i].offset, SEEK_SET);
+        fputc(patch[i].byte, f);
+        rc = zvx_read_index(f, &back, &count, &back_ch, &nchapters);
+        if (patch[i].expect == -2)
+            CHECK(rc != 0 && back == NULL, name);
+        else
+            CHECK(rc == patch[i].expect && back == NULL, name);
+        free_index_result(back, back_ch, nchapters);
+        fclose(f);
+    }
+}
+
 int main(void)
 {
     test_roundtrip();
@@ -598,6 +854,9 @@ int main(void)
     test_compact_roundtrip();
     test_compact_fallback();
     test_compact_corrupt();
+    test_packed_roundtrip();
+    test_packed_fallback_empty();
+    test_packed_corrupt();
 
     if (failures == 0) {
         printf("all tests passed\n");

@@ -246,7 +246,8 @@ def write_benchmarks_md(results, path):
         "- Encode and decode times are the median of 3 runs each",
         "  (`time.perf_counter` around the whole process).",
         "- Machine: this VM (1.5 shared CPUs), ffmpeg 8.1.2.",
-        "  `zvxenc` encodes multithreaded (ZVX_THREADS, default 16;",
+        "  `zvxenc` encodes multithreaded (ZVX_THREADS, default",
+        "  capped at the online CPU count;",
         "  outputs are byte-identical at any thread count — see",
         "  `bench/encode_speed.py`); FFV1 uses `-level 3",
         "  -slices 4`; x264 lossless uses `-qp 0 -preset medium` with",
@@ -306,7 +307,8 @@ def write_benchmarks_md(results, path):
                 f"{f'{sp:.2f}x' if sp else '—'} |")
         lines += [
             "",
-            "Thread count is `ZVX_THREADS` (1..64, default 16). On this",
+            "Thread count is `ZVX_THREADS` (1..64, default capped",
+            "at the online CPU count). On this",
             "shared-CPU VM the gain is modest; a machine with more real",
             "cores should see more. Raw numbers:",
             "`bench/encode_speed.json`.",

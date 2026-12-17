@@ -22,7 +22,8 @@ bit-exact (sha256 of the decoded raw matches the source).
 - Encode and decode times are the median of 3 runs each
   (`time.perf_counter` around the whole process).
 - Machine: this VM (1.5 shared CPUs), ffmpeg 8.1.2.
-  `zvxenc` encodes multithreaded (ZVX_THREADS, default 16;
+  `zvxenc` encodes multithreaded (ZVX_THREADS, default
+  capped at the online CPU count;
   outputs are byte-identical at any thread count — see
   `bench/encode_speed.py`); FFV1 uses `-level 3
   -slices 4`; x264 lossless uses `-qp 0 -preset medium` with
@@ -37,33 +38,33 @@ bit-exact (sha256 of the decoded raw matches the source).
 
 | Codec | File size | % of raw | vs FFV1 | Encode | Decode |
 |-------|----------:|---------:|--------:|-------:|-------:|
-| ZVX | 30.6 KiB | 0.23% | 0.01x | 1.21 s | 0.20 s |
-| FFV1 | 1.99 MiB | 15.13% | — | 0.29 s | 0.36 s |
-| x264rgb lossless | 140.4 KiB | 1.04% | 0.07x | 0.16 s | 0.10 s |
+| ZVX | 30.0 KiB | 0.22% | 0.01x | 1.19 s | 0.23 s |
+| FFV1 | 1.99 MiB | 15.13% | — | 0.31 s | 0.29 s |
+| x264rgb lossless | 140.4 KiB | 1.04% | 0.07x | 0.13 s | 0.15 s |
 
 ## pan — 1280x720x30 (raw 79.10 MiB)
 
 | Codec | File size | % of raw | vs FFV1 | Encode | Decode |
 |-------|----------:|---------:|--------:|-------:|-------:|
-| ZVX | 23.5 KiB | 0.03% | 0.00x | 2.31 s | 0.88 s |
-| FFV1 | 6.01 MiB | 7.60% | — | 1.01 s | 0.82 s |
-| x264rgb lossless | 3.62 MiB | 4.57% | 0.60x | 1.85 s | 0.71 s |
+| ZVX | 22.0 KiB | 0.03% | 0.00x | 2.16 s | 1.00 s |
+| FFV1 | 6.01 MiB | 7.60% | — | 1.12 s | 0.86 s |
+| x264rgb lossless | 3.62 MiB | 4.57% | 0.60x | 1.87 s | 0.88 s |
 
 ## noise — 320x240x30 (raw 6.59 MiB)
 
 | Codec | File size | % of raw | vs FFV1 | Encode | Decode |
 |-------|----------:|---------:|--------:|-------:|-------:|
-| ZVX | 6.59 MiB | 100.01% | 0.90x | 2.36 s | 0.02 s |
+| ZVX | 6.59 MiB | 100.01% | 0.90x | 2.57 s | 0.04 s |
 | FFV1 | 7.31 MiB | 110.96% | — | 0.29 s | 0.31 s |
-| x264rgb lossless | 6.61 MiB | 100.29% | 0.90x | 0.26 s | 0.08 s |
+| x264rgb lossless | 6.61 MiB | 100.29% | 0.90x | 0.25 s | 0.09 s |
 
 ## footage — 1280x720x30 (raw 79.10 MiB)
 
 | Codec | File size | % of raw | vs FFV1 | Encode | Decode |
 |-------|----------:|---------:|--------:|-------:|-------:|
-| ZVX | 23.75 MiB | 30.02% | 0.85x | 9.39 s | 3.39 s |
-| FFV1 | 27.87 MiB | 35.23% | — | 2.11 s | 1.92 s |
-| x264rgb lossless | 44.76 MiB | 56.59% | 1.61x | 12.38 s | 11.58 s |
+| ZVX | 23.74 MiB | 30.01% | 0.85x | 8.86 s | 3.70 s |
+| FFV1 | 27.87 MiB | 35.23% | — | 2.13 s | 2.24 s |
+| x264rgb lossless | 44.76 MiB | 56.59% | 1.61x | 11.12 s | 6.75 s |
 
 ## Encode speed (multithreaded, v0.6)
 
@@ -71,14 +72,15 @@ ZVX encode of the pan 1280x720x30 clip (median of 3 runs; outputs byte-identical
 
 | Threads | Encode (median) | Speedup |
 |--------:|----------------:|--------:|
-| 1 | 8.87 s | — |
-| 4 | 7.26 s | 1.22x |
+| 1 | 2.57 s | — |
+| 4 | 1.98 s | 1.29x |
 
-Thread count is `ZVX_THREADS` (1..64, default 16). On this
+Thread count is `ZVX_THREADS` (1..64, default capped
+at the online CPU count). On this
 shared-CPU VM the gain is modest; a machine with more real
 cores should see more. Raw numbers:
 `bench/encode_speed.json`.
 
 ## Reading
 
-Measured on this VM, on ball ZVX is 0.01x the size of FFV1 (0.2% vs 15.1% of raw); on pan ZVX is 0.00x the size of FFV1 (0.0% vs 7.6% of raw); on noise ZVX is 0.90x the size of FFV1 (100.0% vs 111.0% of raw); on footage ZVX is 0.85x the size of FFV1 (30.0% vs 35.2% of raw). Against lossless x264rgb, on ball ZVX is 0.22x the size of lossless x264rgb; on pan ZVX is 0.01x the size of lossless x264rgb; on noise ZVX is 1.00x the size of lossless x264rgb; on footage ZVX is 0.53x the size of lossless x264rgb. On pure noise ZVX stores essentially the raw frame (raw fallback, as designed — incompressible data cannot be compressed losslessly), so it neither wins nor loses there; FFV1 behaves the same way. ZVX's win on smooth synthetic content comes from its inter prediction and rANS coding, but these are clean synthetic clips — real camera footage with sensor noise and fine texture compresses worse for every codec here. On real camera footage (ParkJoy, first 30 frames at 1280x720) ZVX is 0.85x the size of FFV1 (30.0% vs 35.2% of raw), so the synthetic-clip gap does not fully survive sensor noise and fine texture — that is the honest number to quote.
+Measured on this VM, on ball ZVX is 0.01x the size of FFV1 (0.2% vs 15.1% of raw); on pan ZVX is 0.00x the size of FFV1 (0.0% vs 7.6% of raw); on noise ZVX is 0.90x the size of FFV1 (100.0% vs 111.0% of raw); on footage ZVX is 0.85x the size of FFV1 (30.0% vs 35.2% of raw). Against lossless x264rgb, on ball ZVX is 0.21x the size of lossless x264rgb; on pan ZVX is 0.01x the size of lossless x264rgb; on noise ZVX is 1.00x the size of lossless x264rgb; on footage ZVX is 0.53x the size of lossless x264rgb. On pure noise ZVX stores essentially the raw frame (raw fallback, as designed — incompressible data cannot be compressed losslessly), so it neither wins nor loses there; FFV1 behaves the same way. ZVX's win on smooth synthetic content comes from its inter prediction and rANS coding, but these are clean synthetic clips — real camera footage with sensor noise and fine texture compresses worse for every codec here. On real camera footage (ParkJoy, first 30 frames at 1280x720) ZVX is 0.85x the size of FFV1 (30.0% vs 35.2% of raw), so the synthetic-clip gap does not fully survive sensor noise and fine texture — that is the honest number to quote.

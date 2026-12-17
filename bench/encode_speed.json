@@ -5,26 +5,26 @@
   "threads": {
     "1": {
       "encode_s": [
-        8.828074630000629,
-        8.879586503997416,
-        8.868258492999303
+        2.8108515379999517,
+        2.5661764440001207,
+        2.490046521000295
       ],
-      "encode_s_median": 8.868258492999303,
-      "size_bytes": 587395,
-      "sha256": "a9c683bb30fc0c85253136bedcb06ce65dfa75789df5504493cdf7a8b545fa48",
+      "encode_s_median": 2.5661764440001207,
+      "size_bytes": 22561,
+      "sha256": "e29a7a6a7d89d00fec0e7ee66fbca273c84d13e55e1a726a081b8cb7d241e0ee",
       "identical_to_1_thread": true
     },
     "4": {
       "encode_s": [
-        7.110115068000596,
-        7.258492618999298,
-        7.478593586001807
+        1.978255932999673,
+        1.9833410740002364,
+        1.99217833900002
       ],
-      "encode_s_median": 7.258492618999298,
-      "size_bytes": 587395,
-      "sha256": "a9c683bb30fc0c85253136bedcb06ce65dfa75789df5504493cdf7a8b545fa48",
+      "encode_s_median": 1.9833410740002364,
+      "size_bytes": 22561,
+      "sha256": "e29a7a6a7d89d00fec0e7ee66fbca273c84d13e55e1a726a081b8cb7d241e0ee",
       "identical_to_1_thread": true,
-      "speedup_vs_first": 1.2217768837825087
+      "speedup_vs_first": 1.2938654261943727
     }
   },
   "decode_bit_exact": true

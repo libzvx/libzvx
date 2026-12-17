@@ -1,16 +1,17 @@
 /* index.c - seek index + chapters for ZVX files (v0.4; compact
- * index for container v23).
+ * index for container v23, packed index/footer for v24).
  *
- * The writer appends metadata (only when chapters exist), the index
- * and a 16-byte footer after the last frame. The reader seeks to
- * EOF-16: a missing "ZVXI"/"ZVXJ" magic means the file simply has
- * no index (older file, not an error). "ZVXI" is the legacy index
- * (20-byte entries), "ZVXJ" the compact v23 index (delta-coded
- * entries; see index.h). Offsets and counts are validated before
- * anything is trusted: index_count <= 10,000,000, chapter_count
- * <= 10000, title_len <= 1024, every offset must stay inside the
- * frame region, and compact entries are cross-checked against
- * the frame header they point at.
+ * The writer appends metadata (only when chapters exist), the
+ * index and a footer after the last frame: the 16-byte
+ * "ZVXI"/"ZVXJ" footer for the legacy/compact forms, or the
+ * length-prefixed packed footer for v24 (see index.h for the
+ * layouts and the legacy-fallback discriminator). Offsets and
+ * counts are validated before anything is trusted:
+ * index_count <= 10,000,000, chapter_count <= 10000,
+ * title_len <= 1024, every offset must stay inside the frame
+ * region, v24 packed entries must tile it exactly, and compact
+ * entries are cross-checked against the frame header they
+ * point at.
  */
 #include "index.h"
 
@@ -155,11 +156,14 @@ static int read_uvarint32_file(FILE *f, uint32_t *out)
 
 /* Container version + frame-region start from the file header,
  * without disturbing the position. Returns the version, or -1
- * when the header cannot be read. *header_end (when non-NULL)
- * gets 32, plus 8 with an audio descriptor. */
+ * when the header cannot be read (write-only stream, too
+ * short, bad magic, or a malformed v24 descriptor).
+ * *header_end (when non-NULL) gets the frame-region start:
+ * 32 (+8 with audio) up to v23, the packed descriptor end
+ * for v24. */
 static int peek_header(FILE *f, uint64_t *header_end)
 {
-    uint8_t hdr[6];
+    uint8_t hdr[64];
     long pos = ftell(f);
     size_t got;
 
@@ -168,17 +172,49 @@ static int peek_header(FILE *f, uint64_t *header_end)
     got = fread(hdr, 1, sizeof(hdr), f);
     if (fseek(f, pos, SEEK_SET) != 0)
         return -1;
-    if (got != sizeof(hdr) || memcmp(hdr, "ZVX1", 4) != 0)
+    if (got < 6 || memcmp(hdr, "ZVX1", 4) != 0)
         return -1;
-    if (header_end != NULL)
-        *header_end = 32 + ((hdr[5] & 0x01u) != 0 ? 8 : 0);
-    return hdr[4];
+    if (hdr[4] != 24) {
+        if (header_end != NULL)
+            *header_end = 32 + ((hdr[5] & 0x01u) != 0 ? 8 : 0);
+        return hdr[4];
+    }
+    {
+        /* v24: uvarint w/h/fps_num/fps_den + packed byte,
+         * then the audio descriptor when flag bit 0 is set. */
+        size_t p = 6;
+        uint64_t v;
+        int i;
+        for (i = 0; i < 4; i++)
+            if (parse_uvarint(hdr, &p, got, 5, &v) != 0)
+                return -1;
+        if (p >= got || (hdr[p] & 0x80u) != 0)
+            return -1;
+        p++;
+        if ((hdr[5] & 0x01u) != 0) {
+            unsigned apacked;
+            if (parse_uvarint(hdr, &p, got, 5, &v) != 0)
+                return -1;
+            if (p >= got || (hdr[p] & 0x80u) != 0)
+                return -1;
+            apacked = hdr[p++];
+            if ((apacked & 0x3fu) == 63u) {
+                if (parse_uvarint(hdr, &p, got, 5, &v) != 0 ||
+                    v < 64 || v > 0xffffu)
+                    return -1;
+            }
+        }
+        if (header_end != NULL)
+            *header_end = p;
+        return 24;
+    }
 }
 
 /* --- writer --- */
 
 static int write_metadata(FILE *f, const zvx_chapter *chapters,
-                          size_t nchapters, long *meta_off_out)
+                          size_t nchapters, long *meta_off_out,
+                          int legacy_u32)
 {
     uint8_t buf[20];
     size_t i;
@@ -187,7 +223,8 @@ static int write_metadata(FILE *f, const zvx_chapter *chapters,
     if (nchapters == 0)
         return 0;
     *meta_off_out = ftell(f);
-    if (*meta_off_out < 0 || *meta_off_out > 0xffffffffL)
+    if (*meta_off_out < 0 ||
+        (legacy_u32 && *meta_off_out > 0xffffffffL))
         return -1;
     write_u32le(buf, (uint32_t)nchapters);
     if (fwrite(buf, 1, 4, f) != 4)
@@ -247,7 +284,7 @@ int zvx_write_index(FILE *f, const zvx_index_entry *entries, size_t count,
 
     if (!write_args_valid(f, entries, count, chapters, nchapters))
         return -1;
-    if (write_metadata(f, chapters, nchapters, &meta_off) != 0)
+    if (write_metadata(f, chapters, nchapters, &meta_off, 1) != 0)
         return -1;
 
     idx_off = ftell(f);
@@ -269,29 +306,38 @@ int zvx_write_index(FILE *f, const zvx_index_entry *entries, size_t count,
     return write_footer(f, "ZVXI", idx_off, count, meta_off);
 }
 
-static int check_v23_frame_header(FILE *f, uint64_t offset,
-                                  uint64_t frames_end, uint8_t type,
-                                  uint32_t frame_no,
-                                  uint32_t implicit_no,
-                                  uint32_t *payload_len_out,
-                                  uint64_t *end_out);
+static int check_compact_frame_header(FILE *f, uint64_t offset,
+                                      uint64_t frames_end,
+                                      uint8_t type,
+                                      uint32_t frame_no,
+                                      uint32_t implicit_no,
+                                      int version,
+                                      uint32_t *payload_len_out,
+                                      uint64_t *end_out);
 
-/* Can these entries be written as a compact index? They must be
- * in file order, non-overlapping, and inside the frame region
- * [header_end, frames_end), where each entry's end uses the
- * compact frame-header length implied by the implicit counter
- * rule. Frame numbers of any shape are fine (the explicit form
+/* Can these entries be written as a compact (v23) or packed
+ * (v24) index? v23: in file order, non-overlapping, inside the
+ * frame region [header_end, frames_end). v24 additionally
+ * requires exact tiling of the frame region (first entry at
+ * header_end, each next entry where the previous frame ended,
+ * last frame ending at frames_end; no entries only when the
+ * frame region is empty), which is what makes the packed
+ * footer unambiguous to validate. Each entry's end uses the
+ * frame-header length implied by the implicit counter rule.
+ * Frame numbers of any shape are fine (the explicit form
  * covers gaps). The entries themselves are the caller's word,
  * as with the legacy writer; the reader cross-checks them
  * against the frame headers before trusting them. */
 static int compact_representable(const zvx_index_entry *entries,
                                  size_t count, uint64_t header_end,
-                                 uint64_t frames_end)
+                                 uint64_t frames_end, int version)
 {
     uint32_t next_no[2] = { 0, 0 }; /* video, audio */
     uint64_t prev_offset = 0, prev_end = 0;
     size_t i;
 
+    if (version == 24 && count == 0)
+        return frames_end == header_end;
     for (i = 0; i < count; i++) {
         const zvx_index_entry *e = &entries[i];
         int is_audio, explicit_no;
@@ -303,18 +349,36 @@ static int compact_representable(const zvx_index_entry *entries,
             return 0;
         is_audio = e->type == 'A';
         explicit_no = e->frame_no != next_no[is_audio];
-        hdr_len = 1 + (explicit_no ? uvarint_len(e->frame_no) : 0) +
-                  uvarint_len(e->payload_len);
+        if (version == 24) {
+            uint32_t tag = (is_audio ? 1u : 0u) |
+                           (explicit_no ? 2u : 0u);
+            hdr_len = uvarint_len(((uint64_t)e->payload_len << 2) |
+                                  tag) +
+                      (explicit_no ? uvarint_len(e->frame_no) : 0);
+        } else {
+            hdr_len = 1 +
+                      (explicit_no ? uvarint_len(e->frame_no) : 0) +
+                      uvarint_len(e->payload_len);
+        }
         end = e->offset + hdr_len + e->payload_len;
         if (e->offset < header_end || end > frames_end ||
             end < e->offset)
             return 0;
-        if (i > 0 && (e->offset <= prev_offset || e->offset < prev_end))
+        if (version == 24) {
+            if (i == 0 ? e->offset != header_end
+                       : e->offset != prev_end)
+                return 0;
+        } else if (i > 0 &&
+                   (e->offset <= prev_offset ||
+                    e->offset < prev_end)) {
             return 0;
+        }
         next_no[is_audio] = e->frame_no + 1;
         prev_offset = e->offset;
         prev_end = end;
     }
+    if (version == 24 && prev_end != frames_end)
+        return 0;
     return 1;
 }
 
@@ -322,42 +386,55 @@ int zvx_write_index_ex(FILE *f, const zvx_index_entry *entries,
                        size_t count, const zvx_chapter *chapters,
                        size_t nchapters, int container_version)
 {
-    long meta_off, idx_off, frames_end;
+    long meta_off, idx_off, frames_end, meta_start;
     uint64_t header_end = 0;
     uint32_t next_no[2] = { 0, 0 };
     uint64_t prev_offset = 0;
     size_t i;
 
-    if (container_version != 23)
+    if (container_version != 23 && container_version != 24)
         return zvx_write_index(f, entries, count, chapters, nchapters);
     if (!write_args_valid(f, entries, count, chapters, nchapters))
         return -1;
     frames_end = ftell(f);
     if (frames_end < 0)
         return -1;
-    /* The stream may be write-only (the encoder's is), so the
-     * header can only be checked when it is readable; otherwise
-     * container_version is trusted, as with the legacy writer.
-     * header_end is then the minimum (no audio descriptor). */
+    /* The stream may be write-only, so the header can only be
+     * checked when it is readable; otherwise container_version
+     * is trusted, as with the legacy writer. For v23 the
+     * frame-region start is then the minimum (no audio
+     * descriptor); for v24 it is unknown, and exact tiling
+     * cannot be verified, so the legacy index is written. */
     {
         int peeked = peek_header(f, &header_end);
-        if (peeked != -1 && peeked != 23)
-            return -1; /* compact index needs a v23 header */
-        if (peeked == -1)
+        if (peeked != -1 && peeked != container_version)
+            return -1; /* compact index needs a matching header */
+        if (peeked == -1) {
+            if (container_version == 24)
+                return zvx_write_index(f, entries, count, chapters,
+                                       nchapters) == 0
+                           ? 1
+                           : -1;
             header_end = 32;
+        }
     }
     if (!compact_representable(entries, count, header_end,
-                               (uint64_t)frames_end)) {
-        /* Still a valid v23 file, just with the legacy index. */
+                               (uint64_t)frames_end,
+                               container_version)) {
+        /* Still a valid file, just with the legacy index. */
         return zvx_write_index(f, entries, count, chapters,
                                nchapters) == 0
                    ? 1
                    : -1;
     }
-    if (write_metadata(f, chapters, nchapters, &meta_off) != 0)
+    meta_start = ftell(f);
+    if (meta_start < 0 ||
+        write_metadata(f, chapters, nchapters, &meta_off,
+                       container_version == 23) != 0)
         return -1;
     idx_off = ftell(f);
-    if (idx_off < 0 || idx_off > 0xffffffffL)
+    if (idx_off < 0 ||
+        (container_version == 23 && idx_off > 0xffffffffL))
         return -1;
     for (i = 0; i < count; i++) {
         const zvx_index_entry *e = &entries[i];
@@ -366,58 +443,168 @@ int zvx_write_index_ex(FILE *f, const zvx_index_entry *entries,
         uint8_t flags = (uint8_t)((is_audio ? 0x01u : 0u) |
                                   (e->keyframe ? 0x02u : 0u) |
                                   (explicit_no ? 0x04u : 0u));
-        uint64_t delta = i == 0 ? e->offset : e->offset - prev_offset;
+        uint64_t delta = i == 0 ? (container_version == 24
+                                       ? e->offset - header_end
+                                       : e->offset)
+                                : e->offset - prev_offset;
 
-        if (write_uvarint(f, delta) != 0)
-            return -1;
-        if (fwrite(&flags, 1, 1, f) != 1)
-            return -1;
+        if (container_version == 24) {
+            if (write_uvarint(f, (delta << 3) | flags) != 0)
+                return -1;
+        } else {
+            if (write_uvarint(f, delta) != 0)
+                return -1;
+            if (fwrite(&flags, 1, 1, f) != 1)
+                return -1;
+        }
         if (explicit_no && write_uvarint(f, e->frame_no) != 0)
             return -1;
         next_no[is_audio] = e->frame_no + 1;
         prev_offset = e->offset;
     }
-    return write_footer(f, "ZVXJ", idx_off, count, meta_off);
+    if (container_version == 23)
+        return write_footer(f, "ZVXJ", idx_off, count, meta_off);
+    {
+        /* Packed footer: metadata_len, index_len, tail_len
+         * (the footer's own length). */
+        long index_end = ftell(f);
+        uint64_t meta_len, index_len;
+        uint8_t tail_len;
+        if (index_end < 0)
+            return -1;
+        meta_len = (uint64_t)(idx_off - meta_start);
+        index_len = (uint64_t)(index_end - idx_off);
+        tail_len = (uint8_t)(uvarint_len(meta_len) +
+                             uvarint_len(index_len) + 1);
+        if (write_uvarint(f, meta_len) != 0 ||
+            write_uvarint(f, index_len) != 0 ||
+            fwrite(&tail_len, 1, 1, f) != 1)
+            return -1;
+        return 0;
+    }
 }
 
 /* --- reader --- */
 
 typedef struct {
-    uint32_t index_offset;
-    uint32_t index_count;
-    uint32_t metadata_offset;
     long file_size;
-    int compact; /* footer magic "ZVXJ" */
+    int version;       /* peeked container version, -1 unknown */
+    uint64_t header_end;
+    int form;          /* 0 none, 1 legacy, 2 compact v23,
+                          3 packed v24 */
+    uint32_t index_offset;   /* legacy / compact v23 */
+    uint32_t index_count;    /* legacy / compact v23 */
+    uint32_t metadata_offset; /* legacy / compact v23 */
+    uint64_t meta_len;       /* packed v24 */
+    uint64_t index_len;      /* packed v24 */
+    uint64_t frames_end;     /* packed v24 */
 } footer_info;
 
-/* Returns 0 = footer present, 1 = no footer, -1 = I/O error. */
+/* Analyse the trailer. Returns 0 = trailer present (ft->form
+ * says which), 1 = no index in this file, -1 = I/O error,
+ * -2 = a trailer candidate that is structurally corrupt.
+ * Discriminator (see index.h): a "ZVXI" footer whose legacy
+ * index region ends exactly at EOF-16 is the legacy form
+ * (including the v24 fallback); otherwise a v24 file's packed
+ * footer is tried (tail_len byte, canonical length uvarints,
+ * regions fitting inside the file after the header). A packed
+ * footer that passes those structural checks but whose
+ * index/metadata then fails validation is corrupt, decided by
+ * the caller; a tail that cannot be a packed footer at all
+ * means no index. */
 static int read_footer(FILE *f, footer_info *ft)
 {
     uint8_t buf[16];
     long size;
+    int have_magic = 0, magic_compact = 0;
 
+    memset(ft, 0, sizeof(*ft));
+    ft->version = -1;
     if (fseek(f, 0, SEEK_END) != 0)
         return -1;
     size = ftell(f);
     if (size < 0)
         return -1;
     ft->file_size = size;
-    if (size < 16)
+    ft->version = peek_header(f, &ft->header_end);
+    if (size >= 16) {
+        if (fseek(f, size - 16, SEEK_SET) != 0)
+            return -1;
+        if (fread(buf, 1, 16, f) != 16)
+            return -1;
+        if (memcmp(buf, "ZVXI", 4) == 0) {
+            have_magic = 1;
+        } else if (memcmp(buf, "ZVXJ", 4) == 0) {
+            have_magic = 1;
+            magic_compact = 1;
+        }
+        if (have_magic) {
+            ft->index_offset = read_u32le(buf + 4);
+            ft->index_count = read_u32le(buf + 8);
+            ft->metadata_offset = read_u32le(buf + 12);
+        }
+    }
+    if (have_magic && !magic_compact) {
+        /* Legacy form; in a v24 file require the exact region
+         * bound so a packed trailer that happens to contain
+         * "ZVXI" at EOF-16 is not mistaken for it. */
+        int exact = ft->index_offset != 0 &&
+                    (uint64_t)ft->index_offset + 4 +
+                            (uint64_t)ft->index_count * 20 ==
+                        (uint64_t)(size - 16);
+        if (ft->version != 24 || exact) {
+            ft->form = 1;
+            return 0;
+        }
+        /* v24 with a non-exact ZVXI: try the packed footer;
+         * if that fails too, the magic makes it corrupt. */
+    } else if (have_magic && magic_compact && ft->version != 24) {
+        ft->form = 2;
+        return 0;
+    }
+    if (ft->version == 24 && size >= 3) {
+        uint8_t tail[11];
+        unsigned tail_len;
+        size_t pos;
+        uint64_t meta_len, index_len, frames_end;
+
+        if (fseek(f, size - 1, SEEK_SET) != 0)
+            return -1;
+        if (fread(tail, 1, 1, f) != 1)
+            return -1;
+        tail_len = tail[0];
+        if (tail_len >= 3 && tail_len <= 11 &&
+            (long)tail_len <= size) {
+            if (fseek(f, size - (long)tail_len, SEEK_SET) != 0)
+                return -1;
+            if (fread(tail, 1, tail_len, f) != tail_len)
+                return -1;
+            pos = 0;
+            if (parse_uvarint(tail, &pos, tail_len - 1, 10,
+                              &meta_len) == 0 &&
+                parse_uvarint(tail, &pos, tail_len - 1, 10,
+                              &index_len) == 0 &&
+                pos == tail_len - 1 &&
+                meta_len <= (uint64_t)size &&
+                index_len <= (uint64_t)size &&
+                meta_len + index_len + tail_len <=
+                    (uint64_t)size) {
+                frames_end = (uint64_t)size - tail_len -
+                             index_len - meta_len;
+                if (frames_end >= ft->header_end) {
+                    ft->form = 3;
+                    ft->meta_len = meta_len;
+                    ft->index_len = index_len;
+                    ft->frames_end = frames_end;
+                    return 0;
+                }
+            }
+        }
+        if (have_magic)
+            return -2; /* ZVXI/ZVXJ magic but no valid trailer */
         return 1;
-    if (fseek(f, size - 16, SEEK_SET) != 0)
-        return -1;
-    if (fread(buf, 1, 16, f) != 16)
-        return -1;
-    if (memcmp(buf, "ZVXI", 4) == 0)
-        ft->compact = 0;
-    else if (memcmp(buf, "ZVXJ", 4) == 0)
-        ft->compact = 1;
-    else
-        return 1;
-    ft->index_offset = read_u32le(buf + 4);
-    ft->index_count = read_u32le(buf + 8);
-    ft->metadata_offset = read_u32le(buf + 12);
-    return 0;
+    }
+    return have_magic ? -2 : 1;
 }
 
 long zvx_index_frames_end(FILE *f)
@@ -428,6 +615,8 @@ long zvx_index_frames_end(FILE *f)
         return -1;
     if (read_footer(f, &ft) != 0)
         return -1;
+    if (ft.form == 3)
+        return (long)ft.frames_end;
     if (ft.index_offset == 0 ||
         (long)ft.index_offset > ft.file_size - 16)
         return -1;
@@ -449,20 +638,22 @@ static void free_chapters(zvx_chapter *chapters, size_t n)
     free(chapters);
 }
 
-/* Cross-check one entry against the v23 frame header at its
- * offset: tag/type must match, an explicit header frame number
- * must equal the entry's, an implicit header means the entry
- * number must be the implicit one, and the payload must end
- * inside the frame region. On success *payload_len_out and
- * *end_out describe the frame. Returns 0 on success. */
-static int check_v23_frame_header(FILE *f, uint64_t offset,
-                                  uint64_t frames_end, uint8_t type,
-                                  uint32_t frame_no,
-                                  uint32_t implicit_no,
-                                  uint32_t *payload_len_out,
-                                  uint64_t *end_out)
+/* Cross-check one entry against the compact (v23) or packed
+ * (v24) frame header at its offset: type must match, an
+ * explicit header frame number must equal the entry's, an
+ * implicit header means the entry number must be the implicit
+ * one, and the payload must end inside the frame region. On
+ * success *payload_len_out and *end_out describe the frame.
+ * Returns 0 on success. */
+static int check_compact_frame_header(FILE *f, uint64_t offset,
+                                      uint64_t frames_end,
+                                      uint8_t type,
+                                      uint32_t frame_no,
+                                      uint32_t implicit_no,
+                                      int version,
+                                      uint32_t *payload_len_out,
+                                      uint64_t *end_out)
 {
-    int c, explicit_no;
     uint32_t len;
     long hdr_end;
 
@@ -470,25 +661,46 @@ static int check_v23_frame_header(FILE *f, uint64_t offset,
         return -1;
     if (fseek(f, (long)offset, SEEK_SET) != 0)
         return -1;
-    c = fgetc(f);
-    if (type == 'V') {
-        if (c != 'V' && c != 'v')
+    if (version == 24) {
+        uint32_t packed;
+        int explicit_no;
+        if (read_uvarint32_file(f, &packed) != 0)
             return -1;
+        if (((packed & 1u) != 0) != (type == 'A'))
+            return -1;
+        explicit_no = (packed & 2u) != 0;
+        len = packed >> 2;
+        if (explicit_no) {
+            uint32_t hdr_no;
+            if (read_uvarint32_file(f, &hdr_no) != 0 ||
+                hdr_no != frame_no)
+                return -1;
+        } else if (frame_no != implicit_no) {
+            return -1;
+        }
     } else {
-        if (c != 'A' && c != 'a')
+        int c = fgetc(f);
+        int explicit_no;
+        if (type == 'V') {
+            if (c != 'V' && c != 'v')
+                return -1;
+        } else {
+            if (c != 'A' && c != 'a')
+                return -1;
+        }
+        explicit_no = c == 'v' || c == 'a';
+        if (explicit_no) {
+            uint32_t hdr_no;
+            if (read_uvarint32_file(f, &hdr_no) != 0 ||
+                hdr_no != frame_no)
+                return -1;
+        } else if (frame_no != implicit_no) {
+            return -1;
+        }
+        if (read_uvarint32_file(f, &len) != 0)
             return -1;
     }
-    explicit_no = c == 'v' || c == 'a';
-    if (explicit_no) {
-        uint32_t hdr_no;
-        if (read_uvarint32_file(f, &hdr_no) != 0 ||
-            hdr_no != frame_no)
-            return -1;
-    } else if (frame_no != implicit_no) {
-        return -1;
-    }
-    if (read_uvarint32_file(f, &len) != 0 ||
-        len > ZVX_INDEX_MAX_PAYLOAD)
+    if (len > ZVX_INDEX_MAX_PAYLOAD)
         return -1;
     hdr_end = ftell(f);
     if (hdr_end < 0 || (uint64_t)hdr_end > frames_end ||
@@ -509,7 +721,7 @@ int zvx_read_index(FILE *f, zvx_index_entry **entries_out,
     zvx_chapter *chapters = NULL;
     size_t count = 0, nchapters = 0, i;
     uint8_t buf[20];
-    uint64_t frames_end, header_end = 0;
+    uint64_t frames_end, header_end;
     int container_version;
 
     if (entries_out != NULL)
@@ -529,13 +741,184 @@ int zvx_read_index(FILE *f, zvx_index_entry **entries_out,
         return 1; /* no index in this file */
     if (rc != 0)
         return -1;
+    container_version = ft.version;
+    header_end = ft.header_end;
+
+    if (ft.form == 3) {
+        /* Packed v24 index: entries tile the frame region
+         * exactly and occupy the index region exactly; the
+         * count is implicit in the region length. */
+        size_t region, pos = 0, cap = 0;
+        uint8_t *raw = NULL;
+        uint32_t next_no[2] = { 0, 0 };
+        uint64_t prev_offset = 0, prev_end = 0;
+
+        frames_end = ft.frames_end;
+        /* At most 15 bytes per entry and the entry cap bound
+         * the region before allocating it. */
+        if (ft.index_len >
+            (uint64_t)ZVX_INDEX_MAX_ENTRIES * 15u)
+            return -1;
+        region = (size_t)ft.index_len;
+        raw = (uint8_t *)malloc(region > 0 ? region : 1);
+        if (raw == NULL)
+            return -1;
+        if (fseek(f, (long)(frames_end + ft.meta_len),
+                  SEEK_SET) != 0 ||
+            (region > 0 && fread(raw, 1, region, f) != region)) {
+            free(raw);
+            return -1;
+        }
+        while (pos < region) {
+            uint64_t packed, delta, offset, value;
+            unsigned flags;
+            int is_audio, explicit_no;
+            uint32_t implicit_no, payload_len;
+            uint64_t end;
+            zvx_index_entry *e;
+
+            if (count >= ZVX_INDEX_MAX_ENTRIES)
+                goto fail_raw24;
+            if (parse_uvarint(raw, &pos, region, 10, &packed) != 0)
+                goto fail_raw24;
+            delta = packed >> 3;
+            flags = (unsigned)(packed & 0x07u);
+            offset = count == 0 ? header_end + delta
+                                : prev_offset + delta;
+            if (offset < prev_offset)
+                goto fail_raw24;
+            /* Exact tiling. */
+            if (count == 0 ? offset != header_end
+                           : offset != prev_end)
+                goto fail_raw24;
+            if (offset >= frames_end)
+                goto fail_raw24;
+            is_audio = (flags & 0x01u) != 0;
+            explicit_no = (flags & 0x04u) != 0;
+            implicit_no = next_no[is_audio];
+            if (count == cap) {
+                size_t ncap = cap > 0 ? cap * 2 : 64;
+                zvx_index_entry *grown = (zvx_index_entry *)
+                    realloc(entries, ncap * sizeof(*entries));
+                if (grown == NULL)
+                    goto fail_raw24;
+                entries = grown;
+                cap = ncap;
+            }
+            e = &entries[count];
+            e->type = is_audio ? 'A' : 'V';
+            e->keyframe = (flags & 0x02u) != 0 ? 1 : 0;
+            e->offset = offset;
+            if (explicit_no) {
+                if (parse_uvarint(raw, &pos, region, 5,
+                                  &value) != 0)
+                    goto fail_raw24;
+                e->frame_no = (uint32_t)value;
+            } else {
+                e->frame_no = implicit_no;
+            }
+            if (check_compact_frame_header(f, offset, frames_end,
+                                           e->type, e->frame_no,
+                                           implicit_no, 24,
+                                           &payload_len,
+                                           &end) != 0)
+                goto fail_raw24;
+            e->payload_len = payload_len;
+            next_no[is_audio] = e->frame_no + 1;
+            prev_offset = offset;
+            prev_end = end;
+            count++;
+            continue;
+        fail_raw24:
+            free(raw);
+            goto fail;
+        }
+        free(raw);
+        if (count == 0 ? frames_end != header_end
+                       : prev_end != frames_end)
+            goto fail;
+        if (entries == NULL) {
+            entries = (zvx_index_entry *)malloc(sizeof(*entries));
+            if (entries == NULL)
+                goto fail;
+        }
+
+        /* Chapters: the metadata region must parse exactly. */
+        if (ft.meta_len > 0) {
+            size_t mregion, mpos = 0;
+            uint8_t *mraw;
+            uint32_t nch;
+
+            if (ft.meta_len >
+                4u + (uint64_t)ZVX_INDEX_MAX_CHAPTERS *
+                         (6u + ZVX_INDEX_MAX_TITLE))
+                goto fail;
+            mregion = (size_t)ft.meta_len;
+            mraw = (uint8_t *)malloc(mregion);
+            if (mraw == NULL)
+                goto fail;
+            if (fseek(f, (long)frames_end, SEEK_SET) != 0 ||
+                fread(mraw, 1, mregion, f) != mregion) {
+                free(mraw);
+                goto fail;
+            }
+            if (mregion < 4) {
+                free(mraw);
+                goto fail;
+            }
+            nch = read_u32le(mraw);
+            mpos = 4;
+            if (nch == 0 || nch > ZVX_INDEX_MAX_CHAPTERS) {
+                free(mraw);
+                goto fail;
+            }
+            nchapters = nch;
+            chapters = (zvx_chapter *)calloc(nchapters,
+                                             sizeof(*chapters));
+            if (chapters == NULL) {
+                free(mraw);
+                goto fail;
+            }
+            for (i = 0; i < nchapters; i++) {
+                uint16_t tlen;
+                if (mpos + 6 > mregion) {
+                    free(mraw);
+                    goto fail;
+                }
+                chapters[i].start_frame = read_u32le(mraw + mpos);
+                tlen = read_u16le(mraw + mpos + 4);
+                mpos += 6;
+                if (tlen > ZVX_INDEX_MAX_TITLE ||
+                    mpos + tlen > mregion) {
+                    free(mraw);
+                    goto fail;
+                }
+                chapters[i].title = (char *)malloc((size_t)tlen + 1);
+                if (chapters[i].title == NULL) {
+                    free(mraw);
+                    goto fail;
+                }
+                memcpy(chapters[i].title, mraw + mpos, tlen);
+                chapters[i].title[tlen] = '\0';
+                mpos += tlen;
+            }
+            free(mraw);
+            if (mpos != mregion)
+                goto fail;
+        }
+        *entries_out = entries;
+        *count_out = count;
+        *chapters_out = chapters;
+        *nchapters_out = nchapters;
+        return 0;
+    }
 
     if (ft.index_count > ZVX_INDEX_MAX_ENTRIES)
         return -1;
     if (ft.index_offset == 0 ||
         (long)ft.index_offset > ft.file_size - 16)
         return -1;
-    if (!ft.compact &&
+    if (ft.form == 1 &&
         (uint64_t)ft.index_offset + 4 +
                 (uint64_t)ft.index_count * 20 >
             (uint64_t)(ft.file_size - 16))
@@ -545,8 +928,7 @@ int zvx_read_index(FILE *f, zvx_index_entry **entries_out,
         return -1;
     frames_end = ft.metadata_offset != 0 ? ft.metadata_offset
                                          : ft.index_offset;
-    container_version = peek_header(f, &header_end);
-    if (ft.compact && container_version != 23)
+    if (ft.form == 2 && container_version != 23)
         return -1;
 
     count = ft.index_count;
@@ -555,7 +937,7 @@ int zvx_read_index(FILE *f, zvx_index_entry **entries_out,
     if (entries == NULL)
         return -1;
 
-    if (ft.compact) {
+    if (ft.form == 2) {
         /* Entries occupy [index_offset, file_size - 16) exactly,
          * 2..11 bytes each. */
         size_t region = (size_t)(ft.file_size - 16) - ft.index_offset;
@@ -609,11 +991,12 @@ int zvx_read_index(FILE *f, zvx_index_entry **entries_out,
             }
             if (offset < prev_end)
                 goto fail_raw;
-            if (check_v23_frame_header(f, offset, frames_end,
-                                       entries[i].type,
-                                       entries[i].frame_no,
-                                       implicit_no, &payload_len,
-                                       &end) != 0)
+            if (check_compact_frame_header(f, offset, frames_end,
+                                           entries[i].type,
+                                           entries[i].frame_no,
+                                           implicit_no, 23,
+                                           &payload_len,
+                                           &end) != 0)
                 goto fail_raw;
             entries[i].payload_len = payload_len;
             next_no[is_audio] = entries[i].frame_no + 1;
@@ -648,10 +1031,12 @@ int zvx_read_index(FILE *f, zvx_index_entry **entries_out,
                 goto fail;
             if (read_u16le(buf + 18) != 0)
                 goto fail;
-            if (container_version == 23) {
-                /* Legacy index in a v23 file (fallback form):
-                 * the frame header is compact, so cross-check
-                 * it instead of assuming 12 bytes. */
+            if (container_version == 23 ||
+                container_version == 24) {
+                /* Legacy index in a v23/v24 file (fallback
+                 * form): the frame header is compact/packed,
+                 * so cross-check it instead of assuming
+                 * 12 bytes. */
                 uint32_t payload_len;
                 uint64_t end;
                 if (entries[i].offset < header_end ||
@@ -663,11 +1048,11 @@ int zvx_read_index(FILE *f, zvx_index_entry **entries_out,
                  * (as it always was for legacy files), while an
                  * explicit header must still agree. Passing the
                  * entry number as the implicit one does that. */
-                if (check_v23_frame_header(
+                if (check_compact_frame_header(
                         f, entries[i].offset, frames_end,
                         entries[i].type, entries[i].frame_no,
-                        entries[i].frame_no, &payload_len,
-                        &end) != 0)
+                        entries[i].frame_no, container_version,
+                        &payload_len, &end) != 0)
                     goto fail;
                 if (payload_len != entries[i].payload_len)
                     goto fail;

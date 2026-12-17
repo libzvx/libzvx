@@ -241,7 +241,9 @@ int main(int argc, char **argv)
         }
     }
 
-    out = fopen(out_path, "wb");
+    /* wb+: the v24 index writer peeks the header back to
+     * learn where the frame region starts. */
+    out = fopen(out_path, "wb+");
     if (out == NULL) {
         fprintf(stderr, "zvxenc: cannot write %s\n", out_path);
         goto done;
@@ -270,7 +272,10 @@ int main(int argc, char **argv)
         goto done;
     }
 
-    total_out = 8 + 24 + (audio_path != NULL ? 8 : 0);
+    {
+        long hdr_end = ftell(out);
+        total_out = hdr_end > 0 ? (size_t)hdr_end : 0;
+    }
     for (i = 0; i < frames; i++) {
             const uint8_t *src = raw + i * frame_bytes;
             zvx_frame frame;

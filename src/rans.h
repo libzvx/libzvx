@@ -123,6 +123,21 @@ size_t zvx_rans_encode_ctx_packed4_stride(
     const uint32_t *packed_syms, size_t n, const uint32_t *fc,
     int fc_shift, uint8_t *out, size_t out_cap);
 
+/* Lane-count variant (v0.45, codec23 small-tile gate):
+ * lanes is 1, 2 or 4; symbol i uses lane i & (lanes - 1)
+ * and the header is lanes final states (4-byte LE each)
+ * instead of four, so a 2-lane stream saves 8 header bytes
+ * against packed4 at some renorm cost. ctxmap (when
+ * non-NULL) remaps packed contexts as in the _map variant;
+ * fc rows are 1 << fc_shift entries as in the _stride
+ * variant. Same per-symbol arithmetic and out_cap bound
+ * (2*n + 16); n == 0 fails. With lanes == 4 the output is
+ * byte-identical to the packed4 variants. */
+size_t zvx_rans_encode_ctx_packed_lanes(
+    const uint32_t *packed_syms, size_t n, const uint32_t *fc,
+    const uint8_t *ctxmap, int fc_shift, int lanes,
+    uint8_t *out, size_t out_cap);
+
 /* Streaming decoder: one rANS step at a time, so the caller can pick
  * a different frequency table per symbol (context-adaptive decode).
  * init reads the 4-byte LE state; the state must be in

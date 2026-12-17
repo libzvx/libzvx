@@ -67,4 +67,34 @@ with open(sys.argv[2], "wb") as f:
 PYEOF
 check ballA "$TMP/ballA.raw" -w 320 -h 240 -r 30 --alpha
 
+# Correlated noise, small frame (v0.45 review M1 regression):
+# predicted frames whose mode decision is marginal. The
+# inter-cost domain order once depended on thread-local
+# history, so with dynamic block grabbing the output varied
+# run to run at threads > 1 while smooth clips stayed stable.
+# Check t1 == t2 == t4 and repeat t2 (run-to-run stability).
+python3 - "$TMP/corr.raw" <<'PYEOF'
+import random, sys
+rnd = random.Random(7)
+w, h, frames = 128, 96, 6
+with open(sys.argv[1], "wb") as f:
+    for fr in range(frames):
+        buf = bytearray(w * h * 3)
+        for y in range(h):
+            for x in range(w):
+                i = (y * w + x) * 3
+                base = (x * 2 + y * 3 + fr * 11) & 255
+                buf[i] = base
+                buf[i + 1] = (base + rnd.randrange(5) - 2) & 255
+                buf[i + 2] = (base + rnd.randrange(9) - 4) & 255
+        f.write(buf)
+PYEOF
+check corr "$TMP/corr.raw" -w 128 -h 96 -r 30
+for i in 1 2 3 4; do
+    ZVX_THREADS=2 "$ZVXENC" -w 128 -h 96 -r 30 \
+        -o "$TMP/corr-r$i.zvx" "$TMP/corr.raw" >/dev/null
+    cmp "$TMP/corr-t1.zvx" "$TMP/corr-r$i.zvx"
+done
+echo "threads deterministic ok: corr repeats"
+
 echo "thread determinism ok"

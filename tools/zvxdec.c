@@ -207,7 +207,7 @@ int main(int argc, char **argv)
             fprintf(stderr, "zvxdec: cannot seek to keyframe\n");
             goto done;
         }
-        /* v23 frame numbers are implicit: resume counting from
+        /* v23/v24 frame numbers are implicit: resume counting from
          * the index entry landed on (audio: one past the last
          * audio entry before it). */
         cstate.next_video_frame_no = index_entries[kpos].frame_no;
