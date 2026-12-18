@@ -11,7 +11,7 @@ extern "C" {
 #endif
 
 #define ZVX_VERSION_MAJOR 0
-#define ZVX_VERSION_MINOR 45
+#define ZVX_VERSION_MINOR 46
 #define ZVX_VERSION_PATCH 0
 
 /* Magic bytes at the start of every .zvx file: "ZVX1" */
@@ -81,10 +81,11 @@ typedef struct {
 typedef struct zvx_encoder zvx_encoder;
 typedef struct zvx_decoder zvx_decoder;
 
-/* Library version as "0.45.0". */
+/* Library version as "0.46.0". */
 const char *zvx_version_string(void);
 
-/* --- Encoder (container v24 framing over the v23 payload
+/* --- Encoder (v0.46 speed recovery, bitstream unchanged
+ * from v0.45; container v24 framing over the v23 payload
  * codec: lane-gated rANS tiles (2 lanes for small coded
  * tiles), sign scheme 8 (sign3 x WW-sign), old-mode EG
  * dk=-2, plus the v0.45 encode speed work; over the v0.44

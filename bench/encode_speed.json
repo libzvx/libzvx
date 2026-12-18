@@ -5,26 +5,26 @@
   "threads": {
     "1": {
       "encode_s": [
-        2.8108515379999517,
-        2.5661764440001207,
-        2.490046521000295
+        2.645106471999952,
+        2.701284423999823,
+        2.553367316999811
       ],
-      "encode_s_median": 2.5661764440001207,
+      "encode_s_median": 2.645106471999952,
       "size_bytes": 22561,
       "sha256": "e29a7a6a7d89d00fec0e7ee66fbca273c84d13e55e1a726a081b8cb7d241e0ee",
       "identical_to_1_thread": true
     },
     "4": {
       "encode_s": [
-        1.978255932999673,
-        1.9833410740002364,
-        1.99217833900002
+        2.0565934109999944,
+        1.9832664509999631,
+        2.107651541999985
       ],
-      "encode_s_median": 1.9833410740002364,
+      "encode_s_median": 2.0565934109999944,
       "size_bytes": 22561,
       "sha256": "e29a7a6a7d89d00fec0e7ee66fbca273c84d13e55e1a726a081b8cb7d241e0ee",
       "identical_to_1_thread": true,
-      "speedup_vs_first": 1.2938654261943727
+      "speedup_vs_first": 1.286159168775028
     }
   },
   "decode_bit_exact": true

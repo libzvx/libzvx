@@ -11,7 +11,7 @@ decodes faster.
 
 | | |
 |---|---|
-| **Version** | v0.45 (container v24) |
+| **Version** | v0.46 (container v24) |
 | **Extension / magic** | `.zvx` / `ZVX1` |
 | **Implementation** | C11, no dependencies |
 | **License** | MIT |
@@ -90,10 +90,10 @@ shot on 65 mm film). Full method and numbers in
 
 | Clip | ZVX | FFV1 | x264rgb lossless | ZVX enc / dec | FFV1 enc / dec |
 |------|-----|------|------------------|---------------|----------------|
-| footage 1280×720×30 | **30.01%** | 35.23% | 56.59% | 8.86 / 3.70 | 2.13 / 2.24 |
-| pan 1280×720×30 | **0.03%** | 7.60% | 4.57% | 2.16 / 1.00 | — |
-| ball 320×240×60 | **0.22%** | 15.13% | 1.04% | 1.19 / 0.23 | — |
-| noise 320×240×30 | **100.01%** | 110.96% | 100.29% | 2.57 / 0.04 | — |
+| footage 1280×720×30 | **30.01%** | 35.23% | 56.59% | 8.90 / 3.60 | 2.19 / 2.32 |
+| pan 1280×720×30 | **0.03%** | 7.60% | 4.57% | 2.29 / 0.80 | — |
+| ball 320×240×60 | **0.22%** | 15.13% | 1.04% | 1.16 / 0.24 | — |
+| noise 320×240×30 | **100.01%** | 110.96% | 100.29% | 2.60 / 0.05 | — |
 
 On real footage ZVX is **0.85× the size of FFV1** and **0.53×
 lossless x264rgb**. That was not always true: the first honest
@@ -254,6 +254,39 @@ ERR_BUFFER. Intra residuals are now wrapped modulo the
 alphabet size and unwrapped on decode (a no-op for every
 previously valid pixel, so bench output is unchanged);
 a correlated-noise regression test covers it.
+v0.46 is a speed-recovery release over v0.45 with
+byte-identical output (container stays v24), merging two
+parallel tracks. Encode: on large frames the flag/sign
+scheme histograms merge into the union histograms (the
+flag45 lo rows gain a wmag7 split so flag scheme 2
+derives by summation; the sign mega-union gains a
+wwsign3 split so sign scheme 8 derives), removing
+per-symbol increments; fused phase-B clones for the
+sign8 winners f4/m7/s8/t0 and f4/m1/s8/t0 (sign8 wins
+22/30 footage frames but had no clone); mag5 feature
+rows; AVX2 present-row scans over the enlarged union
+arrays. Decode: old-mode RGB frequency-table rows
+compact from stride 1024 to 512 (120 KB vs 240 KB),
+and AVX2+BMI2 clones of the generic new-mode RGB loops
+for tiles of at least 100,000 pixels (the texture/pan
+path; small tiles keep the scalar loop, where the
+clones measured neutral-to-slower). Merged interleaved
+A/B vs v0.45, median of 5 CPU: footage encode -0.7%
+single-thread / -1.8% default threads, decode -0.4% /
++0.7% (neutral within code-layout noise — the
+specialised footage loops are untouched); pan decode
+-2.3%, ball encode -2.1%, demo encode -2.0%, texture
+encode -1.3% / decode -0.6% single-thread. Disclosed:
+pan encode +0.9% single-thread, noise encode +0.3%
+and texture encode neutral at default threads (the
+encode track alone measured noise/texture-default
+~1-2% slower; the merged layout shifted it), demo
+decode +0.5%; several figures are within run-to-run
+spread on this shared VM. Sizes byte-identical on
+every clip (footage still 30.01% of raw, 0.85x FFV1,
+0.53x x264rgb; demo file unchanged). Official bench
+median of 3, bit-exact: footage encode 8.90 s decode
+3.60 s (FFV1 2.19/2.32).
 v0.45 is container v24 plus the v23 payload codec, merging
 two parallel tracks. Container v24 (8-bit RGB; HDR/alpha
 stay v3) packs the header/descriptors (uvarint dimensions,
@@ -472,9 +505,12 @@ ideas that were measured and rejected, is in [SPEC.md](SPEC.md).
 
 ZVX is developed in small, measured, incremental releases
 (v0.2, v0.3, …), each one benchmarked against FFV1 and lossless
-x264rgb before it ships. Current state: **v0.45** — smaller than
+x264rgb before it ships. Current state: **v0.46** — smaller than
 FFV1 on real footage (0.85×), still slower; closing the speed
-gap is the active work. (v0.45, container v24, packs the
+gap is the active work. (v0.46 is a speed-recovery
+release over v0.45 with byte-identical output, container
+v24: footage encode -0.7%/-1.8% CPU single/default thread
+in merged interleaved A/B, decode neutral. v0.45, container v24, packs the
 framing and adds lane-gated tiles + sign scheme 8
 (footage -4,201 bytes, pan -6.3%, demo -301) with encode
 speed work. v0.44, container v23, compacts

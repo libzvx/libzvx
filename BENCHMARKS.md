@@ -38,33 +38,33 @@ bit-exact (sha256 of the decoded raw matches the source).
 
 | Codec | File size | % of raw | vs FFV1 | Encode | Decode |
 |-------|----------:|---------:|--------:|-------:|-------:|
-| ZVX | 30.0 KiB | 0.22% | 0.01x | 1.19 s | 0.23 s |
-| FFV1 | 1.99 MiB | 15.13% | — | 0.31 s | 0.29 s |
-| x264rgb lossless | 140.4 KiB | 1.04% | 0.07x | 0.13 s | 0.15 s |
+| ZVX | 30.0 KiB | 0.22% | 0.01x | 1.16 s | 0.24 s |
+| FFV1 | 1.99 MiB | 15.13% | — | 0.32 s | 0.31 s |
+| x264rgb lossless | 140.4 KiB | 1.04% | 0.07x | 0.13 s | 0.14 s |
 
 ## pan — 1280x720x30 (raw 79.10 MiB)
 
 | Codec | File size | % of raw | vs FFV1 | Encode | Decode |
 |-------|----------:|---------:|--------:|-------:|-------:|
-| ZVX | 22.0 KiB | 0.03% | 0.00x | 2.16 s | 1.00 s |
-| FFV1 | 6.01 MiB | 7.60% | — | 1.12 s | 0.86 s |
-| x264rgb lossless | 3.62 MiB | 4.57% | 0.60x | 1.87 s | 0.88 s |
+| ZVX | 22.0 KiB | 0.03% | 0.00x | 2.29 s | 0.80 s |
+| FFV1 | 6.01 MiB | 7.60% | — | 0.93 s | 0.79 s |
+| x264rgb lossless | 3.62 MiB | 4.57% | 0.60x | 1.58 s | 0.89 s |
 
 ## noise — 320x240x30 (raw 6.59 MiB)
 
 | Codec | File size | % of raw | vs FFV1 | Encode | Decode |
 |-------|----------:|---------:|--------:|-------:|-------:|
-| ZVX | 6.59 MiB | 100.01% | 0.90x | 2.57 s | 0.04 s |
-| FFV1 | 7.31 MiB | 110.96% | — | 0.29 s | 0.31 s |
-| x264rgb lossless | 6.61 MiB | 100.29% | 0.90x | 0.25 s | 0.09 s |
+| ZVX | 6.59 MiB | 100.01% | 0.90x | 2.60 s | 0.05 s |
+| FFV1 | 7.31 MiB | 110.96% | — | 0.29 s | 0.29 s |
+| x264rgb lossless | 6.61 MiB | 100.29% | 0.90x | 0.23 s | 0.13 s |
 
 ## footage — 1280x720x30 (raw 79.10 MiB)
 
 | Codec | File size | % of raw | vs FFV1 | Encode | Decode |
 |-------|----------:|---------:|--------:|-------:|-------:|
-| ZVX | 23.74 MiB | 30.01% | 0.85x | 8.86 s | 3.70 s |
-| FFV1 | 27.87 MiB | 35.23% | — | 2.13 s | 2.24 s |
-| x264rgb lossless | 44.76 MiB | 56.59% | 1.61x | 11.12 s | 6.75 s |
+| ZVX | 23.74 MiB | 30.01% | 0.85x | 8.90 s | 3.60 s |
+| FFV1 | 27.87 MiB | 35.23% | — | 2.19 s | 2.32 s |
+| x264rgb lossless | 44.76 MiB | 56.59% | 1.61x | 11.00 s | 6.67 s |
 
 ## Encode speed (multithreaded, v0.6)
 
@@ -72,8 +72,8 @@ ZVX encode of the pan 1280x720x30 clip (median of 3 runs; outputs byte-identical
 
 | Threads | Encode (median) | Speedup |
 |--------:|----------------:|--------:|
-| 1 | 2.57 s | — |
-| 4 | 1.98 s | 1.29x |
+| 1 | 2.65 s | — |
+| 4 | 2.06 s | 1.29x |
 
 Thread count is `ZVX_THREADS` (1..64, default capped
 at the online CPU count). On this

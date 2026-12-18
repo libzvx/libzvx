@@ -1,4 +1,5 @@
-/* zvx.c - libzvx implementation (v0.45: packed
+/* zvx.c - libzvx implementation (v0.46: speed
+ * recovery, bitstream unchanged from v0.45; v0.45: packed
  * container v24 framing over the v23 payload codec
  * (lane-gated rANS tiles, sign scheme 8, old-mode EG
  * dk=-2) + encode speed work; v0.44: compact container
