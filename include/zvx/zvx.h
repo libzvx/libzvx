@@ -11,19 +11,20 @@ extern "C" {
 #endif
 
 #define ZVX_VERSION_MAJOR 0
-#define ZVX_VERSION_MINOR 46
+#define ZVX_VERSION_MINOR 47
 #define ZVX_VERSION_PATCH 0
 
 /* Magic bytes at the start of every .zvx file: "ZVX1" */
 #define ZVX_MAGIC "ZVX1"
 #define ZVX_MAGIC_LEN 4
 
-/* Container version written in the file header (v24 for 8-bit
- * RGB, v3 when the stream needs HDR or alpha). v24 packs the
- * header/descriptors, frame headers and index/footer (see
- * SPEC.md section 3) and carries the v23 payload codec
- * (lane-gated rANS tiles, sign scheme 8, old-mode EG dk=-2). */
-#define ZVX_CONTAINER_VERSION 24
+/* Container version written in the file header (v25 for 8-bit
+ * RGB, v3 when the stream needs HDR or alpha). v25 is v24
+ * (packed header/descriptors, frame headers and index/footer,
+ * SPEC.md section 3; v23 payload codec: lane-gated rANS tiles,
+ * sign scheme 8, old-mode EG dk=-2) plus lossless coded audio
+ * frames, exact-choice coded vs PCM per frame. */
+#define ZVX_CONTAINER_VERSION 25
 
 /* Error codes (0 = ok, negative = error). */
 #define ZVX_OK 0
@@ -81,11 +82,14 @@ typedef struct {
 typedef struct zvx_encoder zvx_encoder;
 typedef struct zvx_decoder zvx_decoder;
 
-/* Library version as "0.46.0". */
+/* Library version as "0.47.0". */
 const char *zvx_version_string(void);
 
-/* --- Encoder (v0.46 speed recovery, bitstream unchanged
- * from v0.45; container v24 framing over the v23 payload
+/* --- Encoder (v0.47: container v25 coded lossless audio,
+ * 1-lane gate for small tiles, AVX2 encode clones; video
+ * payload unchanged from v0.46; v0.46 speed recovery,
+ * bitstream unchanged from v0.45; container v24 framing
+ * over the v23 payload
  * codec: lane-gated rANS tiles (2 lanes for small coded
  * tiles), sign scheme 8 (sign3 x WW-sign), old-mode EG
  * dk=-2, plus the v0.45 encode speed work; over the v0.44
@@ -185,7 +189,9 @@ int zvx_check_magic(const uint8_t *data, size_t len);
 
 /* --- Container I/O (see SPEC.md section 3) --- */
 /* Container version zvx_write_header writes for this stream:
- * 24 for 8-bit RGB without alpha, 3 for HDR or alpha. */
+ * 25 for 8-bit RGB without alpha, 3 for HDR or alpha. v25 is
+ * v24 plus lossless coded audio frames (see
+ * zvx_write_audio_frame); video payloads are unchanged. */
 int zvx_container_version_for(const zvx_video_info *video);
 /* Write the file header + stream descriptors. audio may be NULL. */
 int zvx_write_header(FILE *f, const zvx_video_info *video,
@@ -209,9 +215,12 @@ int zvx_write_header(FILE *f, const zvx_video_info *video,
  * versions <= 22 the _ex functions read/write the legacy
  * 12-byte frame header and keep the counters in sync. */
 typedef struct {
-    int version;                 /* container version, 1..24 */
+    int version;                 /* container version, 1..25 */
     uint32_t next_video_frame_no;
     uint32_t next_audio_frame_no;
+    int last_audio_coded;        /* set by zvx_read_frame_ex:
+                                    the frame just read was a
+                                    coded audio frame (v25) */
 } zvx_container_state;
 
 void zvx_container_state_init(zvx_container_state *state, int version);
@@ -229,7 +238,7 @@ int zvx_write_frame_header(FILE *f, uint8_t type, uint32_t frame_no,
                            uint32_t payload_len);
 /* Read the file header + stream descriptors. audio is filled only
  * when *has_audio comes back 1. *version reports the container
- * version (1..24). */
+ * version (1..25). */
 int zvx_read_header_ex(FILE *f, zvx_video_info *video,
                        zvx_audio_info *audio, int *has_audio,
                        int *version);
@@ -249,6 +258,30 @@ int zvx_read_frame_ex(FILE *f, zvx_container_state *state,
  * zvx_read_frame_ex with the version from zvx_read_header_ex. */
 int zvx_read_frame(FILE *f, uint8_t *type, uint32_t *frame_no,
                    uint8_t **payload, size_t *payload_len);
+/* Write one audio frame (container v25 only): interleaved PCM
+ * (16/24-bit LE per the audio descriptor) is lossless-coded
+ * (fixed/LPC prediction + Rice residuals, exact-costed per
+ * frame) and written coded only when strictly smaller than
+ * the PCM form including header signalling, so a frame never
+ * regresses. Coded frames are signalled by an explicit frame
+ * number with bit 31 set (the low 31 bits are the frame
+ * number, which must be < 2^31); PCM frames are byte-identical
+ * to v24. *coded_out (when non-NULL) reports the form written
+ * and *payload_len_out its payload length, for index entries.
+ * Recommended frame size is ~4096 samples per channel. */
+int zvx_write_audio_frame(FILE *f, zvx_container_state *state,
+                          const zvx_audio_info *audio,
+                          uint32_t frame_no, const uint8_t *pcm,
+                          size_t pcm_len, int *coded_out,
+                          uint32_t *payload_len_out);
+/* Expand a coded audio payload (state.last_audio_coded after
+ * zvx_read_frame_ex) to interleaved PCM. *pcm_len_out is the
+ * PCM length; when pcm is NULL only the length is reported.
+ * Returns ZVX_ERR_CORRUPT on an invalid payload. */
+int zvx_decode_audio_payload(const uint8_t *data, size_t len,
+                             const zvx_audio_info *audio,
+                             uint8_t *pcm, size_t pcm_cap,
+                             size_t *pcm_len_out);
 
 #ifdef __cplusplus
 }

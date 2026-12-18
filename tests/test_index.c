@@ -21,12 +21,12 @@ static int failures = 0;
 static void test_roundtrip(void)
 {
     static const zvx_index_entry entries[] = {
-        { 0, 32, 1200, 'V', 1 },
-        { 1, 1244, 300, 'V', 0 },
-        { 2, 1556, 280, 'V', 0 },
-        { 0, 1848, 512, 'A', 0 },
-        { 30, 2372, 1100, 'V', 1 },
-        { 31, 3484, 290, 'V', 0 },
+        { 0, 32, 1200, 'V', 1, 0 },
+        { 1, 1244, 300, 'V', 0, 0 },
+        { 2, 1556, 280, 'V', 0, 0 },
+        { 0, 1848, 512, 'A', 0, 0 },
+        { 30, 2372, 1100, 'V', 1, 0 },
+        { 31, 3484, 290, 'V', 0, 0 },
     };
     static const zvx_chapter chapters[] = {
         { 0, (char *)"Intro" },
@@ -104,8 +104,8 @@ static void test_roundtrip(void)
 static void test_no_chapters(void)
 {
     static const zvx_index_entry entries[] = {
-        { 0, 32, 100, 'V', 1 },
-        { 1, 144, 90, 'V', 0 },
+        { 0, 32, 100, 'V', 1, 0 },
+        { 1, 144, 90, 'V', 0, 0 },
     };
     FILE *f = tmpfile();
     zvx_index_entry *back = NULL;
@@ -137,13 +137,13 @@ static void test_no_chapters(void)
 static void test_find_keyframe(void)
 {
     static const zvx_index_entry entries[] = {
-        { 0, 32, 1200, 'V', 1 },
-        { 1, 1244, 300, 'V', 0 },
-        { 2, 1556, 280, 'V', 0 },
-        { 5, 1848, 512, 'A', 1 }, /* audio: must be ignored */
-        { 30, 2372, 1100, 'V', 1 },
-        { 31, 3484, 290, 'V', 0 },
-        { 60, 3786, 1050, 'V', 1 },
+        { 0, 32, 1200, 'V', 1, 0 },
+        { 1, 1244, 300, 'V', 0, 0 },
+        { 2, 1556, 280, 'V', 0, 0 },
+        { 5, 1848, 512, 'A', 1, 0 }, /* audio: must be ignored */
+        { 30, 2372, 1100, 'V', 1, 0 },
+        { 31, 3484, 290, 'V', 0, 0 },
+        { 60, 3786, 1050, 'V', 1, 0 },
     };
     size_t pos = 0;
 
@@ -163,8 +163,8 @@ static void test_find_keyframe(void)
     /* No keyframe at or before the target. */
     {
         static const zvx_index_entry pred_only[] = {
-            { 10, 32, 300, 'V', 0 },
-            { 11, 344, 280, 'V', 0 },
+            { 10, 32, 300, 'V', 0, 0 },
+            { 11, 344, 280, 'V', 0, 0 },
         };
         CHECK(zvx_index_find_keyframe(pred_only, 2, 11, &pos) != 0,
               "find keyframe with none -> -1");
@@ -245,7 +245,7 @@ static void test_corrupt_footer(void)
      * stored count: write a real index, then patch the footer. */
     {
         static const zvx_index_entry entries[] = {
-            { 0, 32, 100, 'V', 1 },
+            { 0, 32, 100, 'V', 1, 0 },
         };
         uint8_t pad[256];
         f = tmpfile();
@@ -287,7 +287,7 @@ static void test_corrupt_footer(void)
 static void test_frames_end(void)
 {
     static const zvx_index_entry entries[] = {
-        { 0, 32, 100, 'V', 1 },
+        { 0, 32, 100, 'V', 1, 0 },
     };
     static const zvx_chapter chapters[] = {
         { 0, (char *)"Start" },
@@ -384,10 +384,10 @@ static void write_v23_frame(FILE *f, uint8_t tag, int explicit_no,
 static long build_compact_file(FILE *f)
 {
     static const zvx_index_entry entries[] = {
-        { 0, 40, 100, 'V', 1 },
-        { 1, 142, 90, 'V', 0 },
-        { 0, 234, 50, 'A', 0 },
-        { 7, 286, 80, 'V', 1 },
+        { 0, 40, 100, 'V', 1, 0 },
+        { 1, 142, 90, 'V', 0, 0 },
+        { 0, 234, 50, 'A', 0, 0 },
+        { 7, 286, 80, 'V', 1, 0 },
     };
     static const zvx_chapter chapters[] = {
         { 0, (char *)"Intro" },
@@ -406,10 +406,10 @@ static long build_compact_file(FILE *f)
 static void test_compact_roundtrip(void)
 {
     static const zvx_index_entry expect[] = {
-        { 0, 40, 100, 'V', 1 },
-        { 1, 142, 90, 'V', 0 },
-        { 0, 234, 50, 'A', 0 },
-        { 7, 286, 80, 'V', 1 },
+        { 0, 40, 100, 'V', 1, 0 },
+        { 1, 142, 90, 'V', 0, 0 },
+        { 0, 234, 50, 'A', 0, 0 },
+        { 7, 286, 80, 'V', 1, 0 },
     };
     FILE *f = tmpfile();
     zvx_index_entry *back = NULL;
@@ -471,8 +471,8 @@ static void test_compact_fallback(void)
      * writer falls back to the legacy index in the same v23
      * file, and the reader still reads them back. */
     static const zvx_index_entry entries[] = {
-        { 1, 142, 90, 'V', 0 },
-        { 0, 40, 100, 'V', 1 },
+        { 1, 142, 90, 'V', 0, 0 },
+        { 0, 40, 100, 'V', 1, 0 },
     };
     FILE *f = tmpfile();
     zvx_index_entry *back = NULL;
@@ -634,10 +634,10 @@ static void write_v24_frame(FILE *f, int is_audio, int explicit_no,
 static long build_packed_file(FILE *f)
 {
     static const zvx_index_entry entries[] = {
-        { 0, 15, 100, 'V', 1 },
-        { 1, 117, 90, 'V', 0 },
-        { 0, 209, 50, 'A', 0 },
-        { 7, 261, 80, 'V', 1 },
+        { 0, 15, 100, 'V', 1, 0 },
+        { 1, 117, 90, 'V', 0, 0 },
+        { 0, 209, 50, 'A', 0, 0 },
+        { 7, 261, 80, 'V', 1, 0 },
     };
     static const zvx_chapter chapters[] = {
         { 0, (char *)"Intro" },
@@ -668,10 +668,10 @@ static void free_index_result(zvx_index_entry *entries,
 static void test_packed_roundtrip(void)
 {
     static const zvx_index_entry expect[] = {
-        { 0, 15, 100, 'V', 1 },
-        { 1, 117, 90, 'V', 0 },
-        { 0, 209, 50, 'A', 0 },
-        { 7, 261, 80, 'V', 1 },
+        { 0, 15, 100, 'V', 1, 0 },
+        { 1, 117, 90, 'V', 0, 0 },
+        { 0, 209, 50, 'A', 0, 0 },
+        { 7, 261, 80, 'V', 1, 0 },
     };
     FILE *f = tmpfile();
     zvx_index_entry *back = NULL;
@@ -714,7 +714,7 @@ static void test_packed_fallback_empty(void)
 {
     /* A subset index cannot tile: legacy fallback in v24. */
     static const zvx_index_entry subset[] = {
-        { 1, 117, 90, 'V', 0 },
+        { 1, 117, 90, 'V', 0, 0 },
     };
     static const zvx_chapter chapters[] = {
         { 0, (char *)"Only" },

@@ -17,12 +17,15 @@
  *   u8 flags: bit 0 type (0 video, 1 audio), bit 1 keyframe,
  *     bit 2 explicit frame_no follows, bits 3..7 reserved (0),
  *   [uvarint frame_no] (only when bit 2 is set).
- * Packed index (container v24): entries tile the frame region
+ * Packed index (container v24/v25): entries tile the frame region
  * exactly (first entry at the first frame, each next entry where
  * the previous frame ended, last entry ending at the trailer),
  * each:
  *   uvarint (offset_delta << 3) | flags (flags as above; the
- *     first entry's delta is from the frame-region start, so 0),
+ *     first entry's delta is from the frame-region start, so 0;
+ *     a v25 coded audio frame is explicit in the index and its
+ *     header frame number carries bit 31, which the reader
+ *     cross-checks and reports as entry.coded),
  *   [uvarint frame_no] (only when flags bit 2 is set).
  * Packed footer (container v24, the last bytes of the file):
  *   uvarint metadata_len, uvarint index_len, u8 tail_len
@@ -58,6 +61,7 @@ typedef struct {
     uint32_t payload_len;
     uint8_t type;    /* 'V' (0x56) or 'A' (0x41) */
     uint8_t keyframe; /* 1 or 0; audio frames are 0 */
+    uint8_t coded;    /* 1 = coded audio frame (container v25) */
 } zvx_index_entry;
 
 typedef struct {

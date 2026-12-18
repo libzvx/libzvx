@@ -1,6 +1,6 @@
 # ZVX — Zero-loss Video eXtended
 
-## Specification v0.46 (DRAFT)
+## Specification v0.47 (DRAFT)
 
 - **Format name:** ZVX — *Zero-loss Video eXtended*
 - **File extension:** `.zvx`
@@ -8,6 +8,13 @@
 - **Magic bytes:** `ZVX1` (`0x5A 0x56 0x58 0x31`) at offset 0
 - **License:** MIT (see LICENSE)
 - **Status:** DRAFT — open questions marked with [?]. libzvx
+  0.47.0 adds container v25: v24 plus lossless coded audio
+  frames (exact-choice coded vs PCM per frame; fixed/LPC
+  predictors, Rice partitions, mid/side coupling; section
+  5), a 1-lane rANS gate for small tiles, and byte-identical
+  AVX2 encode clones. Bench video sizes unchanged from
+  0.46.0 (footage 24,895,050 bytes, 30.01% of raw, 0.85x
+  FFV1); HDR/alpha stay container v3. libzvx
   0.46.0 is a speed-recovery release over 0.45.0 with
   byte-identical output (container stays v24; merged
   interleaved A/B vs v0.45, median of 5 CPU: footage encode
@@ -274,7 +281,7 @@ flags, u16 header size = 8).
 | Field | Size | Value |
 |---|---|---|
 | magic | 4 bytes | `ZVX1` |
-| version | 1 byte | `24` (8-bit RGB files written by v0.45/v0.46; `23` v0.44, `22` v0.42/v0.43, `21` v0.40/v0.41, `20` v0.38/v0.39, `19` v0.36/v0.37, `18` v0.34/v0.35, `17` v0.31-v0.33, `16` v0.30, `15` v0.29, `14` v0.28, `13` v0.26/v0.27, `12` v0.19-v0.25, `11` v0.18, `10` v0.16/v0.17, `9` v0.15, `8` v0.13/v0.14, `7` v0.12, `6` v0.11, `5` v0.10, `4` v0.8/v0.9, `3` for HDR or alpha, `2` for v0.3 files, `1` for v0.2 files) |
+| version | 1 byte | `25` (8-bit RGB files written by v0.47; `24` v0.45/v0.46; `23` v0.44, `22` v0.42/v0.43, `21` v0.40/v0.41, `20` v0.38/v0.39, `19` v0.36/v0.37, `18` v0.34/v0.35, `17` v0.31-v0.33, `16` v0.30, `15` v0.29, `14` v0.28, `13` v0.26/v0.27, `12` v0.19-v0.25, `11` v0.18, `10` v0.16/v0.17, `9` v0.15, `8` v0.13/v0.14, `7` v0.12, `6` v0.11, `5` v0.10, `4` v0.8/v0.9, `3` for HDR or alpha, `2` for v0.3 files, `1` for v0.2 files) |
 | flags | 1 byte | bit 0: has audio; other bits reserved, must be zero (v24). Containers <= v23: bit 1 has alpha, bit 2 has index |
 | header size | 2 bytes | `8` |
 
@@ -326,6 +333,17 @@ Uvarints are canonical (minimal, at most 5 bytes);
 payload_len keeps the 512 MiB cap. The v24 video payload
 is the v23 payload codec (below); HDR/alpha stay
 container v3.
+
+Container v25 is v24 plus lossless coded audio frames:
+an audio frame whose explicit frame_no has bit 31 set
+(the low 31 bits are the frame number) carries a coded
+payload (section 5) instead of raw PCM; every other
+frame is byte-identical to v24, and the packed index is
+unchanged (a coded audio entry is explicit in the index
+and the reader cross-checks bit 31 against its header).
+The encoder writes a coded frame only when it is
+strictly smaller than the PCM form including header
+signalling, so audio never regresses.
 
 In container v23 each frame starts with a compact header: a
 1-byte tag (`V`/`A` = video/audio with implicit frame number,
@@ -504,8 +522,9 @@ In containers <= v22 each frame starts with a 12-byte header:
 - Video payload (v2, container version 2): the same, without the
   `bit_depth` / `has_alpha` / `reserved` bytes (9-byte payload
   header instead of 12); always 8-bit RGB.
-- Audio payload: raw PCM bytes. In v0.4 the whole audio track is
-  stored as a single audio frame after the video frames.
+- Audio payload: raw PCM bytes, or (container v25) a coded
+  payload as in section 5. `zvxenc` writes audio in
+  4096-sample-per-channel frames.
 
 ### 3.4 Index
 
@@ -1249,9 +1268,22 @@ u32 tile_w, u32 tile_h, u8 tile_flags, then pixel data
 
 ## 5. Audio
 
-- v1: uncompressed PCM (16/24-bit) interleaved with video.
-- Later: an embedded lossless audio codec option (FLAC-compatible
-  stream) to shrink audio without quality loss [?].
+- Containers <= v24: uncompressed PCM (16/24-bit)
+  interleaved with video.
+- Container v25: each audio frame is exact-choice coded
+  vs PCM. A coded payload is: u8 header (bit 0 mid/side
+  coupling for 2 channels, bits 1..2 Rice partition
+  order 0..3, rest zero), uvarint samples per channel,
+  then one byte-aligned substream per channel. A
+  substream is a header byte (predictor type 0..3 fixed,
+  4 LPC, 5 constant; Rice parameter), LPC order/shift
+  and int16 coefficients when type 4, per-partition Rice
+  parameters when partitioned, then an MSB-first
+  bitstream of raw warmup samples and Rice-coded zigzag
+  residuals. The encoder exact-costs fixed predictors
+  0..3, LPC orders 4/8/12/16/24/32 at three coefficient
+  shifts, constant, partition order and mid/side
+  coupling per frame.
 
 ## 6. Tools
 

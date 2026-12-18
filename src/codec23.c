@@ -5806,7 +5806,8 @@ TILE_RESIDUALS_SET(tile_residuals_dom_newchk, 0, 6)
 TILE_RESIDUALS_SET(tile_residuals_dom, 0, 0)
 #undef TILE_RESIDUALS_SET
 
-#undef TILE_RESIDUALS_IMPL
+/* v0.47: TILE_RESIDUALS_IMPL kept defined for the EOF
+ * AVX2 intra clones; undef'd there. */
 
 /* Tile mode mix for the encode dispatch (v0.23, mirroring
  * the v0.22 decode dispatch): 1 = all intra blocks (also
@@ -5835,6 +5836,29 @@ static int tile_mode_of(const uint8_t *ref, const uint8_t *modes,
         }
     return !any_inter ? 1 : !any_intra ? 2 : 0;
 }
+
+#if ZVX_HAVE_AVX2_RT
+/* v0.47 encode speed: AVX2 clones of the all-intra dom
+ * tile_residuals instantiations (HIST 6 newchk = footage
+ * phase A2, 3 counts, 2 new), defined at EOF so no
+ * existing loop layout shifts. Same macro body:
+ * byte-identical packed/aux/feat/histograms. */
+static void tile_residuals_dom_newchk_intra_avx2(const uint8_t *, const uint8_t *, const int16_t *, int,
+    const uint8_t *, const int16_t *, uint32_t, uint32_t,
+    uint32_t, uint32_t, uint32_t, uint32_t, uint32_t *,
+    uint32_t *, uint32_t *, uint32_t *, uint16_t *, int,
+    int, int);
+static void tile_residuals_dom_counts_intra_avx2(const uint8_t *, const uint8_t *, const int16_t *, int,
+    const uint8_t *, const int16_t *, uint32_t, uint32_t,
+    uint32_t, uint32_t, uint32_t, uint32_t, uint32_t *,
+    uint32_t *, uint32_t *, uint32_t *, uint16_t *, int,
+    int, int);
+static void tile_residuals_dom_new_intra_avx2(const uint8_t *, const uint8_t *, const int16_t *, int,
+    const uint8_t *, const int16_t *, uint32_t, uint32_t,
+    uint32_t, uint32_t, uint32_t, uint32_t, uint32_t *,
+    uint32_t *, uint32_t *, uint32_t *, uint16_t *, int,
+    int, int);
+#endif
 
 static void tile_residuals(const uint8_t *rgb, const uint8_t *ref,
                            const int16_t *tcur, int dom,
@@ -5870,6 +5894,24 @@ static void tile_residuals(const uint8_t *rgb, const uint8_t *ref,
         default: TR_CALL(tile_residuals_rgb); break;
         }
     } else {
+#if ZVX_HAVE_AVX2_RT
+        if (mode == 1 && zvx_cpu_avx2() &&
+            (size_t)tw * th >= 100000 &&
+            (hist == 6 || hist == 3 || hist == 2)) {
+            if (hist == 6)
+                tile_residuals_dom_newchk_intra_avx2(rgb, ref, tcur, dom, modes, mvs, w, h, tx0, ty0,
+                 tw, th, packed, counts, aux, newcounts,
+                 feat, edge_variant, uni, b01);
+            else if (hist == 3)
+                tile_residuals_dom_counts_intra_avx2(rgb, ref, tcur, dom, modes, mvs, w, h, tx0, ty0,
+                 tw, th, packed, counts, aux, newcounts,
+                 feat, edge_variant, uni, b01);
+            else
+                tile_residuals_dom_new_intra_avx2(rgb, ref, tcur, dom, modes, mvs, w, h, tx0, ty0,
+                 tw, th, packed, counts, aux, newcounts,
+                 feat, edge_variant, uni, b01);
+        } else
+#endif
         switch (hist) {
         case 3: TR_CALL(tile_residuals_dom_counts); break;
         case 1: TR_CALL(tile_residuals_dom_old); break;
@@ -6170,7 +6212,13 @@ typedef struct {
 } cost_abort;
 #define COST_ABORTED (UINT64_MAX - 1)
 
-static uint64_t exact_cost_counts(const uint32_t *counts, int nctx,
+#if ZVX_HAVE_AVX2_RT
+static uint64_t exact_cost_counts_avx2(const uint32_t *, int, int,
+    int, const uint32_t *, uint16_t *, uint32_t *,
+    const uint8_t *, uint64_t *, uint64_t *, int, int, int, int,
+    const uint16_t *, cost_abort *);
+#endif
+static uint64_t exact_cost_counts_scalar(const uint32_t *counts, int nctx,
                                   int nsyms, int stride,
                                   const uint32_t *bits,
                                   uint16_t *freq_out,
@@ -6985,6 +7033,39 @@ static uint64_t exact_cost_counts(const uint32_t *counts, int nctx,
     if (table_out != NULL)
         *table_out = table_tot;
     return qent_tot + table_tot;
+}
+
+/* v0.47 encode speed: AVX2+BMI2 clone of exact_cost_counts at
+ * EOF (same source, byte-identical costs/frequencies); the
+ * scalar original stays for other CPUs. BMI2 dispatch needs
+ * the check here, before zvx_cpu_avx2_bmi2's definition. */
+#if ZVX_HAVE_AVX2_RT
+static inline int zvx_cpu_avx2_bmi2_enc(void)
+{
+    static _Thread_local int cached = -1;
+    if (cached < 0)
+        cached = __builtin_cpu_supports("avx2") &&
+                 __builtin_cpu_supports("bmi") &&
+                 __builtin_cpu_supports("bmi2");
+    return cached;
+}
+#endif
+static inline uint64_t exact_cost_counts(const uint32_t *counts,
+    int nctx, int nsyms, int stride, const uint32_t *bits,
+    uint16_t *freq_out, uint32_t *derive60, const uint8_t *ctxmap,
+    uint64_t *qent_out, uint64_t *table_out, int set_kind,
+    int eg_order, int count_order, int quant_shift,
+    const uint16_t *order, cost_abort *ab)
+{
+#if ZVX_HAVE_AVX2_RT
+    if (zvx_cpu_avx2_bmi2_enc())
+        return exact_cost_counts_avx2(counts, nctx, nsyms, stride,
+            bits, freq_out, derive60, ctxmap, qent_out, table_out,
+            set_kind, eg_order, count_order, quant_shift, order, ab);
+#endif
+    return exact_cost_counts_scalar(counts, nctx, nsyms, stride,
+        bits, freq_out, derive60, ctxmap, qent_out, table_out,
+        set_kind, eg_order, count_order, quant_shift, order, ab);
 }
 
 /* Transform gate (proto-v018 sampled estimate): histogram the
@@ -8613,6 +8694,10 @@ static void tile_qent(void *arg)
         (ST) = (q_ << ZVX_RANS_PROB_BITS) + r_ + (pfc_ >> 13);     \
     } while (0)
 
+#if ZVX_HAVE_AVX2_RT
+static size_t encode_new_fused_avx2(tile_enc_job *, size_t,
+                                    uint8_t *);
+#endif
 static inline __attribute__((always_inline)) size_t
 encode_new_fused_impl(tile_enc_job *job, size_t n,
                       uint8_t *body, const int FS,
@@ -8940,7 +9025,8 @@ encode_new_fused_impl(tile_enc_job *job, size_t n,
  * scheme branch chains and the generic ctx-comp calls
  * fold away. Any other combination takes the generic
  * instantiation. Same contexts, same bytes. */
-static size_t encode_new_fused(tile_enc_job *job, size_t n,
+static size_t encode_new_fused_scalar(tile_enc_job *job,
+                                      size_t n,
                                uint8_t *body)
 {
     int fs = job->win_scheme[0], ms = job->win_scheme[1];
@@ -8966,7 +9052,19 @@ static size_t encode_new_fused(tile_enc_job *job, size_t n,
     return encode_new_fused_impl(job, n, body, fs, ms, ss,
                                  ts);
 }
-#undef FUSED_STEP
+
+/* v0.47 encode speed: AVX2+BMI2 clone of the fused phase-B
+ * encoder at EOF (same source, byte-identical streams). */
+static inline size_t encode_new_fused(tile_enc_job *job, size_t n,
+                                      uint8_t *body)
+{
+#if ZVX_HAVE_AVX2_RT
+    if (zvx_cpu_avx2_bmi2_enc())
+        return encode_new_fused_avx2(job, n, body);
+#endif
+    return encode_new_fused_scalar(job, n, body);
+}
+/* v0.47: FUSED_STEP kept for EOF clone; undef'd there. */
 
 /* Phase B: rANS-encode the tile in the frame's chosen
  * entropy mode into scratch, or copy the raw pixels when
@@ -16578,9 +16676,11 @@ size_t zvx_codec23_encode_frame_hint(const uint8_t *rgb,
     }
 
     /* Phase B: rANS encode per tile in the chosen mode.
-     * Lane gate (v23): a tile whose estimated coded size
-     * (qent bytes + stream overhead) is under 4096 bytes
-     * uses 2 rANS lanes instead of 4 (tile header bits
+     * Lane gate (v23, widened v0.47): a small tile
+     * (<= 16384 pixels) whose estimated coded size (qent
+     * bytes + stream overhead) is under 1024 bytes uses
+     * 1 rANS lane, and a tile under 4096 bytes 2 lanes
+     * instead of 4 (tile header bits
      * 4..5: 0 = 4 lanes, 1 = 2, 2 = 1, 3 reserved),
      * saving 8 header bytes per stream where the flush
      * dominates; larger tiles keep 4 lanes for decode
@@ -16602,6 +16702,11 @@ size_t zvx_codec23_encode_frame_hint(const uint8_t *rgb,
             jobs[t].ent_mode = ent_mode;
             jobs[t].lanes = force_lanes != 0
                                 ? force_lanes
+                                : est < 1024 &&
+                                          (uint64_t)jobs[t].tw *
+                                                  jobs[t].th <=
+                                              16384
+                                      ? 1
                                 : est < 4096 ? 2 : 4;
         }
     }
@@ -17895,3 +18000,1197 @@ done:
         dec_arena_free(arena);
     return rc;
 }
+
+#if ZVX_HAVE_AVX2_RT
+/* v0.47: AVX2 intra tile_residuals clones (see dispatch
+ * comment). EOF placement shifts no existing function. */
+#undef ZVX_ALIGNED64
+#define ZVX_ALIGNED64 \
+    __attribute__((aligned(64), hot, target("avx2")))
+TILE_RESIDUALS_IMPL(tile_residuals_dom_newchk_intra_avx2, 0, 6, 1)
+TILE_RESIDUALS_IMPL(tile_residuals_dom_counts_intra_avx2, 0, 3, 1)
+TILE_RESIDUALS_IMPL(tile_residuals_dom_new_intra_avx2, 0, 2, 1)
+#undef ZVX_ALIGNED64
+#define ZVX_ALIGNED64 __attribute__((aligned(64)))
+#endif
+#undef TILE_RESIDUALS_IMPL
+
+#if ZVX_HAVE_AVX2_RT
+/* v0.47 EOF AVX2 clones (exact_cost_counts, fused phase B):
+ * appended so no existing function layout shifts. Bodies are
+ * verbatim copies of the scalar originals above. */
+static uint64_t __attribute__((aligned(64), hot,
+    target("avx2,bmi,bmi2"))) exact_cost_counts_avx2(const uint32_t *counts, int nctx,
+                                  int nsyms, int stride,
+                                  const uint32_t *bits,
+                                  uint16_t *freq_out,
+                                  uint32_t *derive60,
+                                  const uint8_t *ctxmap,
+                                  uint64_t *qent_out,
+                                  uint64_t *table_out,
+                                  int set_kind, int eg_order,
+                                  int count_order,
+                                  int quant_shift,
+                                  const uint16_t *order,
+                                  cost_abort *ab)
+{
+    /* v19: quant_shift > 0 codes every frequency as a
+     * multiple of 1 << quant_shift: the allocation below
+     * works in divided units (budget psize = 4096 >>
+     * quant_shift, eg_order already reduced by the shift),
+     * qent prices the scaled frequencies bits[f <<
+     * quant_shift], and freq_out receives the scaled
+     * frequencies. At shift 0 every value is the v18 one.
+     * v16: table cost is in BITS (packed table bitstream),
+     * scaled by COST_SCALE like qent. eg_tab is the EGk(freq-1)
+     * length table for this set's freq order (3, 4 or 8); the
+     * last present symbol's freq is derived, so its EG term
+     * is 0. v0.35 encode speed: the normalized row is built
+     * locally (one u64 division per present symbol instead of
+     * the rANS normalizer's __int128 reciprocal division per
+     * context -- the quotients and the sum adjustment are
+     * exactly zvx_rans_normalize_freq_present's), qent_norm
+     * accumulates during that build, and the freq-opt
+     * objective is tracked incrementally through the snap /
+     * swap moves (exact integer deltas) instead of
+     * re-summing qent and table bits over the present list
+     * afterwards. Binary contexts take a dedicated path that
+     * reuses the candidate search's proportional split as the
+     * normalized row. Every cost, winner and frequency is
+     * identical to the v0.34 computation. */
+    const uint8_t *eg_tab = eg_order == 0 ? eg0_tab
+                            : eg_order == 1 ? eg1_tab
+                            : eg_order == 2 ? eg2_tab
+                            : eg_order == 3 ? eg3_tab
+                            : eg_order == 5 ? eg5_tab
+                            : eg_order == 6 ? eg6_tab
+                            : eg_order == 7 ? eg7_tab
+                            : eg_order == 8 ? eg8_tab
+                            : eg_order == 9 ? eg9_tab
+                            : eg_order == 10 ? eg10_tab
+                                             : eg4_tab;
+    const int psize = 4096 >> quant_shift;
+    uint64_t qent_tot = 0, table_tot = 0;
+    int c, s;
+    uint16_t freq_row[ZVX_SYMS_YCOCG];
+    uint16_t opt_row[ZVX_SYMS_YCOCG];
+    /* Boundary-snap candidate values (largest freq with a
+     * given EGk length: (1<<k) * (2^(j+1) - 1)) with their
+     * qent/table terms, built once per call. */
+    int snap_vals_buf[12];
+    const int *snap_vals = snap_vals_buf;
+    int nsnap = 0;
+    int snap_bits[12], snap_eg[12], vi;
+    for (vi = 0; vi < 12; vi++) {
+        int v = (1 << eg_order) * ((1 << (vi + 1)) - 1);
+        if (v > psize)
+            break;
+        snap_vals_buf[nsnap++] = v;
+    }
+    for (vi = 0; vi < nsnap; vi++) {
+        snap_bits[vi] = (int)bits[snap_vals[vi] << quant_shift];
+        snap_eg[vi] = eg_tab[snap_vals[vi] - 1];
+    }
+    /* Binary-split boundary candidates (v0.37): the
+     * Exp-Golomb boundary splits and their qent/table
+     * terms depend only on psize/eg_order, not on the
+     * context counts, so they are built once per call
+     * instead of per binary context. Order is the
+     * original per-context order (bi ascending: b - 1,
+     * b, psize - b, psize - b + 1, then 1, psize / 2,
+     * psize - 1), and the fstar +- 2 candidates are
+     * still evaluated first, so strict-< tie behaviour
+     * and the chosen split are identical. */
+    int bcand[64], nbcand = 0;
+    uint32_t bcand_b0[64], bcand_b1[64];
+    uint64_t bcand_tab[64];
+    /* v0.41 encode speed: bin_table_bits_q(f1, psize,
+     * eg_order) via the EG length table for eg_order
+     * (bin_eg_tab[v - 1] is egk_bits(v - 1, eg_order))
+     * instead of the clz chain per candidate/context.
+     * Same values; no per-call table build (that cost
+     * more than it saved on small frames). */
+    const uint8_t *bin_eg_tab =
+        eg_order == 10 ? eg10_tab
+        : eg_order == 9 ? eg9_tab
+        : eg_order == 8 ? eg8_tab
+        : eg_order == 7 ? eg7_tab
+        : eg_order == 6 ? eg6_tab
+        : eg_order == 5 ? eg5_tab
+        : eg_order == 4 ? eg4_tab
+        : eg_order == 3 ? eg3_tab
+        : eg_order == 2 ? eg2_tab
+        : eg_order == 1 ? eg1_tab
+                        : eg0_tab;
+#define BIN_TB_Q(f1)                                                    \
+    ((f1) == 0 || (f1) == psize                                        \
+         ? 2                                                            \
+         : ((f1) == psize / 2 || (f1) == psize - psize / 2 ? 0 : 1) +   \
+               1 +                                                      \
+               bin_eg_tab[((f1) < psize - (f1) ? (f1)                   \
+                                               : psize - (f1)) -        \
+                          1])
+    if (nsyms == 2) {
+        int bi;
+        for (bi = 0; bi < 12; bi++) {
+            int b = (1 << eg_order) * ((1 << bi) - 1) + 1;
+            if (b > psize / 2)
+                break;
+            bcand[nbcand++] = b - 1;
+            bcand[nbcand++] = b;
+            bcand[nbcand++] = psize - b;
+            bcand[nbcand++] = psize - b + 1;
+        }
+        bcand[nbcand++] = 1;
+        bcand[nbcand++] = psize / 2;
+        bcand[nbcand++] = psize - 1;
+        /* v0.43: drop duplicate candidates (first
+         * occurrence kept, so strict-< tie behaviour is
+         * unchanged; a duplicate evaluates to the same
+         * cost and can never replace the incumbent). */
+        {
+            int w2 = 0, r2, k2;
+            for (r2 = 0; r2 < nbcand; r2++) {
+                for (k2 = 0; k2 < w2; k2++)
+                    if (bcand[k2] == bcand[r2])
+                        break;
+                if (k2 == w2)
+                    bcand[w2++] = bcand[r2];
+            }
+            nbcand = w2;
+        }
+        for (bi = 0; bi < nbcand; bi++) {
+            int f1 = bcand[bi];
+            if (f1 < 1 || f1 > psize - 1) {
+                bcand_tab[bi] = UINT64_MAX;
+                bcand_b0[bi] = bcand_b1[bi] = 0;
+                continue;
+            }
+            bcand_b0[bi] = bits[(psize - f1) << quant_shift];
+            bcand_b1[bi] = bits[f1 << quant_shift];
+            bcand_tab[bi] =
+                (uint64_t)bin_table_bits_q(f1, psize,
+                                           eg_order) *
+                COST_SCALE;
+        }
+    }
+
+    uint64_t ab_last_qent = 0, ab_last_table = 0;
+    {
+    int pos;
+    for (pos = 0; pos < nctx; pos++) {
+        if (ab != NULL && (pos & 31) == 0) {
+            uint64_t dq = qent_tot - ab_last_qent;
+            uint64_t dt = table_tot - ab_last_table;
+            uint64_t pv, pq, best, second;
+            int do_abort = 0;
+            ab_last_qent = qent_tot;
+            ab_last_table = table_tot;
+            pv = atomic_fetch_add_explicit(
+                     &ab->partial_v,
+                     ab->sampled ? dq * 16 + dt : dq + dt,
+                     memory_order_relaxed) +
+                 (ab->sampled ? dq * 16 + dt : dq + dt);
+            pq = atomic_fetch_add_explicit(
+                     &ab->partial_qent,
+                     ab->sampled ? dq * 16 : dq,
+                     memory_order_relaxed) +
+                 (ab->sampled ? dq * 16 : dq);
+            if (atomic_load_explicit(&ab->aborted,
+                                     memory_order_relaxed))
+                do_abort = 1;
+            else if (ab->qpass == 0) {
+                best = atomic_load_explicit(
+                    ab->cap_best, memory_order_relaxed);
+                second = atomic_load_explicit(
+                    ab->cap_second, memory_order_relaxed);
+                if (second != UINT64_MAX && pv > second &&
+                    pq >= best)
+                    do_abort = 1;
+            } else {
+                /* Strict > only: the (best, best_sc) pair
+                 * is published under a mutex but read
+                 * lock-free here, so a stale best_sc could
+                 * misjudge an exact tie; pv over the
+                 * incumbent best cannot win or tie
+                 * regardless. */
+                best = atomic_load_explicit(
+                    ab->cap_best, memory_order_relaxed);
+                if (pv > best)
+                    do_abort = 1;
+            }
+            if (do_abort) {
+                atomic_store_explicit(&ab->aborted, 1,
+                                      memory_order_release);
+                if (qent_out != NULL)
+                    *qent_out = qent_tot;
+                if (table_out != NULL)
+                    *table_out = table_tot;
+                return COST_ABORTED;
+            }
+        }
+        c = order != NULL ? order[pos] : pos;
+        {
+        const uint32_t *cc = counts + (size_t)c * stride;
+        uint16_t *frow = freq_out ? freq_out + (size_t)c * nsyms
+                                  : freq_row;
+        if (nsyms == 2 && derive60 == NULL) {
+            /* Binary context (flag/sign schemes): the whole
+             * computation is the normalized split vs the
+             * exact candidate search. */
+            uint32_t c0 = cc[0], c1 = cc[1];
+            uint64_t total = (uint64_t)c0 + c1;
+            int f1_norm, f1_best, fstar;
+            uint64_t qent_norm, qent_opt, best;
+            size_t table_norm, table_opt;
+            if (total == 0) {
+                frow[0] = frow[1] = 0;
+                table_tot += (uint64_t)2 * COST_SCALE;
+                continue;
+            }
+            if (c0 == 0 || c1 == 0) {
+                frow[0] = (uint16_t)(c0 ? 4096 : 0);
+                frow[1] = (uint16_t)(c1 ? 4096 : 0);
+                /* (single-symbol row is unquantized) */
+                table_tot += (uint64_t)2 * COST_SCALE;
+                continue;
+            }
+            {
+                /* Normalized row, exactly as the generic
+                 * normalizer builds it: rounded proportional
+                 * freqs clamped to >= 1, sum adjusted to
+                 * 4096 (decrement the largest > 1, ties to
+                 * the lowest index; increment the largest). */
+                /* One division for both rounded splits:
+                 * with A = c1 * psize + total / 2,
+                 * f1 = A / total and the c0 numerator is
+                 * total * (psize + 1) - A, so
+                 * f0 = psize + 1 - f1 - ((A % total != 0) ||
+                 * (total & 1)): the c0 numerator is
+                 * total * (psize + 1) - A - (total & 1),
+                 * since both rounded splits add total / 2
+                 * (floor). Identical quotients to the two
+                 * div_recip evaluations this replaces
+                 * (review-caught: without the odd-total term
+                 * f0 was one too large when A % total == 0,
+                 * changing the written row on exact cost
+                 * ties). */
+                uint64_t a1 = (uint64_t)c1 * (uint64_t)psize +
+                              total / 2;
+                /* Exact quotient via double division plus
+                 * integer correction (v0.45 encode speed):
+                 * a1 < 2^53 and total are exact in double,
+                 * so the rounded quotient is within 1 of
+                 * the true one and the two correction
+                 * tests make f1 and the remainder exact
+                 * for every input; a u64 division per
+                 * binary context was a measurable slice of
+                 * exact_cost_counts. Same f1/f0. */
+                uint64_t q1 = (uint64_t)((double)a1 /
+                                         (double)total);
+                uint64_t r1;
+                if (q1 * total > a1)
+                    q1--;
+                else if ((q1 + 1) * total <= a1)
+                    q1++;
+                r1 = a1 - q1 * total;
+                int f1 = (int)q1;
+                int f0 = psize + 1 - f1 -
+                         (int)((r1 != 0) || (total & 1u));
+                fstar = f1;
+                int sum;
+                if (f0 < 1)
+                    f0 = 1;
+                if (f1 < 1)
+                    f1 = 1;
+                sum = f0 + f1;
+                while (sum > psize) {
+                    if (f0 > 1 && f0 >= f1)
+                        f0--;
+                    else if (f1 > 1)
+                        f1--;
+                    else
+                        return UINT64_MAX;
+                    sum--;
+                }
+                if (sum < psize) {
+                    if (f0 >= f1)
+                        f0 += psize - sum;
+                    else
+                        f1 += psize - sum;
+                }
+                f1_norm = f1;
+            }
+            qent_norm =
+                (uint64_t)c0 *
+                    bits[(psize - f1_norm) << quant_shift] +
+                (uint64_t)c1 * bits[f1_norm << quant_shift];
+            table_norm = (size_t)BIN_TB_Q(f1_norm);
+            {
+                /* Exact binary split search (see header):
+                 * the esc-min table length is constant
+                 * between Exp-Golomb boundaries of
+                 * v = min(f1, psize-f1) and the
+                 * cross-entropy is convex in the split, so
+                 * the optimum is at the proportional split
+                 * or a boundary. Boundaries are the first
+                 * v of each EG length: (1 << eg_order) *
+                 * (2^m - 1) + 1. */
+                int bi, d;
+                best = UINT64_MAX;
+                f1_best = f1_norm;
+                for (d = -2; d <= 2; d++) {
+                    int f1 = fstar + d, f0;
+                    uint64_t cost;
+                    if (f1 < 1 || f1 > psize - 1)
+                        continue;
+                    f0 = psize - f1;
+                    cost = (uint64_t)c0 *
+                               bits[f0 << quant_shift] +
+                           (uint64_t)c1 *
+                               bits[f1 << quant_shift] +
+                           (uint64_t)BIN_TB_Q(f1) *
+                               COST_SCALE;
+                    if (cost < best) {
+                        best = cost;
+                        f1_best = f1;
+                    }
+                }
+                for (bi = 0; bi < nbcand; bi++) {
+                    uint64_t cost;
+                    if (bcand_tab[bi] == UINT64_MAX)
+                        continue;
+                    /* Already evaluated in the fstar +- 2
+                     * loop above (same split, same cost,
+                     * strict < cannot replace). */
+                    if (bcand[bi] >= fstar - 2 &&
+                        bcand[bi] <= fstar + 2)
+                        continue;
+                    cost = (uint64_t)c0 * bcand_b0[bi] +
+                           (uint64_t)c1 * bcand_b1[bi] +
+                           bcand_tab[bi];
+                    if (cost < best) {
+                        best = cost;
+                        f1_best = bcand[bi];
+                    }
+                }
+            }
+            table_opt = (size_t)BIN_TB_Q(f1_best);
+            qent_opt = best - (uint64_t)table_opt * COST_SCALE;
+            if (qent_opt + (uint64_t)table_opt * COST_SCALE <
+                qent_norm + (uint64_t)table_norm * COST_SCALE) {
+                frow[0] = (uint16_t)((psize - f1_best)
+                                     << quant_shift);
+                frow[1] = (uint16_t)(f1_best << quant_shift);
+                qent_tot += qent_opt;
+                table_tot += (uint64_t)table_opt * COST_SCALE;
+            } else {
+                frow[0] = (uint16_t)((psize - f1_norm)
+                                     << quant_shift);
+                frow[1] = (uint16_t)(f1_norm << quant_shift);
+                qent_tot += qent_norm;
+                table_tot += (uint64_t)table_norm * COST_SCALE;
+            }
+            continue;
+        }
+        {
+        uint64_t total = 0;
+        uint16_t present[ZVX_SYMS_YCOCG];
+        int npresent, j;
+        uint64_t qent_norm = 0, qent_opt;
+        size_t table_norm, table_opt;
+        uint32_t sum = 0;
+        npresent = present_scan(cc, nsyms, present, &total);
+        if (derive60 != NULL) {
+            uint32_t *dst = derive60 + ((size_t)ctxmap[c] << 10);
+            for (j = 0; j < npresent; j++)
+                dst[present[j]] += cc[present[j]];
+        }
+        if (total == 0) {
+            /* v0.43: with no freq output only present
+             * entries of the stack row are ever read, so
+             * the zeroing memset is skipped (sampled and
+             * EG re-costing paths). */
+            if (freq_out != NULL) {
+                if (nsyms == 9) {
+                    static const uint16_t z9[9] = { 0 };
+                    memcpy(frow, z9, sizeof(z9));
+                } else
+                    memset(frow, 0,
+                           (size_t)nsyms * sizeof(uint16_t));
+            }
+            table_tot += (uint64_t)(set_kind == TSET_BINARY
+                                        ? 2
+                                        : 1) *
+                         COST_SCALE;
+            continue;
+        }
+        if (npresent == 1) {
+            /* Single present symbol (v0.37): the
+             * normalized row is f = psize at that symbol
+             * (the rounded quotient is exactly psize and
+             * the sum needs no adjustment), qent is
+             * total * bits[4096], and the table length is
+             * the table_norm formula below with one
+             * present symbol. Same values as the general
+             * path, without the division / snap / swap
+             * machinery. */
+            size_t table1;
+            s = present[0];
+            if (freq_out != NULL) {
+                if (nsyms == 9) {
+                    static const uint16_t z9[9] = { 0 };
+                    memcpy(frow, z9, sizeof(z9));
+                } else
+                    memset(frow, 0,
+                           (size_t)nsyms * sizeof(uint16_t));
+            }
+            frow[s] = 4096;
+            if (set_kind == TSET_MAG)
+                table1 = 1 + 8;
+            else if (set_kind == TSET_BINARY)
+                table1 = (size_t)BIN_TB_Q(s == 1 ? psize : 0);
+            else
+                table1 = 1 +
+                         (size_t)egk_bits(0, count_order) +
+                         (size_t)eg_bits((uint32_t)s);
+            qent_tot += (uint64_t)total * bits[4096];
+            table_tot += (uint64_t)table1 * COST_SCALE;
+            continue;
+        }
+        /* Normalized row + qent_norm in one present pass
+         * (see the function header). */
+        if (freq_out != NULL) {
+            if (nsyms == 9) {
+                static const uint16_t z9[9] = { 0 };
+                memcpy(frow, z9, sizeof(z9));
+            } else
+                memset(frow, 0,
+                       (size_t)nsyms * sizeof(uint16_t));
+        }
+        {
+            uint64_t inv = UINT64_MAX / (uint32_t)total;
+            for (j = 0; j < npresent; j++) {
+                uint32_t f;
+                s = present[j];
+                f = div_recip((uint64_t)cc[s] *
+                                      (uint64_t)psize +
+                                  total / 2,
+                              (uint32_t)total, inv);
+                if (f == 0)
+                    f = 1;
+                frow[s] = (uint16_t)f;
+                sum += f;
+                qent_norm +=
+                    (uint64_t)cc[s] * bits[f << quant_shift];
+            }
+        }
+        while (sum > (uint32_t)psize) {
+            int best = -1;
+            for (j = 0; j < npresent; j++) {
+                s = present[j];
+                if (frow[s] > 1 &&
+                    (best < 0 || frow[s] > frow[best]))
+                    best = s;
+            }
+            if (best < 0)
+                return UINT64_MAX;
+            qent_norm += (uint64_t)((int64_t)cc[best] *
+                                    ((int64_t)bits[(frow[best] - 1)
+                                                   << quant_shift] -
+                                     bits[frow[best]
+                                          << quant_shift]));
+            frow[best]--;
+            sum--;
+        }
+        if (sum < (uint32_t)psize) {
+            int best = -1;
+            uint32_t delta = (uint32_t)psize - sum;
+            for (j = 0; j < npresent; j++) {
+                s = present[j];
+                if (best < 0 || frow[s] > frow[best])
+                    best = s;
+            }
+            qent_norm += (uint64_t)((int64_t)cc[best] *
+                                    ((int64_t)bits[(frow[best] +
+                                                    delta)
+                                                   << quant_shift] -
+                                     bits[frow[best]
+                                          << quant_shift]));
+            frow[best] = (uint16_t)(frow[best] + delta);
+        }
+        /* Table bits of the normalized row (table_bits_present
+         * with the EGk freq terms read from eg_tab). */
+        if (set_kind == TSET_MAG) {
+            table_norm = 1 + 8;
+            for (j = 0; j + 1 < npresent; j++)
+                table_norm += eg_tab[frow[present[j]] - 1];
+        } else if (set_kind == TSET_BINARY) {
+            table_norm = (size_t)BIN_TB_Q(frow[1]);
+        } else {
+            int prev = -1;
+            table_norm = 1 + (size_t)egk_bits(
+                                 (uint32_t)npresent - 1u,
+                                 count_order);
+            for (j = 0; j < npresent; j++) {
+                s = present[j];
+                table_norm += (size_t)eg_bits(
+                    (uint32_t)(s - prev - 1));
+                if (j + 1 < npresent)
+                    table_norm += eg_tab[frow[s] - 1];
+                prev = s;
+            }
+        }
+        if (npresent == 1) {
+            /* opt row == normalized row; the strict <
+             * comparison keeps the normalized cost. */
+            if (quant_shift)
+                frow[present[0]] =
+                    (uint16_t)(frow[present[0]] << quant_shift);
+            qent_tot += qent_norm;
+            table_tot += (uint64_t)table_norm * COST_SCALE;
+            continue;
+        }
+        for (j = 0; j < npresent; j++)
+            opt_row[present[j]] = frow[present[j]];
+        qent_opt = qent_norm;
+        table_opt = table_norm;
+        {
+            /* Boundary-snap moves first: unit swaps alone
+             * stick at the normalized row (freeing one unit
+             * rarely pays until a symbol crosses an
+             * Exp-Golomb boundary), so try snapping each
+             * symbol down/up to a boundary value (1, 4, 12,
+             * 28, ...: the largest freq with a given EG
+             * length), moving the freed/absorbed units to
+             * or from the dominant symbol, evaluated on the
+             * exact objective. Repeat while improving. */
+            int last_s = present[npresent - 1];
+            int round, dom_s = present[0];
+            for (j = 1; j < npresent; j++)
+                if (opt_row[present[j]] > opt_row[dom_s])
+                    dom_s = present[j];
+            /* v0.43: skip a symbol whose last snap
+             * evaluation saw the same dominant freq
+             * (snap_ver unchanged since) and the same own
+             * freq: the delta evaluation would repeat
+             * exactly and not move. Any move bumps the
+             * version, so symbols passed earlier in the
+             * round are re-evaluated next round exactly as
+             * the full scan does. Same moves, same row. */
+            int snap_ver = 0;
+            int eval_ver[ZVX_SYMS_YCOCG];
+            int eval_fs[ZVX_SYMS_YCOCG];
+            for (j = 0; j < npresent; j++)
+                eval_ver[j] = -1;
+            for (round = 0; round < 3; round++) {
+                int moved = 0;
+                for (j = 0; j < npresent; j++) {
+                    int fs, fd, best_f;
+                    int64_t best_delta = 0;
+                    int64_t cc_s, cc_dom;
+                    int bits_fs, bits_fd, eg_fs, eg_fd;
+                    s = present[j];
+                    if (s == dom_s)
+                        continue;
+                    fs = opt_row[s];
+                    if (eval_ver[j] == snap_ver &&
+                        eval_fs[j] == fs)
+                        continue;
+                    eval_ver[j] = snap_ver;
+                    eval_fs[j] = fs;
+                    fd = opt_row[dom_s];
+                    cc_s = cc[s];
+                    cc_dom = cc[dom_s];
+                    bits_fs = (int)bits[fs << quant_shift];
+                    bits_fd = (int)bits[fd << quant_shift];
+                    eg_fs = s == last_s ? 0 : eg_tab[fs - 1];
+                    eg_fd = dom_s == last_s ? 0 : eg_tab[fd - 1];
+                    best_f = fs;
+                    for (vi = 0; vi < nsnap; vi++) {
+                        int nf = snap_vals[vi], nfd;
+                        int64_t delta;
+                        if (nf == fs)
+                            continue;
+                        nfd = fd + (fs - nf);
+                        if (nfd < 1)
+                            break; /* snap_vals ascending:
+                                    * later candidates only
+                                    * shrink nfd further */
+                        if (nfd > psize)
+                            continue;
+                        delta =
+                            cc_s * (snap_bits[vi] - bits_fs) +
+                            cc_dom * ((int64_t)bits[nfd
+                                                    << quant_shift] -
+                                      bits_fd) +
+                            (int64_t)COST_SCALE *
+                                ((s == last_s
+                                      ? 0
+                                      : snap_eg[vi] - eg_fs) +
+                                 (dom_s == last_s
+                                      ? 0
+                                      : eg_tab[nfd - 1] - eg_fd));
+                        if (delta < best_delta) {
+                            best_delta = delta;
+                            best_f = nf;
+                        }
+                    }
+                    if (best_f != fs) {
+                        int nfd = fd + fs - best_f;
+                        qent_opt += (uint64_t)(
+                            cc_s * ((int64_t)bits[best_f
+                                                  << quant_shift] -
+                                    bits_fs) +
+                            cc_dom * ((int64_t)bits[nfd
+                                                    << quant_shift] -
+                                      bits_fd));
+                        table_opt = (size_t)(
+                            (int64_t)table_opt +
+                            (s == last_s
+                                 ? 0
+                                 : eg_tab[best_f - 1] - eg_fs) +
+                            (dom_s == last_s
+                                 ? 0
+                                 : eg_tab[nfd - 1] - eg_fd));
+                        opt_row[dom_s] = (uint16_t)nfd;
+                        opt_row[s] = (uint16_t)best_f;
+                        moved = 1;
+                        snap_ver++;
+                    }
+                }
+                if (!moved)
+                    break;
+            }
+            /* Local-swap freq-opt (see header). Marginal
+             * gain/loss of one unit, in scaled bits, table
+             * EG bits included at COST_SCALE per bit.
+             * gain/loss are dense in present order (v0.29)
+             * so the per-iteration best/second scan is
+             * sequential; scan order and tie rules are
+             * unchanged, so every swap choice is identical. */
+            int64_t gain[ZVX_SYMS_YCOCG], loss[ZVX_SYMS_YCOCG];
+            int iter;
+            for (j = 0; j < npresent; j++) {
+                int f;
+                s = present[j];
+                f = opt_row[s];
+                gain[j] = f >= psize
+                              ? INT64_MIN / 4
+                              : (int64_t)cc[s] *
+                                        cost_dbits[quant_shift][f] -
+                                    (int64_t)COST_SCALE *
+                                        (s == last_s
+                                             ? 0
+                                             : eg_tab[f] -
+                                                   eg_tab[f - 1]);
+                loss[j] = f <= 1
+                              ? INT64_MAX / 4
+                              : (int64_t)cc[s] *
+                                        cost_dbits[quant_shift]
+                                                  [f - 1] +
+                                    (int64_t)COST_SCALE *
+                                        (s == last_s
+                                             ? 0
+                                             : eg_tab[f - 2] -
+                                                   eg_tab[f - 1]);
+            }
+            for (iter = 0; iter < 96; iter++) {
+                int bj = -1, bi2 = -1;
+                int bj_pos = -1, bi_pos = -1;
+                int sg_pos = -1, sl_pos = -1;
+                int64_t best_gain = INT64_MIN / 4;
+                int64_t best_loss = INT64_MAX / 4;
+                int64_t second_gain = INT64_MIN / 4;
+                int64_t second_loss = INT64_MAX / 4;
+                /* Runner-up positions tracked during the
+                 * scan (first position attaining the
+                 * second value among positions other than
+                 * the winner's -- exactly what the former
+                 * runner-up rescan found), so the
+                 * bj == bi2 case needs no second pass. */
+                for (j = 0; j < npresent; j++) {
+                    if (gain[j] > best_gain) {
+                        second_gain = best_gain;
+                        sg_pos = bj_pos;
+                        best_gain = gain[j];
+                        bj = present[j];
+                        bj_pos = j;
+                    } else if (gain[j] > second_gain) {
+                        second_gain = gain[j];
+                        sg_pos = j;
+                    }
+                    if (loss[j] < best_loss) {
+                        second_loss = best_loss;
+                        sl_pos = bi_pos;
+                        best_loss = loss[j];
+                        bi2 = present[j];
+                        bi_pos = j;
+                    } else if (loss[j] < second_loss) {
+                        second_loss = loss[j];
+                        sl_pos = j;
+                    }
+                }
+                if (bj < 0 || bi2 < 0)
+                    break;
+                if (bj == bi2) {
+                    /* Same symbol cannot swap with itself;
+                     * take the better of the two runner-up
+                     * pairings. */
+                    if (best_gain - second_loss >=
+                        second_gain - best_loss) {
+                        best_loss = second_loss;
+                        bi_pos = sl_pos;
+                        bi2 = bi_pos >= 0 ? present[bi_pos]
+                                          : -1;
+                    } else {
+                        best_gain = second_gain;
+                        bj_pos = sg_pos;
+                        bj = bj_pos >= 0 ? present[bj_pos]
+                                         : -1;
+                    }
+                    if (bj < 0 || bi2 < 0)
+                        break;
+                }
+                if (best_gain - best_loss <= 0)
+                    break;
+                {
+                    int f_bj = opt_row[bj], f_bi = opt_row[bi2];
+                    qent_opt += (uint64_t)(
+                        (int64_t)cc[bj] *
+                            ((int64_t)bits[(f_bj + 1)
+                                           << quant_shift] -
+                             bits[f_bj << quant_shift]) +
+                        (int64_t)cc[bi2] *
+                            ((int64_t)bits[(f_bi - 1)
+                                           << quant_shift] -
+                             bits[f_bi << quant_shift]));
+                    table_opt = (size_t)(
+                        (int64_t)table_opt +
+                        (bj == last_s
+                             ? 0
+                             : eg_tab[f_bj] - eg_tab[f_bj - 1]) +
+                        (bi2 == last_s
+                             ? 0
+                             : eg_tab[f_bi - 2] - eg_tab[f_bi - 1]));
+                }
+                opt_row[bi2]--;
+                opt_row[bj]++;
+                /* Refresh the two touched marginals. */
+                {
+                    int syms2[2] = { bi2, bj };
+                    int pos2[2] = { bi_pos, bj_pos }, t2;
+                    for (t2 = 0; t2 < 2; t2++) {
+                        int f;
+                        s = syms2[t2];
+                        f = opt_row[s];
+                        gain[pos2[t2]] =
+                            f >= psize
+                                ? INT64_MIN / 4
+                                : (int64_t)cc[s] *
+                                          cost_dbits[quant_shift][f] -
+                                      (int64_t)COST_SCALE *
+                                          (s == last_s ? 0 : eg_tab[f] - eg_tab[f - 1]);
+                        loss[pos2[t2]] =
+                            f <= 1
+                                ? INT64_MAX / 4
+                                : (int64_t)cc[s] *
+                                          cost_dbits[quant_shift][f - 1] +
+                                      (int64_t)COST_SCALE *
+                                          (s == last_s ? 0 : eg_tab[f - 2] - eg_tab[f - 1]);
+                    }
+                }
+            }
+        }
+        if (qent_opt + (uint64_t)table_opt * COST_SCALE <
+            qent_norm + (uint64_t)table_norm * COST_SCALE) {
+            for (j = 0; j < npresent; j++)
+                frow[present[j]] = opt_row[present[j]];
+            qent_tot += qent_opt;
+            table_tot += (uint64_t)table_opt * COST_SCALE;
+        } else {
+            qent_tot += qent_norm;
+            table_tot += (uint64_t)table_norm * COST_SCALE;
+        }
+        if (quant_shift)
+            for (j = 0; j < npresent; j++)
+                frow[present[j]] =
+                    (uint16_t)(frow[present[j]] << quant_shift);
+        }
+        }
+    }
+    }
+    if (ab != NULL) {
+        uint64_t dq = qent_tot - ab_last_qent;
+        uint64_t dt = table_tot - ab_last_table;
+        atomic_fetch_add_explicit(
+            &ab->partial_v, ab->sampled ? dq * 16 + dt : dq + dt,
+            memory_order_relaxed);
+        atomic_fetch_add_explicit(
+            &ab->partial_qent, ab->sampled ? dq * 16 : dq,
+            memory_order_relaxed);
+    }
+    if (qent_out != NULL)
+        *qent_out = qent_tot;
+    if (table_out != NULL)
+        *table_out = table_tot;
+    return qent_tot + table_tot;
+}
+
+static inline __attribute__((always_inline)) size_t
+encode_new_fused_impl_avx2(tile_enc_job *job, size_t n,
+                      uint8_t *body, const int FS,
+                      const int MS, const int SS,
+                      const int TS)
+{
+    const uint32_t *nc = job->newcounts;
+    const uint32_t *pf = job->pfc_new;
+    const uint64_t *inv = zvx_rans_reciprocals();
+    uint8_t *tmp = (uint8_t *)job->tmp;
+    size_t nz = job->nz, tailn = job->tailn, i;
+    size_t cap[4], pos[4], body_pos = 0;
+    uint8_t *buf[4], *wpos[4];
+    uint32_t st[4][4];
+    int t, li;
+    size_t nz_idx, tail_idx;
+
+    (void)nc; /* nz/tailn counted by tile_qent (v0.35) */
+    cap[0] = n + 64;
+    cap[1] = nz + 64;
+    cap[2] = nz + 64;
+    cap[3] = tailn + 64;
+    if (cap[0] + cap[1] + cap[2] + cap[3] > 4 * n)
+        return (size_t)-1;
+    pos[0] = 0;
+    for (t = 1; t < 4; t++)
+        pos[t] = pos[t - 1] + cap[t - 1];
+    for (t = 0; t < 4; t++) {
+        buf[t] = tmp + pos[t];
+        wpos[t] = buf[t] + cap[t];
+        for (li = 0; li < 4; li++)
+            st[t][li] = ZVX_RANS_L;
+    }
+    nz_idx = nz;
+    tail_idx = tailn;
+    /* Flag lane states in rotating locals (v0.30, as the
+     * decoder's xst rotation): symbol i uses lane i & 3 and
+     * the reverse loop visits lanes in strict rotation, so
+     * fst0 is always the current lane; mag/sign/tail lanes
+     * depend on the nonzero/escape counts and keep the
+     * indexed form. Renorm bytes go through a local wpos
+     * for the flag stream too. Same states, same bytes
+     * (rich/base flag row selection unchanged). */
+    {
+        uint32_t fst0 = st[0][0], fst1 = st[0][1];
+        uint32_t fst2 = st[0][2], fst3 = st[0][3];
+        /* packed/aux/tw hoisted out of job (v0.33 encode
+         * speed): stores through the stream buffers may
+         * alias *job in the compiler's view, forcing
+         * reloads per symbol. Same states, same bytes.
+         * (Rotating mag/sign lane locals like the flag
+         * lanes were measured and dropped: footage
+         * encode +3.3% -- register pressure in the fused
+         * loop outweighs the indexed lane load/store.) */
+        uint8_t *fwpos = wpos[0];
+        uint8_t *fbuf = buf[0];
+        const uint32_t *packed = job->packed;
+        const uint32_t *aux = job->aux;
+        const uint16_t *feat = job->feat;
+        uint32_t jtw = job->tw;
+        /* Align the rotation to the first visited symbol
+         * (i = n - 1): rotate left by (n - 1) & 3. */
+        {
+            int rot = (int)((n - 1) & 3);
+            uint32_t tmp4[4] = { fst0, fst1, fst2, fst3 };
+            fst0 = tmp4[rot];
+            fst1 = tmp4[(rot + 3) & 3];
+            fst2 = tmp4[(rot + 2) & 3];
+            fst3 = tmp4[(rot + 1) & 3];
+        }
+    {
+        /* Reverse raster position for the W features
+         * (v17): symbol n-1 is channel 2 of column tw-1. */
+        uint32_t lx = jtw - 1;
+        uint32_t ly = job->th - 1;
+        int ch = 2;
+        /* Hoisted scheme ids / table bases (v0.32): job may
+         * alias pf in the compiler's view, so win_scheme
+         * was reloaded per symbol. */
+        int fscheme = FS;
+        int mscheme = MS;
+        int sscheme = SS;
+        int tscheme = TS;
+        const uint32_t *pf_flag = pf + PFC_FLAG_OFF;
+        const uint32_t *pf_mag = pf + PFC_MAG_OFF;
+        const uint32_t *pf_sign = pf + PFC_SIGN_OFF;
+        const uint32_t *pf_tail = pf + PFC_TAIL_OFF;
+    for (i = n; i-- > 0;) {
+        uint32_t pk = packed[i];
+        uint32_t sym = pk & 0xffffu;
+        uint32_t ax = aux[i];
+        int fr = (int)(ax & 0xfffu);
+        uint32_t ft = feat[i];
+        int wmag7 = (int)(ft & 7u);
+        int wsign3 = (int)((ft >> 3) & 3u);
+        int nmag3 = (int)((ft >> 5) & 3u);
+        int nnsign3 = (int)((ft >> 7) & 3u);
+        (void)lx; (void)ly; (void)fscheme; (void)sscheme;
+        FUSED_STEP(fst0, fbuf, fwpos,
+                   pf_flag[(fscheme == 3
+                                ? (fr < 2304
+                                       ? fr
+                                       : 2304 + (fr - 2304) * 9 +
+                                             flag3_hi_add[wmag7 * 3 +
+                                                          nmag3])
+                            : fscheme == 4
+                                ? (fr < 2304
+                                       ? fr
+                                       : 2304 + (fr - 2304) * 9 +
+                                             flag3_hi_add[wmag7 * 3 +
+                                                          nmag3]) *
+                                          2 +
+                                      (int)((ft >> 12) & 1u)
+                            : fscheme == 5
+                                ? (fr < 2304
+                                       ? fr
+                                       : 2304 + (fr - 2304) * 15 +
+                                             mag3_add[wmag7 * 3 +
+                                                      nmag3]) *
+                                          2 +
+                                      (int)((ft >> 12) & 1u)
+                            : fscheme == 6
+                                ? (fr < 2304
+                                       ? fr * 2 +
+                                             (int)((ft >> 12) & 1u)
+                                       : 4608 +
+                                             (((fr - 2304) * 15 +
+                                               mag3_add[wmag7 * 3 +
+                                                        nmag3]) *
+                                                  2 +
+                                              (lx >= 2 &&
+                                               (packed[i - 6] &
+                                                0xffffu) != 0)) *
+                                                 2 +
+                                             (int)((ft >> 12) &
+                                                   1u))
+                                : flag_scheme_ctx_aux(
+                                      fr, wmag7, nmag3,
+                                      (int)((ft >> 12) & 1u),
+                                      fscheme,
+                                      lx >= 2 &&
+                                          (packed[i - 6] &
+                                           0xffffu) != 0,
+                                      ((ft >> 13) & 7u) != 0)) *
+                               2 +
+                           (sym != 0)]);
+        {
+            uint32_t rot = fst0;
+            fst0 = fst1;
+            fst1 = fst2;
+            fst2 = fst3;
+            fst3 = rot;
+        }
+        if (ZVX_LIKELY(sym != 0)) {
+            uint32_t mag = (sym + 1) >> 1;
+            int sr = (int)((ax >> 12) & 0xfffu);
+            nz_idx--;
+            FUSED_STEP(st[1][nz_idx & 3], buf[1], wpos[1],
+                       pf_mag[(mscheme == 3
+                                   ? mag3_tab[mag_base_from234(
+                                                  pk >> 16, ch) *
+                                                  6 +
+                                              ((ft >> 9) & 7u)] +
+                                         mag3_add[wmag7 * 3 + nmag3]
+                               : mscheme == 4
+                                   ? mag4_tab[mag_base_from234(
+                                                  pk >> 16, ch) *
+                                                  6 +
+                                              ((ft >> 9) & 7u)] +
+                                         wmag7 * 3 + nmag3
+                               : mscheme == 5
+                                   ? mag4_tab[mag_base_from234(
+                                                  pk >> 16, ch) *
+                                                  6 +
+                                              ((ft >> 9) & 7u)] +
+                                         wmag7 * 3 +
+                                         mag3_from5(
+                                             (int)((ft >> 13) & 7u))
+                               : mscheme == 6
+                                   ? mag6_tab[mag_base_from234(
+                                                  pk >> 16, ch) *
+                                                  6 +
+                                              ((ft >> 9) & 7u)] +
+                                         wmag7 * 5 +
+                                         (int)((ft >> 13) & 7u)
+                                   : mag_scheme_ctx_comp(
+                                         mag_base_from234(
+                                             pk >> 16, ch),
+                                         (int)((ft >> 9) & 7u),
+                                         wmag7,
+                                         mscheme == 6
+                                             ? (int)((ft >> 13) & 7u)
+                                         : mscheme == 5
+                                             ? mag3_from5(
+                                                   (int)((ft >> 13) &
+                                                         7u))
+                                             : nmag3,
+                                         mscheme,
+                                         (int)((ft >> 12) & 1u))) *
+                                  16 +
+                              (mag < ZVX_MAG_CAP ? mag
+                                                 : ZVX_MAG_CAP)]);
+            FUSED_STEP(st[2][nz_idx & 3], buf[2], wpos[2],
+                       pf_sign[(sscheme == 3
+                                    ? sign3_tab[sr] + nnsign3
+                                : sscheme == 4
+                                    ? sign4_tab[sr] + nnsign3 * 3 +
+                                          wsign3
+                                : sscheme == 5
+                                    ? sign5_tab[sr] + nnsign3 * 6 +
+                                          wsign3 * 2
+                                : sscheme == 7
+                                    ? sign7_tab[sr] + nnsign3 * 6 +
+                                          wsign3 * 2 +
+                                          (ly > 0 &&
+                                           (packed[i - (size_t)jtw *
+                                                           3] &
+                                            0xffffu) >= 3)
+                                : sscheme == 6
+                                    ? sign6_tab[sr] + nnsign3 * 12 +
+                                          wsign3 * 4 +
+                                          (ly > 0 &&
+                                           (packed[i - (size_t)jtw *
+                                                           3] &
+                                            0xffffu) >= 3)
+                                    : sscheme == 8
+                                    ? (sign3_tab[sr] + nnsign3) * 3 +
+                                          (lx >= 2 &&
+                                                   (packed[i - 6] &
+                                                    0xffffu) != 0
+                                               ? 1 +
+                                                     (int)(packed[i - 6] &
+                                                           1u)
+                                               : 0)
+                                    : sign_scheme_ctx_aux(
+                                          sr, wsign3, nnsign3,
+                                          sscheme,
+                                          ly > 0 &&
+                                              (packed[i - (size_t)jtw * 3] &
+                                               0xffffu) >= 3,
+                                          0)) *
+                                   2 +
+                               (sym & 1u)]);
+            if (mag >= ZVX_MAG_CAP) {
+                tail_idx--;
+                FUSED_STEP(st[3][tail_idx & 3], buf[3], wpos[3],
+                           pf_tail[tail_scheme_ctx_comp(
+                                       (int)((ax >> 24) & 0xfu),
+                                       (pk >> 16) < 216
+                                           ? (int)((pk >> 16) & 1u)
+                                           : 0,
+                                       wmag7,
+                                       (tscheme >= 4
+                                            ? (lx + 1 < jtw && ly > 0
+                                                   ? mag5_of_sym(
+                                                         packed[i + 3 - (size_t)jtw * 3] &
+                                                         0xffffu)
+                                                   : 0)
+                                            : ly > 0
+                                                  ? mag5_of_sym(
+                                                        packed[i - (size_t)jtw * 3] &
+                                                        0xffffu)
+                                                  : 0),
+                                       tscheme,
+                                       lx > 0 && ly > 0 &&
+                                           (packed[i - 3 - (size_t)jtw * 3] &
+                                            0xffffu) != 0) *
+                                       512 +
+                                   (mag - ZVX_MAG_CAP)]);
+            }
+        }
+        if (--ch < 0) {
+            ch = 2;
+            if (lx > 0)
+                lx--;
+            else {
+                lx = jtw - 1;
+                ly--;
+            }
+        }
+    }
+    }
+        /* fst0..3 always hold lanes 3,2,1,0 (the rotation
+         * is by symbol index, independent of n). */
+        st[0][3] = fst0;
+        st[0][2] = fst1;
+        st[0][1] = fst2;
+        st[0][0] = fst3;
+        wpos[0] = fwpos;
+    }
+    for (t = 0; t < 4; t++) {
+        size_t renorm = (size_t)(buf[t] + cap[t] - wpos[t]);
+        size_t stream_len = 16 + renorm;
+        /* v20: uvarint lengths for flag/mag/sign; the tail
+         * length is the rest of the tile body. */
+        size_t len_bytes = 0;
+        if (t < 3) {
+            size_t v = stream_len;
+            do {
+                len_bytes++;
+                v >>= 7;
+            } while (v != 0);
+        }
+        if (body_pos + len_bytes + stream_len >= n)
+            return 0;
+        if (t < 3) {
+            size_t lp = body_pos;
+            if (write_uvarint(body, n, &lp,
+                              (uint32_t)stream_len) != 0)
+                return 0;
+            body_pos = lp;
+        }
+        for (li = 0; li < 4; li++)
+            write_u32le(body + body_pos + 4 * li, st[t][li]);
+        memcpy(body + body_pos + 16, wpos[t], renorm);
+        body_pos += stream_len;
+    }
+    return body_pos;
+}
+
+/* v0.43 encode speed: scheme-constant clones of the fused
+ * loop for the winner combinations real content picks
+ * (footage flag4/mag7/sign3/tail0 and flag4/mag1/sign3/
+ * tail0, texture flag6/mag6/sign7/tail4); the per-symbol
+ * scheme branch chains and the generic ctx-comp calls
+ * fold away. Any other combination takes the generic
+ * instantiation. Same contexts, same bytes. */
+static size_t __attribute__((aligned(64), hot,
+    target("avx2,bmi,bmi2"))) encode_new_fused_avx2(tile_enc_job *job, size_t n,
+                               uint8_t *body)
+{
+    int fs = job->win_scheme[0], ms = job->win_scheme[1];
+    int ss = job->win_scheme[2], ts = job->win_scheme[3];
+    if (fs == 4 && ms == 7 && ss == 3 && ts == 0)
+        return encode_new_fused_impl_avx2(job, n, body, 4, 7, 3,
+                                     0);
+    if (fs == 4 && ms == 1 && ss == 3 && ts == 0)
+        return encode_new_fused_impl_avx2(job, n, body, 4, 1, 3,
+                                     0);
+    /* v0.46: sign 8 is the footage winner on most frames
+     * since v0.45, so its combinations get clones too
+     * (they previously ran the generic instantiation). */
+    if (fs == 4 && ms == 7 && ss == 8 && ts == 0)
+        return encode_new_fused_impl_avx2(job, n, body, 4, 7, 8,
+                                     0);
+    if (fs == 4 && ms == 1 && ss == 8 && ts == 0)
+        return encode_new_fused_impl_avx2(job, n, body, 4, 1, 8,
+                                     0);
+    if (fs == 6 && ms == 6 && ss == 7 && ts == 4)
+        return encode_new_fused_impl_avx2(job, n, body, 6, 6, 7,
+                                     4);
+    return encode_new_fused_impl_avx2(job, n, body, fs, ms, ss,
+                                 ts);
+}
+
+#endif
+#undef FUSED_STEP

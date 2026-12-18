@@ -302,12 +302,42 @@ int main(int argc, char **argv)
                 frames++;
             }
         } else if (type == 'A' && seek_frame < 0) {
-            audio_bytes += payload_len;
-            if (pcm_out != NULL &&
-                fwrite(payload, 1, payload_len, pcm_out) != payload_len) {
-                fprintf(stderr, "zvxdec: cannot write audio output\n");
-                free(payload);
-                goto done;
+            if (cstate.last_audio_coded) {
+                size_t pcm_len = 0;
+                uint8_t *pcm = NULL;
+                if (zvx_decode_audio_payload(payload, payload_len,
+                                             &ai, NULL, 0,
+                                             &pcm_len) != ZVX_OK ||
+                    (pcm = (uint8_t *)malloc(pcm_len)) == NULL ||
+                    zvx_decode_audio_payload(payload, payload_len,
+                                             &ai, pcm, pcm_len,
+                                             &pcm_len) != ZVX_OK) {
+                    fprintf(stderr,
+                            "zvxdec: corrupt coded audio\n");
+                    free(pcm);
+                    free(payload);
+                    goto done;
+                }
+                audio_bytes += pcm_len;
+                if (pcm_out != NULL &&
+                    fwrite(pcm, 1, pcm_len, pcm_out) != pcm_len) {
+                    fprintf(stderr,
+                            "zvxdec: cannot write audio output\n");
+                    free(pcm);
+                    free(payload);
+                    goto done;
+                }
+                free(pcm);
+            } else {
+                audio_bytes += payload_len;
+                if (pcm_out != NULL &&
+                    fwrite(payload, 1, payload_len, pcm_out) !=
+                        payload_len) {
+                    fprintf(stderr,
+                            "zvxdec: cannot write audio output\n");
+                    free(payload);
+                    goto done;
+                }
             }
         }
         free(payload);

@@ -15,6 +15,7 @@
 #include "zvx/zvx.h"
 #include "rans.h"
 #include "codec.h"
+#include "../src/index.h"
 
 static int failures = 0;
 
@@ -6685,7 +6686,7 @@ static void test_container_io(void)
           "container io: v24 header written");
     {
         zvx_container_state ws;
-        zvx_container_state_init(&ws, 24);
+        zvx_container_state_init(&ws, 25);
         CHECK(zvx_write_frame_header_ex(f, &ws, 'V', 0,
                                         (uint32_t)out_len) == ZVX_OK,
               "container io: v24 frame header written");
@@ -6694,8 +6695,8 @@ static void test_container_io(void)
           "container io: v23 payload written");
     rewind(f);
     rc = zvx_read_header_ex(f, &vi2, NULL, &has_audio, &version);
-    CHECK(rc == ZVX_OK && version == 24,
-          "container io: 8-bit file reads back as version 24");
+    CHECK(rc == ZVX_OK && version == 25,
+          "container io: 8-bit file reads back as version 25");
     {
         zvx_container_state rs;
         zvx_container_state_init(&rs, version);
@@ -6833,8 +6834,8 @@ static void test_container_v23(void)
     ai.sample_rate = 8000;
     ai.channels = 1;
     ai.bits_per_sample = 16;
-    CHECK(zvx_container_version_for(&vi) == 24,
-          "v24: 8-bit RGB maps to container 24");
+    CHECK(zvx_container_version_for(&vi) == 25,
+          "v25: 8-bit RGB maps to container 25");
     vi.bit_depth = 10;
     CHECK(zvx_container_version_for(&vi) == 3,
           "v24: HDR still maps to container 3");
@@ -7615,7 +7616,7 @@ static void test_container_v24(void)
     CHECK(zvx_write_header(f, &vi, &ai) == ZVX_OK,
           "v24: header with audio escape written");
     CHECK(ftell(f) == 16, "v24: packed header is 16 bytes");
-    zvx_container_state_init(&ws, 24);
+    zvx_container_state_init(&ws, 25);
     for (i = 0; i < 6; i++) {
         size_t plen = strlen(seq[i].payload);
         rc = zvx_write_frame_header_ex(f, &ws, seq[i].type,
@@ -7629,7 +7630,7 @@ static void test_container_v24(void)
           "v24: legacy frame writer rejected");
     rewind(f);
     rc = zvx_read_header_ex(f, &vi2, &ai2, &has_audio, &version);
-    CHECK(rc == ZVX_OK && version == 24 && has_audio &&
+    CHECK(rc == ZVX_OK && version == 25 && has_audio &&
               vi2.width == 64 && vi2.height == 48 &&
               vi2.fps_num == 30 && vi2.fps_den == 1 &&
               ai2.sample_rate == 44100 && ai2.channels == 100 &&
@@ -8004,6 +8005,188 @@ static void test_codec23_frames(void)
     }
 }
 
+
+/* Container v25 coded audio: exact-choice coded vs PCM frames,
+ * index round-trip with coded flag, bit-exact expansion. */
+static void test_coded_audio(void)
+{
+    zvx_video_info vi, vi2;
+    zvx_audio_info ai, ai2;
+    zvx_container_state ws, rs;
+    zvx_index_entry entries[3];
+    zvx_index_entry *back = NULL;
+    zvx_chapter *chapters = NULL;
+    size_t nback = 0, nch = 0;
+    FILE *f;
+    int has_audio, version, rc, coded = -1, i;
+    uint32_t plen = 0;
+    static uint8_t sine_pcm[4096 * 4];
+    static uint8_t noise_pcm[4096 * 4];
+    unsigned rng = 999;
+
+    memset(&vi, 0, sizeof(vi));
+    vi.width = 64; vi.height = 48; vi.fps_num = 30; vi.fps_den = 1;
+    vi.color = ZVX_COLOR_RGB; vi.bit_depth = 8;
+    memset(&ai, 0, sizeof(ai));
+    ai.sample_rate = 44100; ai.channels = 2; ai.bits_per_sample = 16;
+    for (i = 0; i < 4096; i++) {
+        int v = (int)(12000 * ((i % 100) - 50) / 50);
+        sine_pcm[i * 4] = (uint8_t)v;
+        sine_pcm[i * 4 + 1] = (uint8_t)(v >> 8);
+        sine_pcm[i * 4 + 2] = (uint8_t)v;
+        sine_pcm[i * 4 + 3] = (uint8_t)(v >> 8);
+    }
+    for (i = 0; i < 4096 * 4; i++) {
+        rng = rng * 1664525u + 1013904223u;
+        noise_pcm[i] = (uint8_t)(rng >> 24);
+    }
+    f = tmpfile();
+    CHECK(f != NULL, "v25 audio: tmpfile");
+    if (f == NULL)
+        return;
+    CHECK(zvx_write_header(f, &vi, &ai) == ZVX_OK,
+          "v25 audio: header written");
+    zvx_container_state_init(&ws, 25);
+    entries[0].frame_no = 0;
+    entries[0].offset = (uint64_t)ftell(f);
+    entries[0].type = 'V'; entries[0].keyframe = 1;
+    entries[0].coded = 0;
+    rc = zvx_write_frame_header_ex(f, &ws, 'V', 0, 3);
+    CHECK(rc == ZVX_OK && fwrite("vid", 1, 3, f) == 3,
+          "v25 audio: video frame written");
+    entries[0].payload_len = 3;
+    entries[1].frame_no = 0;
+    entries[1].offset = (uint64_t)ftell(f);
+    entries[1].type = 'A'; entries[1].keyframe = 0;
+    rc = zvx_write_audio_frame(f, &ws, &ai, 0, sine_pcm,
+                               sizeof(sine_pcm), &coded, &plen);
+    CHECK(rc == ZVX_OK && coded == 1 && plen < sizeof(sine_pcm),
+          "v25 audio: smooth frame coded smaller");
+    entries[1].payload_len = plen;
+    entries[1].coded = (uint8_t)coded;
+    entries[2].frame_no = 1;
+    entries[2].offset = (uint64_t)ftell(f);
+    entries[2].type = 'A'; entries[2].keyframe = 0;
+    rc = zvx_write_audio_frame(f, &ws, &ai, 1, noise_pcm,
+                               sizeof(noise_pcm), &coded, &plen);
+    CHECK(rc == ZVX_OK && plen <= sizeof(noise_pcm),
+          "v25 audio: noise frame never regresses");
+    entries[2].payload_len = plen;
+    entries[2].coded = (uint8_t)coded;
+    CHECK(zvx_write_index_ex(f, entries, 3, NULL, 0, 25) == 0,
+          "v25 audio: packed index written");
+    rewind(f);
+    rc = zvx_read_header_ex(f, &vi2, &ai2, &has_audio, &version);
+    CHECK(rc == ZVX_OK && version == 25 && has_audio,
+          "v25 audio: header reads back");
+    zvx_container_state_init(&rs, version);
+    for (i = 0; i < 3; i++) {
+        uint8_t type;
+        uint32_t frame_no;
+        uint8_t *payload = NULL;
+        size_t payload_len = 0;
+        rc = zvx_read_frame_ex(f, &rs, &type, &frame_no,
+                               &payload, &payload_len);
+        CHECK(rc == ZVX_OK && type == entries[i].type &&
+                  frame_no == entries[i].frame_no &&
+                  payload_len == entries[i].payload_len &&
+                  rs.last_audio_coded == entries[i].coded,
+              "v25 audio: frame header round-trip");
+        if (type == 'A' && rs.last_audio_coded) {
+            static uint8_t pcm_out[4096 * 4];
+            size_t pcm_len = 0;
+            rc = zvx_decode_audio_payload(payload, payload_len,
+                                          &ai2, pcm_out,
+                                          sizeof(pcm_out),
+                                          &pcm_len);
+            CHECK(rc == ZVX_OK && pcm_len == sizeof(sine_pcm) &&
+                      memcmp(pcm_out, sine_pcm, pcm_len) == 0,
+                  "v25 audio: coded payload bit-exact");
+            payload[2] ^= 0xff;
+            rc = zvx_decode_audio_payload(payload, payload_len,
+                                          &ai2, pcm_out,
+                                          sizeof(pcm_out),
+                                          &pcm_len);
+            CHECK(rc != ZVX_OK ||
+                      memcmp(pcm_out, sine_pcm,
+                             sizeof(sine_pcm)) != 0,
+                  "v25 audio: corrupt payload handled");
+        }
+        free(payload);
+    }
+    CHECK(zvx_read_index(f, &back, &nback, &chapters, &nch) == 0 &&
+              nback == 3 && back[1].coded == 1 &&
+              back[1].type == 'A' && back[0].coded == 0,
+          "v25 audio: index coded flag round-trip");
+    free(back);
+    fclose(f);
+
+    /* Regression (review F1): quiet-then-loud mono frame. The
+     * loud partition's optimal Rice k exceeds 15; partition ks
+     * are stored as nibbles, so the search must cap at 15 or
+     * the coded frame is written undecodable. */
+    {
+        static uint8_t ql_pcm[4096 * 2];
+        static uint8_t ql_out[4096 * 2];
+        zvx_audio_info mai;
+        uint8_t *payload = NULL;
+        size_t payload_len = 0, pcm_len = 0;
+        uint8_t type;
+        uint32_t frame_no;
+        memset(&mai, 0, sizeof(mai));
+        mai.sample_rate = 44100; mai.channels = 1;
+        mai.bits_per_sample = 16;
+        for (i = 0; i < 2048; i++) {
+            int v = (int)(30 * ((i % 100) - 50) / 50);
+            ql_pcm[i * 2] = (uint8_t)v;
+            ql_pcm[i * 2 + 1] = (uint8_t)(v >> 8);
+        }
+        for (i = 2048; i < 4096; i++) {
+            rng = rng * 1664525u + 1013904223u;
+            ql_pcm[i * 2] = (uint8_t)(rng >> 16);
+            ql_pcm[i * 2 + 1] = (uint8_t)(rng >> 24);
+        }
+        f = tmpfile();
+        CHECK(f != NULL, "v25 audio ql: tmpfile");
+        if (f == NULL)
+            return;
+        CHECK(zvx_write_header(f, &vi, &mai) == ZVX_OK,
+              "v25 audio ql: header");
+        zvx_container_state_init(&ws, 25);
+        rc = zvx_write_audio_frame(f, &ws, &mai, 0, ql_pcm,
+                                   sizeof(ql_pcm), &coded, &plen);
+        CHECK(rc == ZVX_OK && plen <= sizeof(ql_pcm),
+              "v25 audio ql: written, never regresses");
+        rewind(f);
+        rc = zvx_read_header_ex(f, &vi2, &ai2, &has_audio,
+                                &version);
+        CHECK(rc == ZVX_OK && version == 25,
+              "v25 audio ql: header back");
+        zvx_container_state_init(&rs, version);
+        rc = zvx_read_frame_ex(f, &rs, &type, &frame_no,
+                               &payload, &payload_len);
+        CHECK(rc == ZVX_OK && type == 'A' &&
+                  rs.last_audio_coded == coded,
+              "v25 audio ql: frame back");
+        if (rc == ZVX_OK && rs.last_audio_coded) {
+            rc = zvx_decode_audio_payload(payload, payload_len,
+                                          &ai2, ql_out,
+                                          sizeof(ql_out),
+                                          &pcm_len);
+            CHECK(rc == ZVX_OK && pcm_len == sizeof(ql_pcm) &&
+                      memcmp(ql_out, ql_pcm, pcm_len) == 0,
+                  "v25 audio ql: coded payload bit-exact");
+        } else if (rc == ZVX_OK) {
+            CHECK(payload_len == sizeof(ql_pcm) &&
+                      memcmp(payload, ql_pcm, payload_len) == 0,
+                  "v25 audio ql: PCM payload bit-exact");
+        }
+        free(payload);
+        fclose(f);
+    }
+}
+
+
 int main(void)
 {
     const uint8_t good[4] = { 'Z', 'V', 'X', '1' };
@@ -8211,6 +8394,7 @@ int main(void)
     test_container_io();
     test_container_v23();
     test_container_v24();
+    test_coded_audio();
     test_hdr_sequence(10, 0);
     test_hdr_sequence(12, 0);
     test_hdr_sequence(16, 0);

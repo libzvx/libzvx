@@ -11,7 +11,7 @@ decodes faster.
 
 | | |
 |---|---|
-| **Version** | v0.46 (container v24) |
+| **Version** | v0.47 (container v25) |
 | **Extension / magic** | `.zvx` / `ZVX1` |
 | **Implementation** | C11, no dependencies |
 | **License** | MIT |
@@ -73,8 +73,9 @@ decodes faster.
   thread count (`ZVX_THREADS`, 1–64).
 - **HDR and alpha.** 10/12/16-bit samples and a transparency
   channel through the same lossless pipeline.
-- **Complete container.** PCM audio, seek index, chapters and
-  metadata in one `.zvx` file.
+- **Complete container.** Lossless coded audio (exact-choice
+  coded vs PCM per frame, never larger than PCM), seek index,
+  chapters and metadata in one `.zvx` file.
 - **Backward compatible.** Every container version since v1 still
   decodes bit-exact.
 
@@ -254,6 +255,27 @@ ERR_BUFFER. Intra residuals are now wrapped modulo the
 alphabet size and unwrapped on decode (a no-op for every
 previously valid pixel, so bench output is unchanged);
 a correlated-noise regression test covers it.
+v0.47 adds lossless coded audio (container v25 = v24 plus
+coded audio frames signalled by frame_no bit 31; PCM and
+video frames byte-identical to v24, packed index unchanged).
+Each audio frame exact-costs fixed predictors, LPC orders
+4-32, constant mode, Rice partitions and mid/side coupling,
+and is written coded only when strictly smaller than PCM
+including signalling, so audio never regresses. Measured
+44.1 kHz stereo 16-bit, 1 s: sine 176,400 -> 24,390 bytes
+(13.8% of PCM), speech-like 54.7%, music-like 61.6%, quiet
+36.8%, silence 99 bytes, white noise 93.6% (PCM fallback
+bounds the worst case at 100%). Also a 1-lane rANS gate for
+small tiles (estimated <1024 bytes, at most 16,384 px) and
+byte-identical AVX2 encode clones (tile residuals, exact
+scheme costing, fused phase-B; footage encode about -1%
+single-thread in interleaved A/B, decode neutral, texture
+decode +1.3% single-thread layout noise disclosed). Bench
+video sizes are unchanged from v0.46 on every clip (footage
+24,895,050 bytes, 30.01% of raw, 0.85x FFV1, 0.53x x264rgb;
+official bench median of 3, bit-exact: footage enc 8.83 s
+dec 3.59 s, FFV1 2.20/2.18). HDR/alpha stay container v3
+(PCM audio there); v1-v24 files still decode bit-exact.
 v0.46 is a speed-recovery release over v0.45 with
 byte-identical output (container stays v24), merging two
 parallel tracks. Encode: on large frames the flag/sign
@@ -505,9 +527,12 @@ ideas that were measured and rejected, is in [SPEC.md](SPEC.md).
 
 ZVX is developed in small, measured, incremental releases
 (v0.2, v0.3, …), each one benchmarked against FFV1 and lossless
-x264rgb before it ships. Current state: **v0.46** — smaller than
+x264rgb before it ships. Current state: **v0.47** — smaller than
 FFV1 on real footage (0.85×), still slower; closing the speed
-gap is the active work. (v0.46 is a speed-recovery
+gap is the active work. (v0.47, container v25, adds lossless
+coded audio with exact-choice PCM fallback, a small-tile
+1-lane gate and AVX2 encode clones; bench video sizes
+unchanged. v0.46 is a speed-recovery
 release over v0.45 with byte-identical output, container
 v24: footage encode -0.7%/-1.8% CPU single/default thread
 in merged interleaved A/B, decode neutral. v0.45, container v24, packs the
@@ -553,8 +578,9 @@ slower on footage as measured above. v0.30 stored the pooled
 frequency tables as packed bitstreams; v0.29 reallocated the
 new entropy mode's contexts to neighbour-residual features;
 v0.28 added the Ylift colour transform.)
-Known limitations: audio is PCM only, and playback is via the
-command-line tools (no player/ffmpeg integration yet).
+Known limitations: coded audio is 8-bit-RGB container v25
+only (HDR/alpha files keep PCM audio), and playback is via
+the command-line tools (no player/ffmpeg integration yet).
 
 ## Repository layout
 

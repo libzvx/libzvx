@@ -258,7 +258,7 @@ int main(int argc, char **argv)
     max_coded = zvx_encode_frame_max_size(&vi);
     coded = (uint8_t *)malloc(max_coded);
     index_entries = (zvx_index_entry *)malloc(
-        (frames + 1) * sizeof(*index_entries));
+        (frames + pcm_len / 8192 + 2) * sizeof(*index_entries));
     planes[0] = (uint16_t *)malloc((size_t)width * height * sizeof(uint16_t));
     planes[1] = (uint16_t *)malloc((size_t)width * height * sizeof(uint16_t));
     planes[2] = (uint16_t *)malloc((size_t)width * height * sizeof(uint16_t));
@@ -343,6 +343,7 @@ int main(int argc, char **argv)
                 index_entries[nindex].payload_len = (uint32_t)out_len;
                 index_entries[nindex].type = 'V';
                 index_entries[nindex].keyframe = is_key ? 1 : 0;
+                index_entries[nindex].coded = 0;
                 nindex++;
             }
             r = zvx_write_frame_header_ex(out, &cstate, 'V',
@@ -363,7 +364,44 @@ int main(int argc, char **argv)
             }
     }
 
-    if (pcm != NULL) {
+    if (pcm != NULL && cstate.version == 25) {
+        /* Coded audio (v25): 4096 samples per channel per
+         * frame, exact-choice coded vs PCM per frame. */
+        size_t chunk = 4096u * (size_t)ai.channels * 2u;
+        size_t done_pcm = 0;
+        uint32_t aframe = 0;
+        while (done_pcm < pcm_len) {
+            size_t m = pcm_len - done_pcm < chunk
+                           ? pcm_len - done_pcm
+                           : chunk;
+            long off = ftell(out);
+            int coded = 0;
+            uint32_t payload_len = 0;
+            if (off < 0) {
+                fprintf(stderr,
+                        "zvxenc: cannot tell output position\n");
+                goto done;
+            }
+            r = zvx_write_audio_frame(out, &cstate, &ai, aframe,
+                                      pcm + done_pcm, m, &coded,
+                                      &payload_len);
+            if (r != ZVX_OK) {
+                fprintf(stderr,
+                        "zvxenc: cannot write audio frame\n");
+                goto done;
+            }
+            index_entries[nindex].frame_no = aframe;
+            index_entries[nindex].offset = (uint64_t)off;
+            index_entries[nindex].payload_len = payload_len;
+            index_entries[nindex].type = 'A';
+            index_entries[nindex].keyframe = 0;
+            index_entries[nindex].coded = coded ? 1 : 0;
+            nindex++;
+            total_out += payload_len;
+            done_pcm += m;
+            aframe++;
+        }
+    } else if (pcm != NULL) {
         long off = ftell(out);
         if (off < 0) {
             fprintf(stderr, "zvxenc: cannot tell output position\n");
@@ -374,6 +412,7 @@ int main(int argc, char **argv)
         index_entries[nindex].payload_len = (uint32_t)pcm_len;
         index_entries[nindex].type = 'A';
         index_entries[nindex].keyframe = 0;
+        index_entries[nindex].coded = 0;
         nindex++;
         r = zvx_write_frame_header_ex(out, &cstate, 'A', 0,
                                       (uint32_t)pcm_len);
