@@ -81,102 +81,24 @@ static int64_t predict(const int32_t *x, size_t i, int type,
     }
 }
 
-/* Exact Rice bit count for residuals res[0..n), or UINT64_MAX
- * when a quotient would exceed the cap at this k. */
-static uint64_t rice_bits(const uint64_t *zz, size_t n, int k)
-{
-    uint64_t bits = 0;
-    size_t i;
-    for (i = 0; i < n; i++) {
-        uint64_t q = zz[i] >> k;
-        if (q > AUDIO_MAX_QUOTIENT)
-            return UINT64_MAX;
-        bits += q + 1u + (uint64_t)k;
-    }
-    return bits;
-}
-
-static int best_k(const uint64_t *zz, size_t n, int max_k,
-                  uint64_t *bits_out)
-{
-    int k, bk = 0;
-    uint64_t best = UINT64_MAX;
-    for (k = 0; k <= max_k; k++) {
-        uint64_t b = rice_bits(zz, n, k);
-        if (b < best) {
-            best = b;
-            bk = k;
-        }
-    }
-    *bits_out = best;
-    return bk;
-}
-
-/* Levinson-Durbin LPC of the given order on a Hann-windowed
- * copy; coefficients quantized to int16 at the given shift.
- * Returns 0 on success. */
-static int lpc_coefs(const int32_t *x, size_t n, int order,
-                     int shift, int16_t *coef_out)
-{
-    double *r, *a, *a_prev;
-    int i, j, rc = -1;
-    if (n <= (size_t)order)
-        return -1;
-    r = (double *)calloc((size_t)order + 1, sizeof(double));
-    a = (double *)calloc((size_t)order, sizeof(double));
-    a_prev = (double *)calloc((size_t)order, sizeof(double));
-    if (r == NULL || a == NULL || a_prev == NULL)
-        goto done;
-    {
-        double *xw = (double *)malloc(n * sizeof(double));
-        size_t t;
-        if (xw == NULL)
-            goto done;
-        for (t = 0; t < n; t++) {
-            double w = 0.5 - 0.5 * cos(6.283185307179586 *
-                                       (double)t / (double)(n - 1));
-            xw[t] = (double)x[t] * w;
-        }
-        for (i = 0; i <= order; i++) {
-            double s = 0;
-            for (t = (size_t)i; t < n; t++)
-                s += xw[t] * xw[t - (size_t)i];
-            r[i] = s;
-        }
-        free(xw);
-    }
-    if (r[0] == 0)
-        goto done;
-    {
-        double err = r[0];
-        for (i = 0; i < order; i++) {
-            double acc = r[i + 1], lambda;
-            for (j = 0; j < i; j++)
-                acc -= a[j] * r[i - j];
-            lambda = acc / err;
-            a_prev[i] = lambda;
-            for (j = 0; j < i; j++)
-                a_prev[j] = a[j] - lambda * a[i - 1 - j];
-            memcpy(a, a_prev, (size_t)(i + 1) * sizeof(double));
-            err *= 1.0 - lambda * lambda;
-            if (err <= 0)
-                goto done;
-        }
-    }
-    for (i = 0; i < order; i++) {
-        double q = a[i] * (double)(1 << shift);
-        long v = q >= 0 ? (long)(q + 0.5) : -(long)(-q + 0.5);
-        if (v < -32768 || v > 32767)
-            goto done;
-        coef_out[i] = (int16_t)v;
-    }
-    rc = 0;
-done:
-    free(r);
-    free(a);
-    free(a_prev);
-    return rc;
-}
+/* ---- Exact fast costing (v0.48, encode speed only) ----
+ *
+ * The v0.47 encoder re-costed every candidate for every
+ * (coupling, partition order) pair: Hann window + autocorrelation
+ * + Levinson-Durbin + residuals + a Rice scan per k, up to
+ * 8 times per channel. None of that depends on the partition
+ * order, so this version computes, per (coupling, channel):
+ *   - the LPC analysis once (one Hann window, one autocorrelation
+ *     to lag 32, one Levinson-Durbin run whose intermediate
+ *     solutions are exactly the lower-order solutions),
+ *   - each candidate's residuals once, folded straight into
+ *     bit-count histograms of the finest partition segments,
+ *     from which the exact Rice bit count for every k and
+ *     every coarser partition order follows in integer
+ *     arithmetic.
+ * Candidate order, strict-< tie-breaking, the quotient cap and
+ * all header/bit accounting are unchanged, so the output is
+ * byte-identical to v0.47 for every input. */
 
 typedef struct {
     int type; /* 0..5 */
@@ -189,69 +111,339 @@ typedef struct {
     size_t header_bytes;
 } chan_choice;
 
-/* Cost one channel at partition order p with the best
- * predictor; fills *ch. Returns 0 on success. */
-static int cost_channel(const int32_t *x, size_t n, int depth,
-                        int p, uint64_t *zz, chan_choice *ch)
-{
-    static const int lpc_orders[6] = { 4, 8, 12, 16, 24, 32 };
-    static const int lpc_shifts[3] = { 11, 13, 15 };
-    int cand, npart = 1 << p;
-    uint64_t best_total = UINT64_MAX;
-    int have = 0;
+/* Rice costing summary of one residual segment: cnt[j] counts
+ * the zigzag values with bit j set. With S(k) = sum(zz >> k),
+ * S(0) = sum(cnt[j] << j) and S(k+1) = (S(k) - cnt[k]) / 2
+ * exactly, so every k is costed in O(1) after one pass.
+ * Residuals are bounded: |x| <= 2^24-1 (side channel), LPC
+ * prediction |sum| < 2^44 at shift >= 11 gives |pred| <= 2^33,
+ * hence zz < 2^35 and S(0) <= n * 2^35 < 2^61 for
+ * n <= AUDIO_MAX_NSAMPLES. Counts fit uint32 (n < 2^32). */
+#define SEG_CNT_BITS 40
+typedef struct {
+    uint32_t cnt[SEG_CNT_BITS];
+    uint64_t maxzz;
+    size_t n;
+    int nbits; /* bit length of maxzz */
+} seg_hist;
 
-    /* Constant candidate. */
-    {
-        size_t i;
-        int constant = 1;
-        for (i = 1; i < n; i++)
-            if (x[i] != x[0]) {
-                constant = 0;
-                break;
+static int ctz64(uint64_t v)
+{
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_ctzll((unsigned long long)v);
+#else
+    int j = 0;
+    while ((v & 1u) == 0) {
+        v >>= 1;
+        j++;
+    }
+    return j;
+#endif
+}
+
+static void seg_hist_init(seg_hist *h, size_t n)
+{
+    memset(h, 0, sizeof(*h));
+    h->n = n;
+}
+
+static void seg_hist_add(seg_hist *h, uint64_t v)
+{
+    if (v > h->maxzz)
+        h->maxzz = v;
+    while (v != 0) {
+        h->cnt[ctz64(v)]++;
+        v &= v - 1;
+    }
+}
+
+static void seg_hist_finish(seg_hist *h)
+{
+    uint64_t m = h->maxzz;
+    int b = 0;
+    while (m != 0) {
+        b++;
+        m >>= 1;
+    }
+    h->nbits = b;
+}
+
+/* Exact equivalent of scanning rice_bits() for k = 0..max_k:
+ * smallest k wins ties; k is invalid when some quotient would
+ * exceed AUDIO_MAX_QUOTIENT (iff maxzz >> k does); all invalid
+ * gives bits = UINT64_MAX and k = 0. */
+static int best_k_hist(const seg_hist *h, int max_k,
+                       uint64_t *bits_out)
+{
+    uint64_t s = 0, best = UINT64_MAX;
+    int j, k, bk = 0;
+    for (j = h->nbits - 1; j >= 0; j--)
+        s = (s << 1) + h->cnt[j];
+    for (k = 0; k <= max_k; k++) {
+        if ((h->maxzz >> k) <= AUDIO_MAX_QUOTIENT) {
+            uint64_t b = s + (uint64_t)h->n * (uint64_t)(1 + k);
+            if (b < best) {
+                best = b;
+                bk = k;
             }
-        if (constant) {
-            ch->type = 5;
-            ch->order = 0;
-            ch->k = 0;
-            ch->bits = (uint64_t)depth;
-            ch->header_bytes = 1;
-            return 0;
+        }
+        s = (s - h->cnt[k]) >> 1;
+    }
+    *bits_out = best;
+    return bk;
+}
+
+/* LPC solutions for all candidate orders from one analysis.
+ * valid[oi] mirrors the v0.47 per-order lpc_coefs() success
+ * before coefficient quantization: n > order, r[0] != 0, and
+ * Levinson-Durbin error stays positive through that order. */
+static const int lpc_orders[6] = { 4, 8, 12, 16, 24, 32 };
+static const int lpc_shifts[3] = { 11, 13, 15 };
+
+typedef struct {
+    int valid[6];
+    double a[6][AUDIO_MAX_ORDER];
+} lpc_all;
+
+/* Hann window cache bound: above this many samples the window
+ * is recomputed per channel instead of cached (identical
+ * values either way; bounds extra memory to 32 MiB). */
+#define AUDIO_WIN_CACHE_MAX (4u * 1024u * 1024u)
+
+typedef struct {
+    double *xw;  /* n doubles, allocated on first LPC use */
+    double *win; /* cached Hann window, or NULL */
+    int win_tried;
+} audio_ws;
+
+static void lpc_analyze(const int32_t *x, size_t n, double *xw,
+                        const double *win, lpc_all *out)
+{
+    double r[AUDIO_MAX_ORDER + 1];
+    double a[AUDIO_MAX_ORDER], a_prev[AUDIO_MAX_ORDER];
+    int max_order = 0, i, j, oi;
+    size_t t;
+    memset(out, 0, sizeof(*out));
+    for (oi = 0; oi < 6; oi++)
+        if (n > (size_t)lpc_orders[oi])
+            max_order = lpc_orders[oi];
+    if (max_order == 0)
+        return;
+    if (win != NULL) {
+        for (t = 0; t < n; t++)
+            xw[t] = (double)x[t] * win[t];
+    } else {
+        for (t = 0; t < n; t++) {
+            double w = 0.5 - 0.5 * cos(6.283185307179586 *
+                                       (double)t /
+                                       (double)(n - 1));
+            xw[t] = (double)x[t] * w;
         }
     }
-    for (cand = 0; cand < 22; cand++) {
-        int type, order, part, shift = AUDIO_LPC_SHIFT;
-        int16_t coef[AUDIO_MAX_ORDER] = { 0 };
-        uint64_t bits;
-        size_t i, rn;
-        int ks[8];
-        size_t hdr;
-        if (cand < 4) {
-            type = cand;
-            order = cand;
-        } else {
-            type = 4;
-            order = lpc_orders[(cand - 4) / 3];
-            shift = lpc_shifts[(cand - 4) % 3];
-            if (lpc_coefs(x, n, order, shift, coef) != 0)
-                continue;
+    /* Autocorrelation with lags interleaved: each r[i] still
+     * accumulates xw[t] * xw[t-i] for t = i..n-1 in ascending
+     * order, exactly as the per-order v0.47 loops did, so
+     * every lag is bit-identical; interleaving only exposes
+     * independent addition chains. */
+    for (i = 0; i <= max_order; i++)
+        r[i] = 0;
+    for (t = 0; t < n; t++) {
+        int lim = t < (size_t)max_order ? (int)t : max_order;
+        double xt = xw[t];
+        for (i = 0; i <= lim; i++)
+            r[i] += xt * xw[t - (size_t)i];
+    }
+    if (r[0] == 0)
+        return;
+    {
+        double err = r[0];
+        for (i = 0; i < max_order; i++) {
+            double acc = r[i + 1], lambda;
+            for (j = 0; j < i; j++)
+                acc -= a[j] * r[i - j];
+            lambda = acc / err;
+            a_prev[i] = lambda;
+            for (j = 0; j < i; j++)
+                a_prev[j] = a[j] - lambda * a[i - 1 - j];
+            memcpy(a, a_prev, (size_t)(i + 1) * sizeof(double));
+            /* The order-(i+1) solution is final here; the
+             * v0.47 run for that order stops with exactly
+             * these coefficients. */
+            for (oi = 0; oi < 6; oi++)
+                if (lpc_orders[oi] == i + 1) {
+                    memcpy(out->a[oi], a,
+                           (size_t)(i + 1) * sizeof(double));
+                    out->valid[oi] = 1;
+                }
+            err *= 1.0 - lambda * lambda;
+            if (err <= 0) {
+                /* v0.47 fails every order whose loop reaches
+                 * this step, i.e. every order > i. */
+                for (oi = 0; oi < 6; oi++)
+                    if (lpc_orders[oi] > i)
+                        out->valid[oi] = 0;
+                break;
+            }
         }
-        if (n <= (size_t)order)
-            continue;
-        rn = n - (size_t)order;
-        for (i = 0; i < rn; i++)
-            zz[i] = zigzag64((int64_t)x[order + (int)i] -
-                             predict(x, (size_t)order + i, type,
-                                     coef, order, shift));
-        bits = (uint64_t)order * (uint64_t)depth;
+    }
+}
+
+/* Quantize one order's coefficients at one shift; identical
+ * rounding and int16 range check to v0.47. Returns 0 on
+ * success. */
+static int lpc_quantize(const lpc_all *la, int oi, int shift,
+                        int16_t *coef_out)
+{
+    int i, order = lpc_orders[oi];
+    if (!la->valid[oi])
+        return -1;
+    for (i = 0; i < order; i++) {
+        double q = la->a[oi][i] * (double)(1 << shift);
+        long v = q >= 0 ? (long)(q + 0.5) : -(long)(-q + 0.5);
+        if (v < -32768 || v > 32767)
+            return -1;
+        coef_out[i] = (int16_t)v;
+    }
+    return 0;
+}
+
+/* Segment boundaries of the finest partition (nseg segments
+ * over rn residuals); every coarser partition is a union of
+ * consecutive finest segments because the rn*part/npart
+ * boundaries coincide. */
+static size_t seg_start(size_t rn, int s, int nseg)
+{
+    return rn * (size_t)s / (size_t)nseg;
+}
+
+/* Fold one fixed-predictor candidate's residuals into the
+ * finest-segment histograms seg[0..nseg). Residuals are the
+ * same values predict() produces sample by sample. */
+static void fixed_hist(const int32_t *x, size_t n, int type,
+                       int nseg, seg_hist *seg)
+{
+    size_t rn = n - (size_t)type;
+    int s;
+    for (s = 0; s < nseg; s++) {
+        size_t i, start = seg_start(rn, s, nseg);
+        size_t end = seg_start(rn, s + 1, nseg);
+        seg_hist *h = &seg[s];
+        seg_hist_init(h, end - start);
+        switch (type) {
+        case 0:
+            for (i = start; i < end; i++)
+                seg_hist_add(h, zigzag64(x[i]));
+            break;
+        case 1:
+            for (i = start; i < end; i++)
+                seg_hist_add(h, zigzag64((int64_t)x[i + 1] - x[i]));
+            break;
+        case 2:
+            for (i = start; i < end; i++)
+                seg_hist_add(h, zigzag64((int64_t)x[i + 2] -
+                                         2 * (int64_t)x[i + 1] +
+                                         x[i]));
+            break;
+        default: /* 3 */
+            for (i = start; i < end; i++)
+                seg_hist_add(h, zigzag64((int64_t)x[i + 3] -
+                                         3 * (int64_t)x[i + 2] +
+                                         3 * (int64_t)x[i + 1] -
+                                         x[i]));
+            break;
+        }
+        seg_hist_finish(h);
+    }
+}
+
+/* Fold the residuals of nv (1..3) shift variants of one LPC
+ * order into seg[v][0..nseg), sharing the sample loads. */
+#define LPC_HIST_BODY(NV)                                            \
+    do {                                                             \
+        for (s = 0; s < nseg; s++) {                                \
+            size_t i, start = seg_start(rn, s, nseg);                \
+            size_t end = seg_start(rn, s + 1, nseg);                 \
+            int v;                                                   \
+            for (v = 0; v < NV; v++)                                 \
+                seg_hist_init(&seg[v][s], end - start);              \
+            for (i = start; i < end; i++) {                          \
+                const int32_t *xp = x + (size_t)order + i;           \
+                int64_t sum[NV] = { 0 };                             \
+                int j;                                               \
+                for (j = 0; j < order; j++) {                        \
+                    int64_t xv = xp[-1 - j];                         \
+                    for (v = 0; v < NV; v++)                         \
+                        sum[v] += (int64_t)coef[v][j] * xv;          \
+                }                                                    \
+                for (v = 0; v < NV; v++)                             \
+                    seg_hist_add(&seg[v][s],                         \
+                                 zigzag64((int64_t)*xp -             \
+                                          floor_shift(sum[v],        \
+                                                      shift[v])));   \
+            }                                                        \
+            for (v = 0; v < NV; v++)                                 \
+                seg_hist_finish(&seg[v][s]);                         \
+        }                                                            \
+    } while (0)
+
+static void lpc_hist(const int32_t *x, size_t n, int order,
+                     int nv, const int16_t coef[3][AUDIO_MAX_ORDER],
+                     const int shift[3], int nseg,
+                     seg_hist seg[3][8])
+{
+    size_t rn = n - (size_t)order;
+    int s;
+    if (nv == 3)
+        LPC_HIST_BODY(3);
+    else if (nv == 2)
+        LPC_HIST_BODY(2);
+    else
+        LPC_HIST_BODY(1);
+}
+
+typedef struct {
+    chan_choice best[4];      /* per partition order p */
+    uint64_t best_total[4];   /* bits + header_bytes * 8 */
+    int have[4];
+} chan_costs;
+
+/* Score one candidate (already histogrammed at the finest
+ * partition) at every p = 0..pmax, updating cc with the same
+ * strict-< rule as v0.47. */
+static void score_candidate(chan_costs *cc, int pmax, int nseg,
+                            const seg_hist *seg, int type,
+                            int order, int shift,
+                            const int16_t *coef, int depth)
+{
+    int p;
+    for (p = 0; p <= pmax; p++) {
+        int npart = 1 << p, part, group = nseg / npart;
+        int ks[8] = { 0 };
+        uint64_t bits = (uint64_t)order * (uint64_t)depth;
+        size_t hdr;
         for (part = 0; part < npart; part++) {
-            size_t start = rn * (size_t)part / (size_t)npart;
-            size_t end = rn * (size_t)(part + 1) / (size_t)npart;
+            seg_hist merged;
             uint64_t pb;
+            int g, j;
+            if (group == 1) {
+                merged = seg[part];
+            } else {
+                memset(&merged, 0, sizeof(merged));
+                for (g = 0; g < group; g++) {
+                    const seg_hist *h = &seg[part * group + g];
+                    merged.n += h->n;
+                    if (h->maxzz > merged.maxzz)
+                        merged.maxzz = h->maxzz;
+                    if (h->nbits > merged.nbits)
+                        merged.nbits = h->nbits;
+                    for (j = 0; j < h->nbits; j++)
+                        merged.cnt[j] += h->cnt[j];
+                }
+            }
             /* Partition ks are stored as nibbles: cap at 15
              * when partitioned (p > 0), else a quiet-then-loud
              * frame truncates k and becomes undecodable. */
-            ks[part] = best_k(zz + start, end - start,
-                              p > 0 ? 15 : 31, &pb);
+            ks[part] = best_k_hist(&merged, p > 0 ? 15 : 31, &pb);
             if (pb == UINT64_MAX) {
                 bits = UINT64_MAX;
                 break;
@@ -262,20 +454,118 @@ static int cost_channel(const int32_t *x, size_t n, int depth,
             continue;
         hdr = 1 + (type == 4 ? 1 + 2 * (size_t)order : 0) +
               (p > 0 ? (size_t)(npart + 1) / 2 : 0);
-        if (!have || bits + hdr * 8 < best_total) {
-            have = 1;
-            best_total = bits + hdr * 8;
-            ch->type = type;
-            ch->order = order;
-            ch->shift = shift;
-            memcpy(ch->coef, coef, sizeof(coef));
-            ch->k = ks[0];
-            memcpy(ch->part_k, ks, sizeof(ks));
-            ch->bits = bits;
-            ch->header_bytes = hdr;
+        if (!cc->have[p] || bits + hdr * 8 < cc->best_total[p]) {
+            cc->have[p] = 1;
+            cc->best_total[p] = bits + hdr * 8;
+            cc->best[p].type = type;
+            cc->best[p].order = order;
+            cc->best[p].shift = shift;
+            memcpy(cc->best[p].coef, coef,
+                   AUDIO_MAX_ORDER * sizeof(int16_t));
+            cc->best[p].k = ks[0];
+            memcpy(cc->best[p].part_k, ks, sizeof(ks));
+            cc->best[p].bits = bits;
+            cc->best[p].header_bytes = hdr;
         }
     }
-    return have ? 0 : -1;
+}
+
+/* Cost one channel at every partition order 0..pmax with the
+ * best predictor each; fills *cc. Returns 0 on success, -1 on
+ * allocation failure. Candidates are scored in the v0.47
+ * order 0..21. */
+static int cost_channel_all(const int32_t *x, size_t n,
+                            int depth, int pmax, audio_ws *ws,
+                            chan_costs *cc)
+{
+    int cand, p, nseg = 1 << pmax;
+    lpc_all la;
+    int have_lpc = 0;
+    memset(cc, 0, sizeof(*cc));
+    /* Constant candidate. */
+    {
+        size_t i;
+        int constant = 1;
+        for (i = 1; i < n; i++)
+            if (x[i] != x[0]) {
+                constant = 0;
+                break;
+            }
+        if (constant) {
+            for (p = 0; p <= pmax; p++) {
+                cc->best[p].type = 5;
+                cc->best[p].order = 0;
+                cc->best[p].k = 0;
+                cc->best[p].bits = (uint64_t)depth;
+                cc->best[p].header_bytes = 1;
+                cc->best_total[p] = (uint64_t)depth + 8;
+                cc->have[p] = 1;
+            }
+            return 0;
+        }
+    }
+    if (n > 4) {
+        if (ws->xw == NULL) {
+            ws->xw = (double *)malloc(n * sizeof(double));
+            if (ws->xw == NULL)
+                return -1;
+        }
+        if (!ws->win_tried) {
+            ws->win_tried = 1;
+            if (n <= AUDIO_WIN_CACHE_MAX) {
+                ws->win = (double *)malloc(n * sizeof(double));
+                if (ws->win != NULL) {
+                    size_t t;
+                    for (t = 0; t < n; t++)
+                        ws->win[t] =
+                            0.5 - 0.5 * cos(6.283185307179586 *
+                                            (double)t /
+                                            (double)(n - 1));
+                }
+            }
+        }
+        lpc_analyze(x, n, ws->xw, ws->win, &la);
+        have_lpc = 1;
+    }
+    for (cand = 0; cand < 4; cand++) {
+        seg_hist seg[8];
+        int16_t coef[AUDIO_MAX_ORDER] = { 0 };
+        if (n <= (size_t)cand)
+            continue;
+        fixed_hist(x, n, cand, nseg, seg);
+        score_candidate(cc, pmax, nseg, seg, cand, cand,
+                        AUDIO_LPC_SHIFT, coef, depth);
+    }
+    if (have_lpc) {
+        int oi;
+        for (oi = 0; oi < 6; oi++) {
+            int order = lpc_orders[oi];
+            int16_t coef[3][AUDIO_MAX_ORDER];
+            int shift[3], src[3], nv = 0, v;
+            seg_hist seg[3][8];
+            if (n <= (size_t)order)
+                continue;
+            for (v = 0; v < 3; v++) {
+                memset(coef[nv], 0, sizeof(coef[nv]));
+                if (lpc_quantize(&la, oi, lpc_shifts[v],
+                                 coef[nv]) == 0) {
+                    shift[nv] = lpc_shifts[v];
+                    src[nv] = v;
+                    nv++;
+                }
+            }
+            if (nv == 0)
+                continue;
+            lpc_hist(x, n, order, nv,
+                     (const int16_t (*)[AUDIO_MAX_ORDER])coef,
+                     shift, nseg, seg);
+            for (v = 0; v < nv; v++)
+                score_candidate(cc, pmax, nseg, seg[v], 4, order,
+                                lpc_shifts[src[v]], coef[v],
+                                depth);
+        }
+    }
+    return 0;
 }
 
 typedef struct {
@@ -394,10 +684,14 @@ static size_t encode_channel(const int32_t *x, size_t n, int depth,
                                            ch->coef, ch->order,
                                            ch->shift));
             uint64_t q = zz >> k;
-            uint64_t t;
-            for (t = 0; t < q; t++)
-                bw_put(&bw, 1, 1);
-            bw_put(&bw, 0, 1);
+            /* Unary quotient in bulk puts; same bit sequence
+             * as one bw_put(1, 1) per one plus the zero. */
+            while (q >= 32) {
+                bw_put(&bw, 0xffffffffu, 32);
+                q -= 32;
+            }
+            bw_put(&bw, (uint32_t)(((1ull << q) - 1ull) << 1),
+                   (int)q + 1);
             if (k > 0)
                 bw_put(&bw, zz & ((1ull << k) - 1ull), k > 32 ? 32 : k);
             if (bw.err)
@@ -414,10 +708,12 @@ size_t zvx_audio_encode(const uint8_t *pcm, size_t pcm_len,
 {
     size_t frame_bytes, n, i;
     int ch_count, bps, coupling, best_coupling = 0, best_p = 0;
+    int pmax;
     int32_t *chan = NULL;   /* channels * n samples */
     int32_t *work = NULL;   /* coupling-transformed copy */
-    uint64_t *zz = NULL;
-    chan_choice *choices = NULL, *best_choices = NULL;
+    chan_costs *costs = NULL; /* per channel, all p */
+    chan_choice *best_choices = NULL;
+    audio_ws ws;
     size_t best_total = 0, pos;
     int have_best = 0;
 
@@ -431,14 +727,16 @@ size_t zvx_audio_encode(const uint8_t *pcm, size_t pcm_len,
     n = pcm_len / frame_bytes;
     if (n > AUDIO_MAX_NSAMPLES)
         return 0;
+    /* Partitioning only pays on longer frames. */
+    pmax = n < 1024 ? 0 : 3;
     chan = (int32_t *)malloc((size_t)ch_count * n * sizeof(int32_t));
     work = (int32_t *)malloc((size_t)ch_count * n * sizeof(int32_t));
-    zz = (uint64_t *)malloc(n * sizeof(uint64_t));
-    choices = (chan_choice *)malloc((size_t)ch_count *
-                                    sizeof(chan_choice));
+    costs = (chan_costs *)malloc((size_t)ch_count *
+                                 sizeof(chan_costs));
     best_choices = (chan_choice *)malloc((size_t)ch_count *
                                          sizeof(chan_choice));
-    if (!chan || !work || !zz || !choices || !best_choices)
+    memset(&ws, 0, sizeof(ws));
+    if (!chan || !work || !costs || !best_choices)
         goto fail;
     {
         int c;
@@ -451,7 +749,7 @@ size_t zvx_audio_encode(const uint8_t *pcm, size_t pcm_len,
     }
     for (coupling = 0; coupling <= (ch_count == 2 ? 1 : 0);
          coupling++) {
-        int p;
+        int p, c;
         memcpy(work, chan, (size_t)ch_count * n * sizeof(int32_t));
         if (coupling) {
             for (i = 0; i < n; i++) {
@@ -461,30 +759,33 @@ size_t zvx_audio_encode(const uint8_t *pcm, size_t pcm_len,
                 work[n + i] = l - r;
             }
         }
-        for (p = 0; p <= 3; p++) {
+        for (c = 0; c < ch_count; c++) {
+            int depth = ai->bits_per_sample +
+                        (coupling && c == 1 ? 1 : 0);
+            if (cost_channel_all(work + (size_t)c * n, n, depth,
+                                 pmax, &ws, &costs[c]) != 0)
+                goto fail;
+        }
+        /* Same (coupling, p) visit order and strict-< total
+         * comparison as v0.47. */
+        for (p = 0; p <= pmax; p++) {
             size_t total = 1 + uvarint_len((uint32_t)n);
-            int c, ok = 1;
-            /* Partitioning only pays on longer frames. */
-            if (p > 0 && n < 1024)
-                continue;
+            int ok = 1;
             for (c = 0; c < ch_count; c++) {
-                int depth = ai->bits_per_sample +
-                            (coupling && c == 1 ? 1 : 0);
-                if (cost_channel(work + (size_t)c * n, n, depth, p,
-                                 zz, &choices[c]) != 0) {
+                if (!costs[c].have[p]) {
                     ok = 0;
                     break;
                 }
-                total += choices[c].header_bytes +
-                         (size_t)((choices[c].bits + 7) / 8);
+                total += costs[c].best[p].header_bytes +
+                         (size_t)((costs[c].best[p].bits + 7) / 8);
             }
             if (ok && (!have_best || total < best_total)) {
                 have_best = 1;
                 best_total = total;
                 best_coupling = coupling;
                 best_p = p;
-                memcpy(best_choices, choices,
-                       (size_t)ch_count * sizeof(chan_choice));
+                for (c = 0; c < ch_count; c++)
+                    best_choices[c] = costs[c].best[p];
             }
         }
     }
@@ -516,16 +817,18 @@ size_t zvx_audio_encode(const uint8_t *pcm, size_t pcm_len,
     }
     free(chan);
     free(work);
-    free(zz);
-    free(choices);
+    free(costs);
     free(best_choices);
+    free(ws.xw);
+    free(ws.win);
     return pos;
 fail:
     free(chan);
     free(work);
-    free(zz);
-    free(choices);
+    free(costs);
     free(best_choices);
+    free(ws.xw);
+    free(ws.win);
     return 0;
 }
 

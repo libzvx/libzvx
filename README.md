@@ -11,7 +11,7 @@ decodes faster.
 
 | | |
 |---|---|
-| **Version** | v0.47 (container v25) |
+| **Version** | v0.48 (container v25) |
 | **Extension / magic** | `.zvx` / `ZVX1` |
 | **Implementation** | C11, no dependencies |
 | **License** | MIT |
@@ -91,10 +91,10 @@ shot on 65 mm film). Full method and numbers in
 
 | Clip | ZVX | FFV1 | x264rgb lossless | ZVX enc / dec | FFV1 enc / dec |
 |------|-----|------|------------------|---------------|----------------|
-| footage 1280×720×30 | **30.01%** | 35.23% | 56.59% | 8.90 / 3.60 | 2.19 / 2.32 |
-| pan 1280×720×30 | **0.03%** | 7.60% | 4.57% | 2.29 / 0.80 | — |
-| ball 320×240×60 | **0.22%** | 15.13% | 1.04% | 1.16 / 0.24 | — |
-| noise 320×240×30 | **100.01%** | 110.96% | 100.29% | 2.60 / 0.05 | — |
+| footage 1280×720×30 | **30.01%** | 35.23% | 56.59% | 8.90 / 3.40 | 2.07 / 2.18 |
+| pan 1280×720×30 | **0.03%** | 7.60% | 4.57% | 2.17 / 0.93 | — |
+| ball 320×240×60 | **0.22%** | 15.13% | 1.04% | 1.16 / 0.23 | — |
+| noise 320×240×30 | **100.01%** | 110.96% | 100.29% | 2.51 / 0.04 | — |
 
 On real footage ZVX is **0.85× the size of FFV1** and **0.53×
 lossless x264rgb**. That was not always true: the first honest
@@ -255,6 +255,35 @@ ERR_BUFFER. Intra residuals are now wrapped modulo the
 alphabet size and unwrapped on decode (a no-op for every
 previously valid pixel, so bench output is unchanged);
 a correlated-noise regression test covers it.
+v0.48 is a speed-recovery release over v0.47 with
+byte-identical output (container stays v25). The big win
+is audio encode: v0.47 re-ran the whole LPC analysis
+(Hann window, autocorrelation, Levinson-Durbin) and
+residual costing for every coupling x partition-order
+combination; v0.48 analyses once per coupling/channel
+(one autocorrelation to lag 32, Levinson snapshots at
+each candidate order, identical floating-point summation
+order), folds residuals into bit-count histograms so
+exact Rice costs for every partition order come from
+histogram merges, and writes unary quotients in bulk.
+Interleaved A/B vs v0.47, median of 9 CPU, 1 s of
+44.1 kHz stereo 16-bit: sine 897 -> 47 ms (19x),
+speech-like 1229 -> 129 ms (9.6x), music-like
+897 -> 74 ms (12x), noise 1218 -> 153 ms (8x);
+4096-sample frames (the zvxenc frame size) 7.7-13.7x;
+24-bit speech-like 6.3x. Coded sizes identical
+everywhere; the audio decoder is untouched. Video:
+AVX-512BW/VL present-row scans in the encoder's exact
+scheme costing (runtime-dispatched, scalar/AVX2
+fallbacks unchanged) — footage encode about -0.5%
+single-thread in interleaved A/B pairs, ball -1.7%,
+demo -5%, decode code untouched (layout noise only);
+larger AVX-512 clones of the residual/costing/fused
+loops all measured slower and were rejected. Bench
+sizes byte-identical on every clip (footage
+24,895,050 bytes, 30.01% of raw, 0.85x FFV1, 0.53x
+x264rgb; official bench median of 3, bit-exact:
+footage enc 8.90 s dec 3.40 s, FFV1 2.07/2.18).
 v0.47 adds lossless coded audio (container v25 = v24 plus
 coded audio frames signalled by frame_no bit 31; PCM and
 video frames byte-identical to v24, packed index unchanged).
@@ -527,9 +556,14 @@ ideas that were measured and rejected, is in [SPEC.md](SPEC.md).
 
 ZVX is developed in small, measured, incremental releases
 (v0.2, v0.3, …), each one benchmarked against FFV1 and lossless
-x264rgb before it ships. Current state: **v0.47** — smaller than
+x264rgb before it ships. Current state: **v0.48** — smaller than
 FFV1 on real footage (0.85×), still slower; closing the speed
-gap is the active work. (v0.47, container v25, adds lossless
+gap is the active work. (v0.48 is a speed-recovery
+release over v0.47 with byte-identical output, container
+v25: audio encode 6-19x faster (cached LPC analysis +
+histogram Rice costing), AVX-512 present-row scans
+(footage encode about -0.5% single-thread A/B). v0.47,
+container v25, adds lossless
 coded audio with exact-choice PCM fallback, a small-tile
 1-lane gate and AVX2 encode clones; bench video sizes
 unchanged. v0.46 is a speed-recovery

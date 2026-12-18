@@ -1931,6 +1931,19 @@ static inline int zvx_cpu_avx2(void)
 static void intra_pred3_i16_avx2_penta(
     const int16_t *p, size_t stride, int pred3[16], int k3[16],
     int ctxbase3[16], int ctxstep3[16], int auxbase3[16]);
+/* v0.48 encode speed: AVX-512BW/VL dispatch for the
+ * present-row scans at EOF (identical present order,
+ * totals and first-present row; only the zero-test width
+ * differs). */
+static inline int zvx_cpu_avx512_enc(void)
+{
+    static _Thread_local int cached = -1;
+    if (cached < 0)
+        cached = __builtin_cpu_supports("avx512f") &&
+                 __builtin_cpu_supports("avx512bw") &&
+                 __builtin_cpu_supports("avx512vl");
+    return cached;
+}
 #else
 static inline int zvx_cpu_avx2(void) { return 0; }
 static inline void intra_pred3_i16_avx2_penta(
@@ -6033,10 +6046,17 @@ present_scan_avx2(const uint32_t *cc, int nsyms,
 }
 #endif
 
+#if ZVX_HAVE_AVX2_RT
+static int present_scan_avx512(const uint32_t *, int,
+                               uint16_t *, uint64_t *);
+#endif
 static int present_scan(const uint32_t *cc, int nsyms,
                         uint16_t *present, uint64_t *total_out)
 {
 #if ZVX_HAVE_AVX2_RT
+    if (nsyms >= 32 && zvx_cpu_avx512_enc())
+        return present_scan_avx512(cc, nsyms, present,
+                                   total_out);
     if (nsyms >= 32 && zvx_cpu_avx2())
         return present_scan_avx2(cc, nsyms, present,
                                  total_out);
@@ -6138,10 +6158,15 @@ next_present_row_avx2(const uint32_t *rows, int nrows, int pos)
     return pos;
 }
 #endif
+#if ZVX_HAVE_AVX2_RT
+static int next_present_row_avx512(const uint32_t *, int, int);
+#endif
 static inline int next_present_row(const uint32_t *rows,
                                    int nrows, int pos)
 {
 #if ZVX_HAVE_AVX2_RT
+    if (zvx_cpu_avx512_enc())
+        return next_present_row_avx512(rows, nrows, pos);
     if (zvx_cpu_avx2())
         return next_present_row_avx2(rows, nrows, pos);
 #endif
@@ -19192,5 +19217,64 @@ static size_t __attribute__((aligned(64), hot,
                                  ts);
 }
 
+
+/* v0.48: AVX-512 present-row scans (16 counts per zmm
+ * zero test, 16 binary rows per two-zmm test); present
+ * order, totals and first-present row are identical to
+ * the AVX2 scans above. */
+static __attribute__((aligned(64), hot,
+    target("avx512f,avx512bw,avx512vl"))) int
+present_scan_avx512(const uint32_t *cc, int nsyms,
+                    uint16_t *present, uint64_t *total_out)
+{
+    int npresent = 0, s2 = 0;
+    uint64_t total = 0;
+    __m512i zero = _mm512_setzero_si512();
+    for (; s2 + 16 <= nsyms; s2 += 16) {
+        __mmask16 m = _mm512_cmpeq_epi32_mask(
+            _mm512_loadu_si512((const void *)(cc + s2)), zero);
+        int j;
+        if (m == 0xffff)
+            continue;
+        for (j = 0; j < 16; j++) {
+            uint32_t v = cc[s2 + j];
+            present[npresent] = (uint16_t)(s2 + j);
+            npresent += v != 0;
+            total += v;
+        }
+    }
+    for (; s2 < nsyms; s2++) {
+        uint32_t v = cc[s2];
+        present[npresent] = (uint16_t)s2;
+        npresent += v != 0;
+        total += v;
+    }
+    if (total_out != NULL)
+        *total_out = total;
+    return npresent;
+}
+static __attribute__((aligned(64), hot,
+    target("avx512f,avx512bw,avx512vl"))) int
+next_present_row_avx512(const uint32_t *rows, int nrows, int pos)
+{
+    __m512i zero = _mm512_setzero_si512();
+    while (pos + 16 <= nrows) {
+        const uint32_t *r = rows + (size_t)pos * 2;
+        __mmask16 m0 = _mm512_cmpeq_epi32_mask(
+            _mm512_loadu_si512((const void *)r), zero);
+        __mmask16 m1 = _mm512_cmpeq_epi32_mask(
+            _mm512_loadu_si512((const void *)(r + 16)), zero);
+        if (m0 == 0xffff && m1 == 0xffff) {
+            pos += 16;
+            continue;
+        }
+        break;
+    }
+    while (pos < nrows &&
+           (rows[(size_t)pos * 2] |
+            rows[(size_t)pos * 2 + 1]) == 0)
+        pos++;
+    return pos;
+}
 #endif
 #undef FUSED_STEP

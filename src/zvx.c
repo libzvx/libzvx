@@ -1,4 +1,6 @@
-/* zvx.c - libzvx implementation (v0.47: container v25
+/* zvx.c - libzvx implementation (v0.48: speed recovery,
+ * bitstream unchanged from v0.47, container stays v25;
+ * v0.47: container v25
  * coded lossless audio; v0.46: speed recovery, bitstream
  * unchanged from v0.45; v0.45: packed
  * container v24 framing over the v23 payload codec

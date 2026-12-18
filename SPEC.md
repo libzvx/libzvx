@@ -1,6 +1,6 @@
 # ZVX — Zero-loss Video eXtended
 
-## Specification v0.47 (DRAFT)
+## Specification v0.48 (DRAFT)
 
 - **Format name:** ZVX — *Zero-loss Video eXtended*
 - **File extension:** `.zvx`
@@ -8,6 +8,18 @@
 - **Magic bytes:** `ZVX1` (`0x5A 0x56 0x58 0x31`) at offset 0
 - **License:** MIT (see LICENSE)
 - **Status:** DRAFT — open questions marked with [?]. libzvx
+  0.48.0 is a speed-recovery release over 0.47.0 with
+  byte-identical output (container stays v25): audio
+  encode 6-19x faster (LPC analysis once per
+  coupling/channel with Levinson snapshots, residual
+  bit-count histograms for exact Rice costing across
+  partition orders, bulk unary writes; decoder
+  untouched) and AVX-512BW/VL present-row scans in
+  encoder scheme costing (footage encode about -0.5%
+  single-thread interleaved A/B; larger AVX-512 clones
+  measured slower, rejected). Bench sizes unchanged
+  (footage 24,895,050 bytes, 30.01% of raw, 0.85x
+  FFV1). libzvx
   0.47.0 adds container v25: v24 plus lossless coded audio
   frames (exact-choice coded vs PCM per frame; fixed/LPC
   predictors, Rice partitions, mid/side coupling; section
