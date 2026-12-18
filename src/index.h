@@ -1,5 +1,6 @@
 /* index.h - seek index + chapters for ZVX files (v0.4, container v2;
- * compact index for container v23, packed index/footer for v24).
+ * compact index for container v23, packed index/footer
+ * for v24-v26).
  *
  * File trailer layout (SPEC.md section 3.4/3.5):
  *   [ frames ... ][ metadata (only if chapters exist) ][ index ][ footer ]
@@ -17,21 +18,21 @@
  *   u8 flags: bit 0 type (0 video, 1 audio), bit 1 keyframe,
  *     bit 2 explicit frame_no follows, bits 3..7 reserved (0),
  *   [uvarint frame_no] (only when bit 2 is set).
- * Packed index (container v24/v25): entries tile the frame region
+ * Packed index (container v24-v26): entries tile the frame region
  * exactly (first entry at the first frame, each next entry where
  * the previous frame ended, last entry ending at the trailer),
  * each:
  *   uvarint (offset_delta << 3) | flags (flags as above; the
  *     first entry's delta is from the frame-region start, so 0;
- *     a v25 coded audio frame is explicit in the index and its
+ *     a v25/v26 coded audio frame is explicit in the index and its
  *     header frame number carries bit 31, which the reader
  *     cross-checks and reports as entry.coded),
  *   [uvarint frame_no] (only when flags bit 2 is set).
- * Packed footer (container v24, the last bytes of the file):
+ * Packed footer (container v24-v26, the last bytes of the file):
  *   uvarint metadata_len, uvarint index_len, u8 tail_len
  * where tail_len is the footer's own length (3..11), so the
  * metadata/index regions are located by counting back from EOF.
- * A v24 file whose entries cannot tile (or whose header cannot
+ * A v24-v26 file whose entries cannot tile (or whose header cannot
  * be peeked, e.g. a write-only stream) falls back to the legacy
  * ZVXI index/footer, which the reader tells apart by the magic
  * plus exact legacy region bounds; a structurally plausible
@@ -61,7 +62,7 @@ typedef struct {
     uint32_t payload_len;
     uint8_t type;    /* 'V' (0x56) or 'A' (0x41) */
     uint8_t keyframe; /* 1 or 0; audio frames are 0 */
-    uint8_t coded;    /* 1 = coded audio frame (container v25) */
+    uint8_t coded;    /* 1 = coded audio frame (v25/v26) */
 } zvx_index_entry;
 
 typedef struct {
@@ -71,24 +72,24 @@ typedef struct {
 
 /* Write metadata (when nchapters > 0), then the legacy index,
  * then the footer, at the current file position (end of the
- * frames). Valid for any container version, including v23/v24
+ * frames). Valid for any container version, including v23-v26
  * (where it is the fallback form). Returns 0 on success, -1 on
  * I/O error or implausible input. */
 int zvx_write_index(FILE *f, const zvx_index_entry *entries, size_t count,
                     const zvx_chapter *chapters, size_t nchapters);
 
 /* Like zvx_write_index, but for container_version 23 writes the
- * compact index, and for 24 the packed index/footer, when the
- * entries allow it (v23: offsets strictly increasing and
- * non-overlapping inside the frame region; v24: entries tile
+ * compact index, and for 24-26 the packed index/footer, when
+ * the entries allow it (v23: offsets strictly increasing and
+ * non-overlapping inside the frame region; v24-v26: entries tile
  * the frame region exactly). Entries that cannot be
  * represented fall back to the legacy index (still a valid
  * file, just larger). Returns 0 = compact/packed (or legacy,
  * for other container versions) written, 1 = legacy fallback
- * written for a v23/v24 file, -1 on error. When the stream is
+ * written for a v23-v26 file, -1 on error. When the stream is
  * readable and its header version differs, this fails with -1
  * instead of writing an unreadable trailer; on a write-only
- * stream container_version is trusted for v23, while v24
+ * stream container_version is trusted for v23, while v24-v26
  * falls back to the legacy index (the frame-region start
  * cannot be peeked). */
 int zvx_write_index_ex(FILE *f, const zvx_index_entry *entries,

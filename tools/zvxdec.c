@@ -64,7 +64,7 @@ int main(int argc, char **argv)
     char *owned_out = NULL;
     FILE *in = NULL, *out = NULL, *pcm_out = NULL;
     zvx_video_info vi;
-    zvx_audio_info ai;
+    zvx_audio_info ai = { 0, 0, 0 };
     zvx_decoder *dec = NULL;
     uint16_t *planes[4] = { NULL, NULL, NULL, NULL };
     int has_audio = 0, version = 2, r, rc = 1;
@@ -166,7 +166,13 @@ int main(int argc, char **argv)
 
     dec = zvx_decoder_create();
     if (dec != NULL)
-        zvx_decoder_set_container_version(dec, version);
+        /* v26 HDR/alpha payloads are the v3 codec; v26
+         * 8-bit RGB payloads are the v23 codec. */
+        zvx_decoder_set_container_version(
+            dec, version == 26 &&
+                         (vi.bit_depth > 8 || vi.has_alpha)
+                     ? 3
+                     : version);
     planes[0] = (uint16_t *)malloc((size_t)vi.width * vi.height *
                                    sizeof(uint16_t));
     planes[1] = (uint16_t *)malloc((size_t)vi.width * vi.height *
@@ -302,6 +308,12 @@ int main(int argc, char **argv)
                 frames++;
             }
         } else if (type == 'A' && seek_frame < 0) {
+            if (cstate.last_audio_coded && !has_audio) {
+                fprintf(stderr,
+                        "zvxdec: coded audio without audio header\n");
+                free(payload);
+                goto done;
+            }
             if (cstate.last_audio_coded) {
                 size_t pcm_len = 0;
                 uint8_t *pcm = NULL;

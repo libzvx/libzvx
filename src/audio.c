@@ -1,4 +1,5 @@
-/* audio.c - lossless coded audio payload (container v25).
+/* audio.c - lossless coded audio payload (container
+ * v25 payload v1, v26 payload v2).
  * See audio.h for the format. */
 #include "audio.h"
 
@@ -107,6 +108,8 @@ typedef struct {
     int k;              /* partition order 0 */
     int shift;          /* LPC coefficient shift */
     int part_k[8];      /* partition order > 0 */
+    int entropy;        /* 0 = Rice partitions, 1 = context Rice */
+    int ctx_k[4];       /* entropy 1: Rice k per context */
     uint64_t bits;      /* bitstream bits (warmup + residuals) */
     size_t header_bytes;
 } chan_choice;
@@ -166,6 +169,33 @@ static void seg_hist_finish(seg_hist *h)
         m >>= 1;
     }
     h->nbits = b;
+}
+
+/* Context Rice (payload v2, entropy mode 1): the Rice
+ * parameter for a residual is chosen by the magnitude class
+ * of the previous zigzag residual in the same channel:
+ * ctx = min(bitlen(prev_zz) / 2, 3), with bitlen(0) = 0 and
+ * prev_zz = 0 before the first residual. Four ks are stored
+ * as nibbles. Scouted v0.49: -3 to -4% on sine/speech/music/
+ * quiet/transient vs partitioned Rice on the same residuals;
+ * escape Rice and adaptive-k measured worse, rejected. */
+static int ctx_of(uint64_t prev_zz)
+{
+    int b = 0;
+    while (prev_zz != 0) {
+        b++;
+        prev_zz >>= 1;
+    }
+    b >>= 1;
+    return b > 3 ? 3 : b;
+}
+
+static void ctx_hist_add(seg_hist ctx[4], uint64_t *prev, uint64_t zz)
+{
+    seg_hist *h = &ctx[ctx_of(*prev)];
+    seg_hist_add(h, zz);
+    h->n++;
+    *prev = zz;
 }
 
 /* Exact equivalent of scanning rice_bits() for k = 0..max_k:
@@ -317,50 +347,62 @@ static size_t seg_start(size_t rn, int s, int nseg)
 }
 
 /* Fold one fixed-predictor candidate's residuals into the
- * finest-segment histograms seg[0..nseg). Residuals are the
- * same values predict() produces sample by sample. */
+ * finest-segment histograms seg[0..nseg) and the context
+ * histograms ctx[0..4). Residuals are the same values
+ * predict() produces sample by sample, in raster order, so
+ * the previous-residual context chain is exact. */
 static void fixed_hist(const int32_t *x, size_t n, int type,
-                       int nseg, seg_hist *seg)
+                       int nseg, seg_hist *seg, seg_hist ctx[4])
 {
     size_t rn = n - (size_t)type;
-    int s;
+    uint64_t prev = 0;
+    int s, c;
+    for (c = 0; c < 4; c++)
+        seg_hist_init(&ctx[c], 0);
     for (s = 0; s < nseg; s++) {
         size_t i, start = seg_start(rn, s, nseg);
         size_t end = seg_start(rn, s + 1, nseg);
         seg_hist *h = &seg[s];
         seg_hist_init(h, end - start);
-        switch (type) {
-        case 0:
-            for (i = start; i < end; i++)
-                seg_hist_add(h, zigzag64(x[i]));
-            break;
-        case 1:
-            for (i = start; i < end; i++)
-                seg_hist_add(h, zigzag64((int64_t)x[i + 1] - x[i]));
-            break;
-        case 2:
-            for (i = start; i < end; i++)
-                seg_hist_add(h, zigzag64((int64_t)x[i + 2] -
-                                         2 * (int64_t)x[i + 1] +
-                                         x[i]));
-            break;
-        default: /* 3 */
-            for (i = start; i < end; i++)
-                seg_hist_add(h, zigzag64((int64_t)x[i + 3] -
-                                         3 * (int64_t)x[i + 2] +
-                                         3 * (int64_t)x[i + 1] -
-                                         x[i]));
-            break;
+        for (i = start; i < end; i++) {
+            uint64_t zz;
+            switch (type) {
+            case 0:
+                zz = zigzag64(x[i]);
+                break;
+            case 1:
+                zz = zigzag64((int64_t)x[i + 1] - x[i]);
+                break;
+            case 2:
+                zz = zigzag64((int64_t)x[i + 2] -
+                              2 * (int64_t)x[i + 1] + x[i]);
+                break;
+            default: /* 3 */
+                zz = zigzag64((int64_t)x[i + 3] -
+                              3 * (int64_t)x[i + 2] +
+                              3 * (int64_t)x[i + 1] - x[i]);
+                break;
+            }
+            seg_hist_add(h, zz);
+            ctx_hist_add(ctx, &prev, zz);
         }
         seg_hist_finish(h);
     }
+    for (c = 0; c < 4; c++)
+        seg_hist_finish(&ctx[c]);
 }
 
 /* Fold the residuals of nv (1..3) shift variants of one LPC
- * order into seg[v][0..nseg), sharing the sample loads. */
+ * order into seg[v][0..nseg) and ctx[v][0..4), sharing the
+ * sample loads. */
 #define LPC_HIST_BODY(NV)                                            \
     do {                                                             \
-        for (s = 0; s < nseg; s++) {                                \
+        uint64_t prev[NV] = { 0 };                                   \
+        int c;                                                       \
+        for (v = 0; v < NV; v++)                                     \
+            for (c = 0; c < 4; c++)                                  \
+                seg_hist_init(&ctx[v][c], 0);                        \
+        for (s = 0; s < nseg; s++) {                                 \
             size_t i, start = seg_start(rn, s, nseg);                \
             size_t end = seg_start(rn, s + 1, nseg);                 \
             int v;                                                   \
@@ -375,24 +417,29 @@ static void fixed_hist(const int32_t *x, size_t n, int type,
                     for (v = 0; v < NV; v++)                         \
                         sum[v] += (int64_t)coef[v][j] * xv;          \
                 }                                                    \
-                for (v = 0; v < NV; v++)                             \
-                    seg_hist_add(&seg[v][s],                         \
-                                 zigzag64((int64_t)*xp -             \
-                                          floor_shift(sum[v],        \
-                                                      shift[v])));   \
+                for (v = 0; v < NV; v++) {                           \
+                    uint64_t zz =                                    \
+                        zigzag64((int64_t)*xp -                      \
+                                 floor_shift(sum[v], shift[v]));     \
+                    seg_hist_add(&seg[v][s], zz);                    \
+                    ctx_hist_add(ctx[v], &prev[v], zz);              \
+                }                                                    \
             }                                                        \
             for (v = 0; v < NV; v++)                                 \
                 seg_hist_finish(&seg[v][s]);                         \
         }                                                            \
+        for (v = 0; v < NV; v++)                                     \
+            for (c = 0; c < 4; c++)                                  \
+                seg_hist_finish(&ctx[v][c]);                         \
     } while (0)
 
 static void lpc_hist(const int32_t *x, size_t n, int order,
                      int nv, const int16_t coef[3][AUDIO_MAX_ORDER],
                      const int shift[3], int nseg,
-                     seg_hist seg[3][8])
+                     seg_hist seg[3][8], seg_hist ctx[3][4])
 {
     size_t rn = n - (size_t)order;
-    int s;
+    int s, v;
     if (nv == 3)
         LPC_HIST_BODY(3);
     else if (nv == 2)
@@ -402,17 +449,21 @@ static void lpc_hist(const int32_t *x, size_t n, int order,
 }
 
 typedef struct {
-    chan_choice best[4];      /* per partition order p */
+    chan_choice best[4];      /* per partition order p, entropy 0 */
     uint64_t best_total[4];   /* bits + header_bytes * 8 */
     int have[4];
+    chan_choice best_ctx;     /* entropy 1 (context Rice) */
+    uint64_t best_ctx_total;
+    int have_ctx;
 } chan_costs;
 
 /* Score one candidate (already histogrammed at the finest
  * partition) at every p = 0..pmax, updating cc with the same
  * strict-< rule as v0.47. */
 static void score_candidate(chan_costs *cc, int pmax, int nseg,
-                            const seg_hist *seg, int type,
-                            int order, int shift,
+                            const seg_hist *seg,
+                            const seg_hist ctx[4], int allow_ctx,
+                            int type, int order, int shift,
                             const int16_t *coef, int depth)
 {
     int p;
@@ -464,8 +515,46 @@ static void score_candidate(chan_costs *cc, int pmax, int nseg,
                    AUDIO_MAX_ORDER * sizeof(int16_t));
             cc->best[p].k = ks[0];
             memcpy(cc->best[p].part_k, ks, sizeof(ks));
+            cc->best[p].entropy = 0;
             cc->best[p].bits = bits;
             cc->best[p].header_bytes = hdr;
+        }
+    }
+    if (allow_ctx) {
+        /* Context Rice: one k nibble per context (2 bytes),
+         * no partitions. ks are capped at 15 (nibbles); a
+         * context whose quotients would exceed the cap at
+         * k = 15 makes the candidate invalid here, and the
+         * partitioned form remains available. */
+        int ks[4] = { 0 }, c;
+        uint64_t bits = (uint64_t)order * (uint64_t)depth;
+        size_t hdr;
+        for (c = 0; c < 4; c++) {
+            uint64_t pb;
+            ks[c] = best_k_hist(&ctx[c], 15, &pb);
+            if (pb == UINT64_MAX) {
+                bits = UINT64_MAX;
+                break;
+            }
+            bits += pb;
+        }
+        if (bits != UINT64_MAX) {
+            hdr = 1 + (type == 4 ? 1 + 2 * (size_t)order : 0) + 2;
+            if (!cc->have_ctx ||
+                bits + hdr * 8 < cc->best_ctx_total) {
+                cc->have_ctx = 1;
+                cc->best_ctx_total = bits + hdr * 8;
+                cc->best_ctx.type = type;
+                cc->best_ctx.order = order;
+                cc->best_ctx.shift = shift;
+                memcpy(cc->best_ctx.coef, coef,
+                       AUDIO_MAX_ORDER * sizeof(int16_t));
+                cc->best_ctx.k = 0;
+                cc->best_ctx.entropy = 1;
+                memcpy(cc->best_ctx.ctx_k, ks, sizeof(ks));
+                cc->best_ctx.bits = bits;
+                cc->best_ctx.header_bytes = hdr;
+            }
         }
     }
 }
@@ -475,8 +564,8 @@ static void score_candidate(chan_costs *cc, int pmax, int nseg,
  * allocation failure. Candidates are scored in the v0.47
  * order 0..21. */
 static int cost_channel_all(const int32_t *x, size_t n,
-                            int depth, int pmax, audio_ws *ws,
-                            chan_costs *cc)
+                            int depth, int pmax, int allow_ctx,
+                            audio_ws *ws, chan_costs *cc)
 {
     int cand, p, nseg = 1 << pmax;
     lpc_all la;
@@ -501,6 +590,14 @@ static int cost_channel_all(const int32_t *x, size_t n,
                 cc->best_total[p] = (uint64_t)depth + 8;
                 cc->have[p] = 1;
             }
+            /* Constant under context Rice: same substream
+             * (no k nibbles for type 5), so a frame whose
+             * other channel wins with entropy 1 can still
+             * carry this channel. */
+            cc->best_ctx = cc->best[0];
+            cc->best_ctx.entropy = 1;
+            cc->best_ctx_total = (uint64_t)depth + 8;
+            cc->have_ctx = 1;
             return 0;
         }
     }
@@ -528,13 +625,13 @@ static int cost_channel_all(const int32_t *x, size_t n,
         have_lpc = 1;
     }
     for (cand = 0; cand < 4; cand++) {
-        seg_hist seg[8];
+        seg_hist seg[8], ctx[4];
         int16_t coef[AUDIO_MAX_ORDER] = { 0 };
         if (n <= (size_t)cand)
             continue;
-        fixed_hist(x, n, cand, nseg, seg);
-        score_candidate(cc, pmax, nseg, seg, cand, cand,
-                        AUDIO_LPC_SHIFT, coef, depth);
+        fixed_hist(x, n, cand, nseg, seg, ctx);
+        score_candidate(cc, pmax, nseg, seg, ctx, allow_ctx,
+                        cand, cand, AUDIO_LPC_SHIFT, coef, depth);
     }
     if (have_lpc) {
         int oi;
@@ -542,7 +639,7 @@ static int cost_channel_all(const int32_t *x, size_t n,
             int order = lpc_orders[oi];
             int16_t coef[3][AUDIO_MAX_ORDER];
             int shift[3], src[3], nv = 0, v;
-            seg_hist seg[3][8];
+            seg_hist seg[3][8], ctx[3][4];
             if (n <= (size_t)order)
                 continue;
             for (v = 0; v < 3; v++) {
@@ -558,9 +655,10 @@ static int cost_channel_all(const int32_t *x, size_t n,
                 continue;
             lpc_hist(x, n, order, nv,
                      (const int16_t (*)[AUDIO_MAX_ORDER])coef,
-                     shift, nseg, seg);
+                     shift, nseg, seg, ctx);
             for (v = 0; v < nv; v++)
-                score_candidate(cc, pmax, nseg, seg[v], 4, order,
+                score_candidate(cc, pmax, nseg, seg[v], ctx[v],
+                                allow_ctx, 4, order,
                                 lpc_shifts[src[v]], coef[v],
                                 depth);
         }
@@ -640,7 +738,8 @@ static size_t encode_channel(const int32_t *x, size_t n, int depth,
     bit_writer bw;
     if (cap < ch->header_bytes)
         return 0;
-    out[pos++] = (uint8_t)(ch->type | ((p > 0 ? 0 : ch->k) << 3));
+    out[pos++] = (uint8_t)(ch->type |
+                           ((p > 0 || ch->entropy ? 0 : ch->k) << 3));
     if (ch->type == 4) {
         int j;
         out[pos++] = (uint8_t)((ch->order - 1) |
@@ -659,6 +758,10 @@ static size_t encode_channel(const int32_t *x, size_t n, int depth,
             out[pos++] = (uint8_t)((hi << 4) | lo);
         }
     }
+    if (ch->entropy == 1 && ch->type != 5) {
+        out[pos++] = (uint8_t)((ch->ctx_k[0] << 4) | ch->ctx_k[1]);
+        out[pos++] = (uint8_t)((ch->ctx_k[2] << 4) | ch->ctx_k[3]);
+    }
     bw.out = out;
     bw.cap = cap;
     bw.pos = pos;
@@ -673,6 +776,31 @@ static size_t encode_channel(const int32_t *x, size_t n, int depth,
     for (i = 0; i < (size_t)ch->order; i++)
         bw_put(&bw, (uint32_t)x[i] & ((1u << depth) - 1u), depth);
     rn = n - (size_t)ch->order;
+    if (ch->entropy == 1) {
+        uint64_t prev = 0;
+        for (i = 0; i < rn; i++) {
+            size_t idx = (size_t)ch->order + i;
+            uint64_t zz = zigzag64((int64_t)x[idx] -
+                                   predict(x, idx, ch->type,
+                                           ch->coef, ch->order,
+                                           ch->shift));
+            int k = ch->ctx_k[ctx_of(prev)];
+            uint64_t q = zz >> k;
+            prev = zz;
+            while (q >= 32) {
+                bw_put(&bw, 0xffffffffu, 32);
+                q -= 32;
+            }
+            bw_put(&bw, (uint32_t)(((1ull << q) - 1ull) << 1),
+                   (int)q + 1);
+            if (k > 0)
+                bw_put(&bw, zz & ((1ull << k) - 1ull), k);
+            if (bw.err)
+                return 0;
+        }
+        bw_flush(&bw);
+        return bw.err ? 0 : bw.pos;
+    }
     for (part = 0; part < npart; part++) {
         size_t start = rn * (size_t)part / (size_t)npart;
         size_t end = rn * (size_t)(part + 1) / (size_t)npart;
@@ -702,12 +830,43 @@ static size_t encode_channel(const int32_t *x, size_t n, int depth,
     return bw.err ? 0 : bw.pos;
 }
 
-size_t zvx_audio_encode(const uint8_t *pcm, size_t pcm_len,
-                        const zvx_audio_info *ai, uint8_t *out,
-                        size_t out_cap)
+/* Coupling modes (2 channels): 0 = independent, 1 = mid/side
+ * (mid = floor((L+R)/2), side = L-R), 2 = left/side
+ * (L, R-L), 3 = right/side (R, L-R). The side channel uses
+ * depth+1 bits. Modes 2/3 are payload v2; scouted v0.49 they
+ * win big on correlated stereo (left/side -13% on the corr
+ * probe) where mid's parity noise hurts, and exact costing
+ * keeps them from ever regressing a frame. */
+static void apply_coupling(const int32_t *chan, int32_t *work,
+                           size_t n, int coupling)
+{
+    size_t i;
+    memcpy(work, chan, 2 * n * sizeof(int32_t));
+    if (coupling == 0)
+        return;
+    for (i = 0; i < n; i++) {
+        int32_t l = chan[i], r = chan[n + i];
+        if (coupling == 1) {
+            int32_t sum = l + r;
+            work[i] = sum >= 0 ? sum / 2 : -((-sum + 1) / 2);
+            work[n + i] = l - r;
+        } else if (coupling == 2) {
+            work[i] = l;
+            work[n + i] = r - l;
+        } else {
+            work[i] = r;
+            work[n + i] = l - r;
+        }
+    }
+}
+
+size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
+                           const zvx_audio_info *ai, uint8_t *out,
+                           size_t out_cap, int allow_v2)
 {
     size_t frame_bytes, n, i;
     int ch_count, bps, coupling, best_coupling = 0, best_p = 0;
+    int best_entropy = 0, max_coupling;
     int pmax;
     int32_t *chan = NULL;   /* channels * n samples */
     int32_t *work = NULL;   /* coupling-transformed copy */
@@ -747,60 +906,73 @@ size_t zvx_audio_encode(const uint8_t *pcm, size_t pcm_len,
                                           (size_t)bps,
                                 ai->bits_per_sample);
     }
-    for (coupling = 0; coupling <= (ch_count == 2 ? 1 : 0);
-         coupling++) {
-        int p, c;
-        memcpy(work, chan, (size_t)ch_count * n * sizeof(int32_t));
-        if (coupling) {
-            for (i = 0; i < n; i++) {
-                int32_t l = chan[i], r = chan[n + i];
-                int32_t sum = l + r;
-                work[i] = sum >= 0 ? sum / 2 : -((-sum + 1) / 2);
-                work[n + i] = l - r;
-            }
+    max_coupling = ch_count == 2 ? (allow_v2 ? 3 : 1) : 0;
+    for (coupling = 0; coupling <= max_coupling; coupling++) {
+        int p, c, combo;
+        if (ch_count == 2) {
+            apply_coupling(chan, work, n, coupling);
+        } else {
+            memcpy(work, chan,
+                   (size_t)ch_count * n * sizeof(int32_t));
         }
         for (c = 0; c < ch_count; c++) {
             int depth = ai->bits_per_sample +
                         (coupling && c == 1 ? 1 : 0);
             if (cost_channel_all(work + (size_t)c * n, n, depth,
-                                 pmax, &ws, &costs[c]) != 0)
+                                 pmax, allow_v2, &ws,
+                                 &costs[c]) != 0)
                 goto fail;
         }
-        /* Same (coupling, p) visit order and strict-< total
-         * comparison as v0.47. */
-        for (p = 0; p <= pmax; p++) {
+        /* Visit order: coupling, then partition orders, then
+         * context Rice; strict-< keeps the earliest on ties,
+         * so with allow_v2 = 0 this is exactly the v0.47
+         * choice and output. */
+        for (combo = 0; combo <= pmax + (allow_v2 ? 1 : 0);
+             combo++) {
             size_t total = 1 + uvarint_len((uint32_t)n);
-            int ok = 1;
+            int ok = 1, entropy = combo > pmax ? 1 : 0;
+            p = entropy ? 0 : combo;
             for (c = 0; c < ch_count; c++) {
-                if (!costs[c].have[p]) {
+                const chan_choice *ch =
+                    entropy ? &costs[c].best_ctx
+                            : &costs[c].best[p];
+                if (entropy ? !costs[c].have_ctx
+                            : !costs[c].have[p]) {
                     ok = 0;
                     break;
                 }
-                total += costs[c].best[p].header_bytes +
-                         (size_t)((costs[c].best[p].bits + 7) / 8);
+                total += ch->header_bytes +
+                         (size_t)((ch->bits + 7) / 8);
             }
             if (ok && (!have_best || total < best_total)) {
                 have_best = 1;
                 best_total = total;
                 best_coupling = coupling;
                 best_p = p;
+                best_entropy = entropy;
                 for (c = 0; c < ch_count; c++)
-                    best_choices[c] = costs[c].best[p];
+                    best_choices[c] =
+                        entropy ? costs[c].best_ctx
+                                : costs[c].best[p];
             }
         }
     }
     if (!have_best || best_total > out_cap)
         goto fail;
-    memcpy(work, chan, (size_t)ch_count * n * sizeof(int32_t));
-    if (best_coupling) {
-        for (i = 0; i < n; i++) {
-            int32_t l = chan[i], r = chan[n + i];
-            int32_t sum = l + r;
-            work[i] = sum >= 0 ? sum / 2 : -((-sum + 1) / 2);
-            work[n + i] = l - r;
-        }
+    if (ch_count == 2) {
+        apply_coupling(chan, work, n, best_coupling);
+    } else {
+        memcpy(work, chan, (size_t)ch_count * n * sizeof(int32_t));
     }
-    out[0] = (uint8_t)(best_coupling | (best_p << 1));
+    /* Payload v1 header when representable (coupling 0/1,
+     * entropy 0), else v2: bits 0..1 coupling, 2..3
+     * partition order, 4..5 entropy mode, bit 6 reserved
+     * zero, bit 7 set (a v1 decoder rejects it as reserved). */
+    if (best_coupling <= 1 && best_entropy == 0)
+        out[0] = (uint8_t)(best_coupling | (best_p << 1));
+    else
+        out[0] = (uint8_t)(best_coupling | (best_p << 2) |
+                           (best_entropy << 4) | 0x80u);
     pos = 1 + write_uvarint(out + 1, (uint32_t)n);
     {
         int c;
@@ -832,20 +1004,43 @@ fail:
     return 0;
 }
 
+size_t zvx_audio_encode(const uint8_t *pcm, size_t pcm_len,
+                        const zvx_audio_info *ai, uint8_t *out,
+                        size_t out_cap)
+{
+    return zvx_audio_encode_ex(pcm, pcm_len, ai, out, out_cap, 0);
+}
+
 /* Parse payload header; returns header length or 0. */
 static size_t parse_header(const uint8_t *data, size_t len,
                            const zvx_audio_info *ai, int *coupling,
-                           int *p, uint32_t *nsamples)
+                           int *p, int *entropy,
+                           uint32_t *nsamples)
 {
     size_t pos = 1;
     uint32_t v = 0;
     int shift = 0, count = 0;
     if (data == NULL || !audio_params_valid(ai) || len < 2)
         return 0;
-    if (data[0] & 0xf8u)
-        return 0;
-    *coupling = data[0] & 1u;
-    *p = (data[0] >> 1) & 3u;
+    if (data[0] & 0x80u) {
+        /* Payload v2: bits 0..1 coupling, 2..3 partition
+         * order, 4..5 entropy mode, bit 6 reserved zero. */
+        if (data[0] & 0x40u)
+            return 0;
+        *coupling = data[0] & 3u;
+        *p = (data[0] >> 2) & 3u;
+        *entropy = (data[0] >> 4) & 3u;
+        if (*entropy > 1)
+            return 0;
+        if (*entropy == 1 && *p != 0)
+            return 0; /* context Rice has no partitions */
+    } else {
+        if (data[0] & 0xf8u)
+            return 0;
+        *coupling = data[0] & 1u;
+        *p = (data[0] >> 1) & 3u;
+        *entropy = 0;
+    }
     if (*coupling && ai->channels != 2)
         return 0;
     for (;;) {
@@ -873,41 +1068,113 @@ static size_t parse_header(const uint8_t *data, size_t len,
 size_t zvx_audio_decoded_size(const uint8_t *data, size_t len,
                               const zvx_audio_info *ai)
 {
-    int coupling, p;
+    int coupling, p, entropy;
     uint32_t n;
-    if (parse_header(data, len, ai, &coupling, &p, &n) == 0)
+    if (parse_header(data, len, ai, &coupling, &p, &entropy,
+                     &n) == 0)
         return 0;
     return (size_t)n * (size_t)ai->channels *
            (size_t)(ai->bits_per_sample / 8);
 }
 
+/* v0.49 decode speed: 64-bit MSB-first bit accumulator.
+ * acc holds the next nbits stream bits left-aligned (bits
+ * below them are zero); pos is the next byte to load, which
+ * may run ahead of the logical stream position into the
+ * following channel's bytes. The logical position is
+ * recovered exactly at the channel end (br_finish): bits
+ * consumed = (pos - start) * 8 - nbits, the channel ends at
+ * start + ceil(consumed / 8), and the padding check reads
+ * the low bits of that last byte -- the same byte, mask and
+ * verdict as the old byte-at-a-time reader. Reads that run
+ * past len fail exactly as before (a failed read's partial
+ * consumption is unobservable: decode returns -1). */
 typedef struct {
     const uint8_t *data;
     size_t len;
-    size_t pos; /* byte position */
-    uint32_t acc;
+    size_t pos;   /* next byte to load */
+    size_t start; /* first byte of this channel stream */
+    uint64_t acc;
     int nbits;
 } bit_reader;
 
+static void br_refill(bit_reader *br)
+{
+    while (br->nbits <= 56 && br->pos < br->len) {
+        br->acc |= (uint64_t)br->data[br->pos++]
+                   << (56 - br->nbits);
+        br->nbits += 8;
+    }
+}
+
+/* Read bits (1..32) MSB-first. */
 static int br_get(bit_reader *br, int bits, uint64_t *out)
 {
-    uint64_t v = 0;
-    while (bits > 0) {
-        int take;
-        if (br->nbits == 0) {
-            if (br->pos >= br->len)
-                return -1;
-            br->acc = br->data[br->pos++];
-            br->nbits = 8;
-        }
-        take = bits < br->nbits ? bits : br->nbits;
-        v = (v << take) |
-            ((br->acc >> (br->nbits - take)) &
-             ((1u << take) - 1u));
-        br->nbits -= take;
-        bits -= take;
+    if (br->nbits < bits) {
+        br_refill(br);
+        if (br->nbits < bits)
+            return -1;
     }
-    *out = v;
+    *out = br->acc >> (64 - bits);
+    br->acc <<= bits;
+    br->nbits -= bits;
+    return 0;
+}
+
+/* Read a unary quotient: q one-bits then a zero bit.
+ * Fails on EOF or q > AUDIO_MAX_QUOTIENT, as the old
+ * bit-at-a-time loop did. */
+static int br_unary(bit_reader *br, uint64_t *out)
+{
+    uint64_t q = 0;
+    for (;;) {
+        int run;
+        if (br->nbits == 0) {
+            br_refill(br);
+            if (br->nbits == 0)
+                return -1;
+        }
+#if defined(__GNUC__) || defined(__clang__)
+        run = br->acc == ~(uint64_t)0
+                  ? 64
+                  : __builtin_clzll(~br->acc);
+#else
+        run = 0;
+        while (run < br->nbits &&
+               (br->acc >> (63 - run)) & 1u)
+            run++;
+#endif
+        if (run < br->nbits) {
+            q += (uint64_t)run;
+            if (q > AUDIO_MAX_QUOTIENT)
+                return -1;
+            br->acc = run + 1 >= 64 ? 0
+                                    : br->acc << (run + 1);
+            br->nbits -= run + 1;
+            *out = q;
+            return 0;
+        }
+        q += (uint64_t)br->nbits;
+        if (q > AUDIO_MAX_QUOTIENT)
+            return -1;
+        br->acc = 0;
+        br->nbits = 0;
+    }
+}
+
+/* Byte position just past this channel stream, with the
+ * zero-padding check; -1 on nonzero padding. */
+static int br_finish(bit_reader *br, size_t *pos_out)
+{
+    size_t consumed = (br->pos - br->start) * 8 -
+                      (size_t)br->nbits;
+    size_t end = br->start + (consumed + 7) / 8;
+    if (consumed % 8 != 0) {
+        int pad = 8 - (int)(consumed % 8);
+        if ((br->data[end - 1] & ((1u << pad) - 1u)) != 0)
+            return -1;
+    }
+    *pos_out = end;
     return 0;
 }
 
@@ -923,13 +1190,14 @@ int zvx_audio_decode(const uint8_t *data, size_t len,
                      const zvx_audio_info *ai, uint8_t *pcm,
                      size_t pcm_cap)
 {
-    int coupling, p, c;
+    int coupling, p, entropy, c;
     uint32_t n32;
     size_t pos, n, i;
     int32_t *chan = NULL;
     int rc = -1;
 
-    pos = parse_header(data, len, ai, &coupling, &p, &n32);
+    pos = parse_header(data, len, ai, &coupling, &p, &entropy,
+                       &n32);
     if (pos == 0 || pcm == NULL)
         return -1;
     n = n32;
@@ -946,6 +1214,7 @@ int zvx_audio_decode(const uint8_t *data, size_t len,
         int type, order = 0, k = 0, part, npart = 1 << p;
         int shift = AUDIO_LPC_SHIFT;
         int part_k[8] = { 0 };
+        int ctx_k[4] = { 0 };
         int16_t coef[AUDIO_MAX_ORDER] = { 0 };
         bit_reader br;
         int32_t lo = -(1 << (depth - 1));
@@ -988,9 +1257,21 @@ int zvx_audio_decode(const uint8_t *data, size_t len,
             }
             pos += (size_t)(npart + 1) / 2;
         }
+        if (entropy == 1 && type != 5) {
+            if (k != 0)
+                goto done;
+            if (len - pos < 2)
+                goto done;
+            ctx_k[0] = data[pos] >> 4;
+            ctx_k[1] = data[pos] & 15u;
+            ctx_k[2] = data[pos + 1] >> 4;
+            ctx_k[3] = data[pos + 1] & 15u;
+            pos += 2;
+        }
         br.data = data;
         br.len = len;
         br.pos = pos;
+        br.start = pos;
         br.acc = 0;
         br.nbits = 0;
         if (type == 5) {
@@ -1010,42 +1291,40 @@ int zvx_audio_decode(const uint8_t *data, size_t len,
                 x[i] = sign_extend(v, depth);
             }
             rn = n - (size_t)order;
+            {
+                uint64_t prev = 0;
             for (part = 0; part < npart; part++) {
                 size_t start = rn * (size_t)part / (size_t)npart;
                 size_t end = rn * (size_t)(part + 1) / (size_t)npart;
                 int pk = p > 0 ? part_k[part] : k;
                 for (i = start; i < end; i++) {
                     size_t idx = (size_t)order + i;
-                    uint64_t q = 0, rem = 0, bit;
+                    uint64_t q = 0, rem = 0, zz;
                     int64_t val;
-                    for (;;) {
-                        if (br_get(&br, 1, &bit) != 0)
-                            goto done;
-                        if (bit == 0)
-                            break;
-                        q++;
-                        if (q > AUDIO_MAX_QUOTIENT)
-                            goto done;
-                    }
+                    if (entropy == 1)
+                        pk = ctx_k[ctx_of(prev)];
+                    if (br_unary(&br, &q) != 0)
+                        goto done;
                     if (pk > 0 && br_get(&br, pk, &rem) != 0)
                         goto done;
+                    zz = (q << pk) | rem;
+                    prev = zz;
                     val = predict(x, idx, type, coef, order, shift) +
-                          unzigzag64((q << pk) | rem);
+                          unzigzag64(zz);
                     if (val < lo || val > hi)
                         goto done;
                     x[idx] = (int32_t)val;
                 }
             }
+            }
         }
         /* Padding bits to the byte boundary must be zero. */
-        if (br.nbits > 0 &&
-            (br.acc & ((1u << br.nbits) - 1u)) != 0)
+        if (br_finish(&br, &pos) != 0)
             goto done;
-        pos = br.pos;
     }
     if (pos != len)
         goto done;
-    if (coupling) {
+    if (coupling == 1) {
         for (i = 0; i < n; i++) {
             int32_t mid = chan[i], side = chan[n + i];
             int32_t l, r;
@@ -1057,6 +1336,17 @@ int zvx_audio_decode(const uint8_t *data, size_t len,
                 r = mid - (side - 1) / 2;
             }
             chan[i] = l;
+            chan[n + i] = r;
+        }
+    } else if (coupling == 2) {
+        /* left/side: chan = (L, R-L) */
+        for (i = 0; i < n; i++)
+            chan[n + i] += chan[i];
+    } else if (coupling == 3) {
+        /* right/side: chan = (R, L-R) */
+        for (i = 0; i < n; i++) {
+            int32_t r = chan[i];
+            chan[i] = r + chan[n + i];
             chan[n + i] = r;
         }
     }

@@ -1,4 +1,7 @@
-/* zvx.c - libzvx implementation (v0.48: speed recovery,
+/* zvx.c - libzvx implementation (v0.49: container v26 --
+ * packed framing for HDR/alpha too, coded audio payload v2
+ * (left/side + right/side coupling, context Rice); v0.48:
+ * speed recovery,
  * bitstream unchanged from v0.47, container stays v25;
  * v0.47: container v25
  * coded lossless audio; v0.46: speed recovery, bitstream
@@ -102,6 +105,12 @@
 #endif
 
 /* Container layout (SPEC.md section 3), all integers little-endian:
+ *   v26: packed v24 framing for every video type (HDR/alpha
+ *            included; their payload stays the v3 codec),
+ *            coded audio frames as v25 plus payload v2
+ *            (src/audio.h). Written only when the stream has
+ *            audio (zvx_write_header_ex / zvxenc), so
+ *            video-only files stay byte-identical v25/v3.
  *   v25: v24 plus coded audio frames: an audio frame with an
  *            explicit frame number whose bit 31 is set carries
  *            a coded payload (src/audio.h); low 31 bits are
@@ -227,7 +236,7 @@ struct zvx_decoder {
     uint16_t *ref_planes[4]; /* last decoded frame, planar (v3) */
     uint32_t ref_planes_w, ref_planes_h;
     int have_ref_planes;
-    int container_version; /* 1..24, default 24 */
+    int container_version; /* 1..26, default 26 */
 };
 
 /* Free a planar reference and null the pointers. */
@@ -328,7 +337,7 @@ void zvx_decoder_set_container_version(zvx_decoder *dec, int version)
 {
     if (dec == NULL)
         return;
-    if (version >= 1 && version <= 25)
+    if (version >= 1 && version <= 26)
         dec->container_version = version;
 }
 
@@ -777,7 +786,12 @@ int zvx_decode_frame(zvx_decoder *dec, const uint8_t *data, size_t len,
     if (dec->container_version == 13)
         return decode_frame_v13(dec, data, len, frame);
     if (dec->container_version == 24 ||
-        dec->container_version == 25)
+        dec->container_version == 25 ||
+        dec->container_version == 26)
+        /* v26 8-bit RGB payloads are the v23 codec; v26
+         * HDR/alpha payloads are the v3 codec, selected by
+         * setting the decoder version to 3 (zvxdec does this
+         * from the header descriptors). */
         return decode_frame_v23(dec, data, len, frame);
     if (dec->container_version == 22 ||
         dec->container_version == 23)
@@ -1665,10 +1679,22 @@ int zvx_container_version_for(const zvx_video_info *video)
     return (video->bit_depth > 8 || video->has_alpha) ? 3 : 25;
 }
 
+int zvx_container_version_for_stream(const zvx_video_info *video,
+                                     const zvx_audio_info *audio)
+{
+    if (video == NULL)
+        return 0;
+    /* v26 is written only for streams with audio, where its
+     * coded-audio payload v2 (and, for HDR/alpha, packed
+     * framing + coded audio at all) pays; video-only files
+     * keep the byte-identical v25/v3 form. */
+    return audio != NULL ? 26 : zvx_container_version_for(video);
+}
+
 static size_t write_uvarint32(uint8_t *buf, uint32_t v);
 
-int zvx_write_header(FILE *f, const zvx_video_info *video,
-                     const zvx_audio_info *audio)
+int zvx_write_header_ex(FILE *f, const zvx_video_info *video,
+                        const zvx_audio_info *audio, int version)
 {
     uint8_t hdr[ZVX_HEADER_LEN];
     uint8_t desc[ZVX_VIDEO_DESC_LEN];
@@ -1682,26 +1708,33 @@ int zvx_write_header(FILE *f, const zvx_video_info *video,
          (audio->bits_per_sample != 16 && audio->bits_per_sample != 24)))
         return ZVX_ERR_BAD_PARAM;
 
-    if (zvx_container_version_for(video) == 25) {
+    if (version != 26 &&
+        version != zvx_container_version_for(video))
+        return ZVX_ERR_BAD_PARAM;
+    if (version == 25 || version == 26) {
         /* Packed v24 header + descriptors (see the layout
          * comment at the top of this file). The packed
          * fields need in-range enum values, unlike the
-         * legacy descriptor's unchecked byte casts. */
+         * legacy descriptor's unchecked byte casts. v25 is
+         * 8-bit RGB without alpha only; v26 carries every
+         * depth/alpha combination (the packed byte already
+         * encodes depth index and the alpha bit). */
         uint8_t buf[48];
         size_t n = 0;
         int depth_idx = video->bit_depth == 8 ? 0
                         : video->bit_depth == 10 ? 1
                         : video->bit_depth == 12 ? 2 : 3;
-        /* v24 is defined only for 8-bit RGB without alpha
-         * (the reader rejects anything else as corrupt),
-         * so refuse to write what cannot be read back;
+        /* Refuse to write what cannot be read back;
          * negative enum casts would set reserved bits. */
         if (video->color != ZVX_COLOR_RGB ||
             video->transfer < ZVX_TRANSFER_SDR ||
             video->transfer > ZVX_TRANSFER_HLG)
             return ZVX_ERR_BAD_PARAM;
+        if (version == 25 &&
+            (video->bit_depth != 8 || video->has_alpha))
+            return ZVX_ERR_BAD_PARAM;
         memcpy(buf, ZVX_MAGIC, ZVX_MAGIC_LEN);
-        buf[4] = 25;
+        buf[4] = (uint8_t)version;
         buf[5] = (uint8_t)(audio != NULL ? ZVX_FLAG_HAS_AUDIO : 0);
         n = 6;
         n += write_uvarint32(buf + n, video->width);
@@ -1732,7 +1765,7 @@ int zvx_write_header(FILE *f, const zvx_video_info *video,
     }
 
     memcpy(hdr, ZVX_MAGIC, ZVX_MAGIC_LEN);
-    hdr[4] = (uint8_t)zvx_container_version_for(video);
+    hdr[4] = (uint8_t)version;
     hdr[5] = (uint8_t)((audio != NULL ? ZVX_FLAG_HAS_AUDIO : 0) |
                        (video->has_alpha ? ZVX_FLAG_HAS_ALPHA : 0));
     write_u16le(hdr + 6, ZVX_HEADER_LEN);
@@ -1763,6 +1796,20 @@ int zvx_write_header(FILE *f, const zvx_video_info *video,
             return rc;
     }
     return ZVX_OK;
+}
+
+int zvx_write_header(FILE *f, const zvx_video_info *video,
+                     const zvx_audio_info *audio)
+{
+    /* Unchanged v0.48 behaviour: v25 for 8-bit RGB, v3 for
+     * HDR/alpha, with or without audio. Container v26 (coded
+     * audio payload v2, HDR/alpha coded audio) is opt-in via
+     * zvx_write_header_ex, which zvxenc uses whenever the
+     * stream has audio. */
+    if (video == NULL)
+        return ZVX_ERR_BAD_PARAM;
+    return zvx_write_header_ex(f, video, audio,
+                               zvx_container_version_for(video));
 }
 
 void zvx_container_state_init(zvx_container_state *state, int version)
@@ -1861,17 +1908,17 @@ int zvx_write_frame_header_ex(FILE *f, zvx_container_state *state,
 
     if (f == NULL || state == NULL)
         return ZVX_ERR_BAD_PARAM;
-    if (state->version < 1 || state->version > 25)
+    if (state->version < 1 || state->version > 26)
         return ZVX_ERR_BAD_PARAM;
     if (type != ZVX_FRAME_VIDEO && type != ZVX_FRAME_AUDIO)
         return ZVX_ERR_BAD_PARAM;
     if (payload_len > ZVX_MAX_PAYLOAD)
         return ZVX_ERR_BAD_PARAM;
-    if (state->version == 25 && type == ZVX_FRAME_AUDIO &&
+    if (state->version >= 25 && type == ZVX_FRAME_AUDIO &&
         frame_no >= 0x80000000u)
         return ZVX_ERR_BAD_PARAM; /* bit 31 marks coded audio */
 
-    if (state->version == 24 || state->version == 25) {
+    if (state->version >= 24) {
         /* Packed header: uvarint (payload_len << 2) | tag,
          * then [uvarint frame_no] when explicit. The payload
          * cap above keeps the packed value inside u32. */
@@ -1951,17 +1998,18 @@ int zvx_read_header_ex(FILE *f, zvx_video_info *video,
     if (zvx_check_magic(hdr, ZVX_MAGIC_LEN) != ZVX_OK)
         return ZVX_ERR_BAD_MAGIC;
     ver = hdr[4];
-    if (ver < 1 || ver > 25)
+    if (ver < 1 || ver > 26)
         return ZVX_ERR_CORRUPT;
     if (version != NULL)
         *version = ver;
     *has_audio = (hdr[5] & ZVX_FLAG_HAS_AUDIO) != 0;
 
-    if (ver == 24 || ver == 25) {
-        /* Packed v24/v25 descriptors (see the layout comment at
-         * the top of this file). v24 is defined only for
-         * 8-bit RGB without alpha (HDR and alpha stay on
-         * container v3); reserved bits must be zero. */
+    if (ver >= 24) {
+        /* Packed v24-v26 descriptors (see the layout comment
+         * at the top of this file). v24/v25 are defined only
+         * for 8-bit RGB without alpha; v26 carries every
+         * depth/alpha combination. Reserved bits must be
+         * zero. */
         static const uint8_t depth_of_idx[4] = { 8, 10, 12, 16 };
         uint32_t *fields[4];
         int i, c;
@@ -1992,8 +2040,10 @@ int zvx_read_header_ex(FILE *f, zvx_video_info *video,
             return ZVX_ERR_CORRUPT;
         if (video->transfer > ZVX_TRANSFER_HLG)
             return ZVX_ERR_CORRUPT;
-        if (video->bit_depth != 8 || video->has_alpha ||
-            video->color != ZVX_COLOR_RGB)
+        if (video->color != ZVX_COLOR_RGB)
+            return ZVX_ERR_CORRUPT;
+        if (ver < 26 &&
+            (video->bit_depth != 8 || video->has_alpha))
             return ZVX_ERR_CORRUPT;
         if (*has_audio) {
             unsigned apacked, ch_field;
@@ -2121,13 +2171,13 @@ int zvx_read_frame_ex(FILE *f, zvx_container_state *state,
     if (f == NULL || state == NULL || type == NULL ||
         frame_no == NULL || payload == NULL || payload_len == NULL)
         return ZVX_ERR_BAD_PARAM;
-    if (state->version < 1 || state->version > 25)
+    if (state->version < 1 || state->version > 26)
         return ZVX_ERR_BAD_PARAM;
     *payload = NULL;
     state->last_audio_coded = 0;
     *payload_len = 0;
 
-    if (state->version == 24 || state->version == 25) {
+    if (state->version >= 24) {
         uint32_t packed;
         int urc = read_uvarint32(f, &packed);
         if (urc == 1)
@@ -2140,7 +2190,7 @@ int zvx_read_frame_ex(FILE *f, zvx_container_state *state,
         if ((packed & 2u) != 0) {
             if (read_uvarint32(f, &fno) != 0)
                 return ZVX_ERR_CORRUPT;
-            if (state->version == 25 &&
+            if (state->version >= 25 &&
                 ftype == ZVX_FRAME_AUDIO &&
                 (fno & 0x80000000u) != 0) {
                 state->last_audio_coded = 1;
@@ -2242,7 +2292,8 @@ int zvx_write_audio_frame(FILE *f, zvx_container_state *state,
     size_t n;
 
     if (f == NULL || state == NULL || audio == NULL ||
-        pcm == NULL || state->version != 25 ||
+        pcm == NULL ||
+        (state->version != 25 && state->version != 26) ||
         frame_no >= 0x80000000u || pcm_len == 0 ||
         pcm_len > ZVX_MAX_PAYLOAD)
         return ZVX_ERR_BAD_PARAM;
@@ -2255,9 +2306,13 @@ int zvx_write_audio_frame(FILE *f, zvx_container_state *state,
     coded = (uint8_t *)malloc(pcm_len + 64 +
                               32u * (size_t)audio->channels);
     if (coded != NULL) {
-        coded_len = zvx_audio_encode(
+        /* Payload v2 (coupling modes, context Rice) only in
+         * container v26; a v25 state keeps the exact v0.48
+         * payload. Framing is the packed form in both. */
+        coded_len = zvx_audio_encode_ex(
             pcm, pcm_len, audio, coded,
-            pcm_len + 64 + 32u * (size_t)audio->channels);
+            pcm_len + 64 + 32u * (size_t)audio->channels,
+            state->version == 26);
         if (coded_len > 0) {
             /* Exact choice including header signalling: the
              * coded form always carries an explicit frame

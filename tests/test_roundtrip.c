@@ -8187,6 +8187,480 @@ static void test_coded_audio(void)
 }
 
 
+
+/* Container v26 (v0.49): coded audio payload v2 (left/side,
+ * right/side, context Rice) and packed framing + coded audio
+ * for HDR/alpha. Video-only and zvx_write_header files keep
+ * the v25/v3 form. */
+static void v26_put_sample(uint8_t *pcm, size_t idx, int chans,
+                           int bps, int c, int32_t v)
+{
+    uint8_t *p = pcm + (idx * (size_t)chans + (size_t)c) * (size_t)bps;
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+    if (bps == 3)
+        p[2] = (uint8_t)(v >> 16);
+}
+
+/* Write one v26 file (dummy video payload) with one audio
+ * frame, read it back, expand and compare bit-exact. */
+static void v26_audio_roundtrip(const char *name,
+                                const zvx_audio_info *ai,
+                                const uint8_t *pcm, size_t pcm_len,
+                                int expect_coded)
+{
+    zvx_video_info vi, vi2;
+    zvx_audio_info ai2;
+    zvx_container_state ws, rs;
+    zvx_index_entry entries[2];
+    zvx_index_entry *back = NULL;
+    zvx_chapter *chapters = NULL;
+    size_t nback = 0, nch = 0;
+    FILE *f;
+    int has_audio, version, rc, coded = -1;
+    uint32_t plen = 0;
+    uint8_t type, *payload = NULL;
+    uint32_t frame_no;
+    size_t payload_len = 0;
+    char label[128];
+
+    memset(&vi, 0, sizeof(vi));
+    vi.width = 64; vi.height = 48; vi.fps_num = 30; vi.fps_den = 1;
+    vi.color = ZVX_COLOR_RGB; vi.bit_depth = 8;
+    f = tmpfile();
+    snprintf(label, sizeof(label), "v26 %s: tmpfile", name);
+    CHECK(f != NULL, label);
+    if (f == NULL)
+        return;
+    snprintf(label, sizeof(label), "v26 %s: header", name);
+    CHECK(zvx_write_header_ex(f, &vi, ai, 26) == ZVX_OK, label);
+    zvx_container_state_init(&ws, 26);
+    entries[0].frame_no = 0;
+    entries[0].offset = (uint64_t)ftell(f);
+    entries[0].type = 'V'; entries[0].keyframe = 1;
+    entries[0].coded = 0; entries[0].payload_len = 3;
+    rc = zvx_write_frame_header_ex(f, &ws, 'V', 0, 3);
+    if (rc == ZVX_OK && fwrite("vid", 1, 3, f) != 3)
+        rc = -1;
+    entries[1].frame_no = 0;
+    entries[1].offset = (uint64_t)ftell(f);
+    entries[1].type = 'A'; entries[1].keyframe = 0;
+    rc = zvx_write_audio_frame(f, &ws, ai, 0, pcm, pcm_len,
+                               &coded, &plen);
+    snprintf(label, sizeof(label), "v26 %s: audio written", name);
+    CHECK(rc == ZVX_OK, label);
+    if (expect_coded >= 0) {
+        snprintf(label, sizeof(label), "v26 %s: coded=%d", name,
+                 expect_coded);
+        CHECK(coded == expect_coded, label);
+    }
+    snprintf(label, sizeof(label), "v26 %s: never regresses", name);
+    CHECK(plen <= pcm_len, label);
+    entries[1].payload_len = plen;
+    entries[1].coded = (uint8_t)coded;
+    snprintf(label, sizeof(label), "v26 %s: packed index", name);
+    CHECK(zvx_write_index_ex(f, entries, 2, NULL, 0, 26) == 0,
+          label);
+    rewind(f);
+    rc = zvx_read_header_ex(f, &vi2, &ai2, &has_audio, &version);
+    snprintf(label, sizeof(label), "v26 %s: header back", name);
+    CHECK(rc == ZVX_OK && version == 26 && has_audio &&
+              ai2.channels == ai->channels &&
+              ai2.bits_per_sample == ai->bits_per_sample,
+          label);
+    zvx_container_state_init(&rs, version);
+    rc = zvx_read_frame_ex(f, &rs, &type, &frame_no, &payload,
+                           &payload_len);
+    free(payload);
+    payload = NULL;
+    rc = zvx_read_frame_ex(f, &rs, &type, &frame_no, &payload,
+                           &payload_len);
+    snprintf(label, sizeof(label), "v26 %s: frame back", name);
+    CHECK(rc == ZVX_OK && type == 'A' &&
+              rs.last_audio_coded == coded &&
+              payload_len == plen,
+          label);
+    if (rc == ZVX_OK && rs.last_audio_coded) {
+        uint8_t *out = (uint8_t *)malloc(pcm_len);
+        size_t out_len = 0;
+        rc = zvx_decode_audio_payload(payload, payload_len, &ai2,
+                                      out, pcm_len, &out_len);
+        snprintf(label, sizeof(label), "v26 %s: bit-exact", name);
+        CHECK(rc == ZVX_OK && out_len == pcm_len &&
+                  memcmp(out, pcm, pcm_len) == 0,
+              label);
+        free(out);
+    } else if (rc == ZVX_OK) {
+        snprintf(label, sizeof(label), "v26 %s: PCM bit-exact",
+                 name);
+        CHECK(payload_len == pcm_len &&
+                  memcmp(payload, pcm, pcm_len) == 0,
+              label);
+    }
+    free(payload);
+    snprintf(label, sizeof(label), "v26 %s: index coded flag",
+             name);
+    CHECK(zvx_read_index(f, &back, &nback, &chapters, &nch) == 0 &&
+              nback == 2 && back[1].coded == coded &&
+              back[1].type == 'A',
+          label);
+    free(back);
+    fclose(f);
+}
+
+static void test_v26_audio(void)
+{
+    zvx_video_info vi;
+    zvx_audio_info ai;
+    static uint8_t pcm[8192 * 3 * 3];
+    unsigned rng = 4242;
+    int i, c;
+
+    memset(&vi, 0, sizeof(vi));
+    vi.width = 64; vi.height = 48; vi.fps_num = 30; vi.fps_den = 1;
+    vi.color = ZVX_COLOR_RGB; vi.bit_depth = 8;
+    memset(&ai, 0, sizeof(ai));
+    ai.sample_rate = 44100; ai.channels = 2;
+    ai.bits_per_sample = 16;
+
+    /* Version selection: audio -> 26, video-only -> 25/3. */
+    CHECK(zvx_container_version_for_stream(&vi, &ai) == 26,
+          "v26: version_for_stream RGB+audio");
+    CHECK(zvx_container_version_for_stream(&vi, NULL) == 25,
+          "v26: version_for_stream RGB only");
+    vi.bit_depth = 10;
+    CHECK(zvx_container_version_for_stream(&vi, &ai) == 26,
+          "v26: version_for_stream HDR+audio");
+    CHECK(zvx_container_version_for_stream(&vi, NULL) == 3,
+          "v26: version_for_stream HDR only");
+    CHECK(zvx_container_version_for(&vi) == 3,
+          "v26: version_for unchanged HDR");
+    vi.bit_depth = 8;
+    {
+        FILE *f = tmpfile();
+        CHECK(f != NULL &&
+                  zvx_write_header_ex(f, &vi, &ai, 24) != ZVX_OK &&
+                  zvx_write_header_ex(f, &vi, &ai, 27) != ZVX_OK,
+              "v26: write_header_ex rejects other versions");
+        if (f != NULL)
+            fclose(f);
+    }
+
+    /* Correlated stereo: R = L + small wiggle (left/side). */
+    for (i = 0; i < 4096; i++) {
+        int32_t l = (int32_t)(9000 * ((i % 200) - 100) / 100) +
+                    (int32_t)(4000 * ((i % 57) - 28) / 28);
+        v26_put_sample(pcm, (size_t)i, 2, 2, 0, l);
+        v26_put_sample(pcm, (size_t)i, 2, 2, 1,
+                       l + (int32_t)(300 * ((i % 31) - 15) / 15));
+    }
+    v26_audio_roundtrip("corr stereo", &ai, pcm, 4096 * 4, 1);
+
+    /* Anti-phase stereo (right/side / mid-side territory). */
+    for (i = 0; i < 4096; i++) {
+        int32_t l = (int32_t)(9000 * ((i % 200) - 100) / 100);
+        v26_put_sample(pcm, (size_t)i, 2, 2, 0, l);
+        v26_put_sample(pcm, (size_t)i, 2, 2, 1, -l * 4 / 5);
+    }
+    v26_audio_roundtrip("anti stereo", &ai, pcm, 4096 * 4, 1);
+
+    /* Quiet then loud (context/partition k-cap edge). */
+    for (i = 0; i < 4096; i++) {
+        int32_t v;
+        if (i < 2048) {
+            v = (int32_t)(30 * ((i % 100) - 50) / 50);
+        } else {
+            rng = rng * 1664525u + 1013904223u;
+            v = (int32_t)(rng >> 16) - 32768;
+        }
+        v26_put_sample(pcm, (size_t)i, 2, 2, 0, v);
+        v26_put_sample(pcm, (size_t)i, 2, 2, 1, v / 2);
+    }
+    v26_audio_roundtrip("quiet-loud stereo", &ai, pcm, 4096 * 4,
+                        -1);
+
+    /* Noise never regresses; silence codes tiny. */
+    for (i = 0; i < 4096 * 4; i++) {
+        rng = rng * 1664525u + 1013904223u;
+        pcm[i] = (uint8_t)(rng >> 24);
+    }
+    v26_audio_roundtrip("noise stereo", &ai, pcm, 4096 * 4, -1);
+    memset(pcm, 0, 4096 * 4);
+    v26_audio_roundtrip("silence stereo", &ai, pcm, 4096 * 4, 1);
+
+    /* Mono, 3-channel, 24-bit, tiny frames. */
+    ai.channels = 1;
+    for (i = 0; i < 4096; i++)
+        v26_put_sample(pcm, (size_t)i, 1, 2, 0,
+                       (int32_t)(12000 * ((i % 100) - 50) / 50));
+    v26_audio_roundtrip("mono", &ai, pcm, 4096 * 2, 1);
+    ai.channels = 3;
+    for (i = 0; i < 2048; i++)
+        for (c = 0; c < 3; c++)
+            v26_put_sample(pcm, (size_t)i, 3, 2, c,
+                           (int32_t)((8000 - c * 2000) *
+                                     ((i % (90 + c * 17)) - 45) /
+                                     45));
+    v26_audio_roundtrip("3ch", &ai, pcm, 2048 * 6, 1);
+    ai.channels = 2;
+    ai.bits_per_sample = 24;
+    for (i = 0; i < 4096; i++) {
+        int32_t l = (int32_t)(2000000 * ((i % 200) - 100) / 100);
+        v26_put_sample(pcm, (size_t)i, 2, 3, 0, l);
+        v26_put_sample(pcm, (size_t)i, 2, 3, 1, l + 1000);
+    }
+    v26_audio_roundtrip("24bit stereo", &ai, pcm, 4096 * 6, 1);
+    ai.bits_per_sample = 16;
+    for (i = 0; i < 7; i++) {
+        v26_put_sample(pcm, (size_t)i, 2, 2, 0, i * 100 - 300);
+        v26_put_sample(pcm, (size_t)i, 2, 2, 1, 300 - i * 100);
+    }
+    v26_audio_roundtrip("tiny 7 samples", &ai, pcm, 7 * 4, -1);
+    v26_put_sample(pcm, 0, 2, 2, 0, -32768);
+    v26_put_sample(pcm, 0, 2, 2, 1, 32767);
+    v26_audio_roundtrip("1 sample extremes", &ai, pcm, 4, -1);
+
+    /* Corrupt payload v2 headers are rejected. */
+    {
+        static const struct {
+            uint8_t bytes[8];
+            size_t len;
+            int channels;
+            const char *name;
+        } bad[] = {
+            { { 0xa0, 4, 0, 0, 0, 0, 0, 0 }, 4, 2,
+              "entropy mode 2" },
+            { { 0x94, 4, 0, 0, 0, 0, 0, 0 }, 4, 2,
+              "context Rice with partitions" },
+            { { 0xc0, 4, 0, 0, 0, 0, 0, 0 }, 4, 2,
+              "reserved bit 6" },
+            { { 0x82, 4, 0, 0, 0, 0, 0, 0 }, 4, 1,
+              "coupling with mono" },
+            { { 0x90, 16, 0x01, 0x00, 0, 0, 0, 0 }, 4, 2,
+              "truncated context nibbles" },
+            { { 0x90, 16, 0x09, 0x00, 0x00, 0, 0, 0 }, 5, 2,
+              "k field set in context mode" },
+            { { 0x83, 4, 0, 0, 0, 0, 0, 0 }, 4, 3,
+              "coupling with 3 channels" },
+        };
+        size_t b;
+        for (b = 0; b < sizeof(bad) / sizeof(bad[0]); b++) {
+            zvx_audio_info bai;
+            uint8_t out[256];
+            size_t out_len = 0;
+            char label[128];
+            memset(&bai, 0, sizeof(bai));
+            bai.sample_rate = 44100;
+            bai.channels = (uint16_t)bad[b].channels;
+            bai.bits_per_sample = 16;
+            snprintf(label, sizeof(label),
+                     "v26 corrupt: %s rejected", bad[b].name);
+            CHECK(zvx_decode_audio_payload(
+                      bad[b].bytes, bad[b].len, &bai, out,
+                      sizeof(out), &out_len) != ZVX_OK,
+                  label);
+        }
+    }
+
+    /* HDR / alpha video + coded audio in one v26 file, real
+     * video payload round-trip (decoder version 3 payload). */
+    {
+        static const struct {
+            int depth, alpha;
+            const char *name;
+        } combos[] = {
+            { 10, 0, "HDR10" }, { 8, 1, "alpha8" },
+            { 16, 1, "HDR16+alpha" }, { 12, 0, "HDR12" },
+        };
+        size_t ci;
+        for (ci = 0; ci < sizeof(combos) / sizeof(combos[0]);
+             ci++) {
+            zvx_video_info hvi, hvi2;
+            zvx_audio_info hai, hai2;
+            zvx_encoder *enc;
+            zvx_decoder *dec;
+            zvx_container_state ws, rs;
+            zvx_index_entry entries[2];
+            zvx_index_entry *back = NULL;
+            zvx_chapter *chapters = NULL;
+            size_t nback = 0, nch = 0, out_len = 0;
+            uint16_t *planes[4] = { NULL, NULL, NULL, NULL };
+            uint16_t *dplanes[4] = { NULL, NULL, NULL, NULL };
+            uint8_t *coded_buf;
+            size_t coded_cap;
+            FILE *f;
+            int has_audio, version, rc, coded = -1, ch;
+            uint32_t plen = 0;
+            char label[128];
+            int maxv = (1 << combos[ci].depth) - 1;
+
+            memset(&hvi, 0, sizeof(hvi));
+            hvi.width = 64; hvi.height = 48;
+            hvi.fps_num = 30; hvi.fps_den = 1;
+            hvi.color = ZVX_COLOR_RGB;
+            hvi.bit_depth = (uint8_t)combos[ci].depth;
+            hvi.transfer = combos[ci].depth > 8
+                               ? ZVX_TRANSFER_PQ
+                               : ZVX_TRANSFER_SDR;
+            hvi.has_alpha = (uint8_t)combos[ci].alpha;
+            memset(&hai, 0, sizeof(hai));
+            hai.sample_rate = 48000; hai.channels = 2;
+            hai.bits_per_sample = 16;
+            for (ch = 0; ch < 4; ch++) {
+                planes[ch] = (uint16_t *)malloc(
+                    64 * 48 * sizeof(uint16_t));
+                dplanes[ch] = (uint16_t *)malloc(
+                    64 * 48 * sizeof(uint16_t));
+                for (i = 0; i < 64 * 48; i++)
+                    planes[ch][i] = (uint16_t)(
+                        (i * (ch + 3)) % (maxv + 1));
+            }
+            for (i = 0; i < 4096; i++) {
+                int32_t l =
+                    (int32_t)(9000 * ((i % 200) - 100) / 100);
+                v26_put_sample(pcm, (size_t)i, 2, 2, 0, l);
+                v26_put_sample(pcm, (size_t)i, 2, 2, 1, l + 50);
+            }
+            enc = zvx_encoder_create(&hvi, &hai);
+            coded_cap = zvx_encode_frame_max_size(&hvi);
+            coded_buf = (uint8_t *)malloc(coded_cap);
+            f = tmpfile();
+            snprintf(label, sizeof(label), "v26 %s+audio: setup",
+                     combos[ci].name);
+            CHECK(enc != NULL && coded_buf != NULL && f != NULL,
+                  label);
+            if (enc == NULL || coded_buf == NULL || f == NULL) {
+                fclose(f);
+                continue;
+            }
+            {
+                zvx_frame frame;
+                memset(&frame, 0, sizeof(frame));
+                frame.width = 64; frame.height = 48;
+                for (ch = 0; ch < 4; ch++) {
+                    frame.planes[ch] = planes[ch];
+                    frame.stride[ch] = 64;
+                }
+                rc = zvx_encode_keyframe(enc, &frame, coded_buf,
+                                         coded_cap, &out_len);
+            }
+            snprintf(label, sizeof(label),
+                     "v26 %s+audio: header+frames",
+                     combos[ci].name);
+            CHECK(rc == ZVX_OK &&
+                      zvx_write_header_ex(f, &hvi, &hai, 26) ==
+                          ZVX_OK,
+                  label);
+            zvx_container_state_init(&ws, 26);
+            entries[0].frame_no = 0;
+            entries[0].offset = (uint64_t)ftell(f);
+            entries[0].type = 'V'; entries[0].keyframe = 1;
+            entries[0].coded = 0;
+            entries[0].payload_len = (uint32_t)out_len;
+            rc = zvx_write_frame_header_ex(f, &ws, 'V', 0,
+                                           (uint32_t)out_len);
+            if (rc == ZVX_OK &&
+                fwrite(coded_buf, 1, out_len, f) != out_len)
+                rc = -1;
+            entries[1].frame_no = 0;
+            entries[1].offset = (uint64_t)ftell(f);
+            entries[1].type = 'A'; entries[1].keyframe = 0;
+            rc = zvx_write_audio_frame(f, &ws, &hai, 0, pcm,
+                                       4096 * 4, &coded, &plen);
+            entries[1].payload_len = plen;
+            entries[1].coded = (uint8_t)coded;
+            snprintf(label, sizeof(label),
+                     "v26 %s+audio: audio coded", combos[ci].name);
+            CHECK(rc == ZVX_OK && coded == 1 &&
+                      plen < 4096 * 4,
+                  label);
+            snprintf(label, sizeof(label),
+                     "v26 %s+audio: packed index",
+                     combos[ci].name);
+            CHECK(zvx_write_index_ex(f, entries, 2, NULL, 0,
+                                     26) == 0,
+                  label);
+            rewind(f);
+            rc = zvx_read_header_ex(f, &hvi2, &hai2, &has_audio,
+                                    &version);
+            snprintf(label, sizeof(label),
+                     "v26 %s+audio: header back", combos[ci].name);
+            CHECK(rc == ZVX_OK && version == 26 && has_audio &&
+                      hvi2.bit_depth == hvi.bit_depth &&
+                      hvi2.has_alpha == hvi.has_alpha &&
+                      hvi2.transfer == hvi.transfer,
+                  label);
+            zvx_container_state_init(&rs, version);
+            dec = zvx_decoder_create();
+            zvx_decoder_set_container_version(dec, 3);
+            {
+                uint8_t type, *payload = NULL;
+                uint32_t frame_no;
+                size_t payload_len = 0;
+                zvx_frame dframe;
+                rc = zvx_read_frame_ex(f, &rs, &type, &frame_no,
+                                       &payload, &payload_len);
+                memset(&dframe, 0, sizeof(dframe));
+                dframe.width = 64; dframe.height = 48;
+                for (ch = 0; ch < 4; ch++) {
+                    dframe.planes[ch] = dplanes[ch];
+                    dframe.stride[ch] = 64;
+                }
+                if (rc == ZVX_OK)
+                    rc = zvx_decode_frame(dec, payload,
+                                          payload_len, &dframe);
+                snprintf(label, sizeof(label),
+                         "v26 %s+audio: video bit-exact",
+                         combos[ci].name);
+                {
+                    int same = rc == ZVX_OK;
+                    int nch2 = combos[ci].alpha ? 4 : 3;
+                    for (ch = 0; ch < nch2 && same; ch++)
+                        if (memcmp(planes[ch], dplanes[ch],
+                                   64 * 48 * sizeof(uint16_t)) != 0)
+                            same = 0;
+                    CHECK(same, label);
+                }
+                free(payload);
+                payload = NULL;
+                rc = zvx_read_frame_ex(f, &rs, &type, &frame_no,
+                                       &payload, &payload_len);
+                snprintf(label, sizeof(label),
+                         "v26 %s+audio: audio bit-exact",
+                         combos[ci].name);
+                {
+                    static uint8_t out[4096 * 4];
+                    size_t out_len2 = 0;
+                    int ok = rc == ZVX_OK && type == 'A' &&
+                             rs.last_audio_coded == 1 &&
+                             zvx_decode_audio_payload(
+                                 payload, payload_len, &hai2, out,
+                                 sizeof(out), &out_len2) == ZVX_OK &&
+                             out_len2 == 4096 * 4 &&
+                             memcmp(out, pcm, 4096 * 4) == 0;
+                    CHECK(ok, label);
+                }
+                free(payload);
+            }
+            snprintf(label, sizeof(label),
+                     "v26 %s+audio: index back", combos[ci].name);
+            CHECK(zvx_read_index(f, &back, &nback, &chapters,
+                                 &nch) == 0 &&
+                      nback == 2 && back[1].coded == 1,
+                  label);
+            free(back);
+            zvx_decoder_destroy(dec);
+            zvx_encoder_destroy(enc);
+            free(coded_buf);
+            for (ch = 0; ch < 4; ch++) {
+                free(planes[ch]);
+                free(dplanes[ch]);
+            }
+            fclose(f);
+        }
+    }
+}
+
 int main(void)
 {
     const uint8_t good[4] = { 'Z', 'V', 'X', '1' };
@@ -8395,6 +8869,7 @@ int main(void)
     test_container_v23();
     test_container_v24();
     test_coded_audio();
+    test_v26_audio();
     test_hdr_sequence(10, 0);
     test_hdr_sequence(12, 0);
     test_hdr_sequence(16, 0);

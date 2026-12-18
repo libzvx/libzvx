@@ -11,7 +11,7 @@ decodes faster.
 
 | | |
 |---|---|
-| **Version** | v0.48 (container v25) |
+| **Version** | v0.49 (container v26 with audio; v25/v3 video-only) |
 | **Extension / magic** | `.zvx` / `ZVX1` |
 | **Implementation** | C11, no dependencies |
 | **License** | MIT |
@@ -91,7 +91,7 @@ shot on 65 mm film). Full method and numbers in
 
 | Clip | ZVX | FFV1 | x264rgb lossless | ZVX enc / dec | FFV1 enc / dec |
 |------|-----|------|------------------|---------------|----------------|
-| footage 1280×720×30 | **30.01%** | 35.23% | 56.59% | 8.90 / 3.40 | 2.07 / 2.18 |
+| footage 1280×720×30 | **30.01%** | 35.23% | 56.59% | 8.84 / 3.41 | 2.12 / 2.17 |
 | pan 1280×720×30 | **0.03%** | 7.60% | 4.57% | 2.17 / 0.93 | — |
 | ball 320×240×60 | **0.22%** | 15.13% | 1.04% | 1.16 / 0.23 | — |
 | noise 320×240×30 | **100.01%** | 110.96% | 100.29% | 2.51 / 0.04 | — |
@@ -255,6 +255,39 @@ ERR_BUFFER. Intra residuals are now wrapped modulo the
 alphabet size and unwrapped on decode (a no-op for every
 previously valid pixel, so bench output is unchanged);
 a correlated-noise regression test covers it.
+v0.49 is a coded-audio size release plus a faster audio
+decoder (container v26, written
+only for streams with audio; video-only files stay
+byte-identical v25/v3 and bench video sizes are unchanged —
+ball re-encodes byte-identical at 30,699 bytes). Audio
+payload v2 exact-costs two more stereo coupling modes
+(left/side and right/side, next to mid/side) and a
+context-Rice entropy mode (Rice parameter chosen by the
+previous residual's magnitude class, 4 exact-costed ks per
+channel) against the v0.48 form and PCM, so no frame
+regresses. Container v26 also brings the packed v24
+framing and coded audio to HDR/alpha streams (their video
+payload stays the v3 codec; before, they were container v3
+with PCM audio). Measured 44.1 kHz stereo 16-bit, 1 s,
+file bytes vs v0.48: music-like (correlated stereo)
+48,646 -> 39,006 (-19.8%), transient/bursts 61,538 ->
+31,458 (-48.9%, context Rice adapts where fixed partitions
+cannot), correlated probe 24,024 -> 22,654 (-5.7%),
+speech-like 20,573 -> 20,286 (-1.4%); sine, quiet, silence,
+noise and DC unchanged (exact choice keeps the old form).
+At the zvxenc 4096-sample frame size: music-like -4.3%,
+transient -4.0%, speech-like -1.2%, nothing regresses.
+Scouted and rejected on measurement: adaptive-k Rice,
+FLAC-style escape Rice, and a wider LPC order/shift grid
+(all ~0 or worse). Disclosed cost: stereo audio encode
+exact-costs 4 coupling modes instead of 2 (up to ~2x the
+v0.48 audio encode time, still tens of ms per second of
+audio). Audio decode is also faster: a 64-bit MSB-first bit
+accumulator with clz-based unary-run decoding replaces the
+bit-at-a-time reader (output identical; interleaved A/B,
+10 s 44.1 kHz stereo: decode 1.18-2.5x faster across
+sine/speech/music/noise/quiet-loud, 16- and 24-bit).
+v1-v25 files still decode bit-exact.
 v0.48 is a speed-recovery release over v0.47 with
 byte-identical output (container stays v25). The big win
 is audio encode: v0.47 re-ran the whole LPC analysis
@@ -556,9 +589,12 @@ ideas that were measured and rejected, is in [SPEC.md](SPEC.md).
 
 ZVX is developed in small, measured, incremental releases
 (v0.2, v0.3, …), each one benchmarked against FFV1 and lossless
-x264rgb before it ships. Current state: **v0.48** — smaller than
+x264rgb before it ships. Current state: **v0.49** — smaller than
 FFV1 on real footage (0.85×), still slower; closing the speed
-gap is the active work. (v0.48 is a speed-recovery
+gap is the active work. (v0.49, container v26 with audio,
+adds left/side + right/side coupling and context Rice to
+coded audio and brings packed framing + coded audio to
+HDR/alpha; video sizes unchanged. v0.48 is a speed-recovery
 release over v0.47 with byte-identical output, container
 v25: audio encode 6-19x faster (cached LPC analysis +
 histogram Rice costing), AVX-512 present-row scans
@@ -612,9 +648,8 @@ slower on footage as measured above. v0.30 stored the pooled
 frequency tables as packed bitstreams; v0.29 reallocated the
 new entropy mode's contexts to neighbour-residual features;
 v0.28 added the Ylift colour transform.)
-Known limitations: coded audio is 8-bit-RGB container v25
-only (HDR/alpha files keep PCM audio), and playback is via
-the command-line tools (no player/ffmpeg integration yet).
+Known limitations: playback is via the command-line tools
+(no player/ffmpeg integration yet).
 
 ## Repository layout
 

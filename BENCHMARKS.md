@@ -38,33 +38,69 @@ bit-exact (sha256 of the decoded raw matches the source).
 
 | Codec | File size | % of raw | vs FFV1 | Encode | Decode |
 |-------|----------:|---------:|--------:|-------:|-------:|
-| ZVX | 30.0 KiB | 0.22% | 0.01x | 1.16 s | 0.23 s |
-| FFV1 | 1.99 MiB | 15.13% | — | 0.29 s | 0.31 s |
-| x264rgb lossless | 140.4 KiB | 1.04% | 0.07x | 0.13 s | 0.14 s |
+| ZVX | 30.0 KiB | 0.22% | 0.01x | 1.20 s | 0.21 s |
+| FFV1 | 1.99 MiB | 15.13% | — | 0.30 s | 0.32 s |
+| x264rgb lossless | 140.4 KiB | 1.04% | 0.07x | 0.14 s | 0.13 s |
 
 ## pan — 1280x720x30 (raw 79.10 MiB)
 
 | Codec | File size | % of raw | vs FFV1 | Encode | Decode |
 |-------|----------:|---------:|--------:|-------:|-------:|
-| ZVX | 22.0 KiB | 0.03% | 0.00x | 2.17 s | 0.93 s |
-| FFV1 | 6.01 MiB | 7.60% | — | 1.06 s | 0.87 s |
-| x264rgb lossless | 3.62 MiB | 4.57% | 0.60x | 1.67 s | 0.84 s |
+| ZVX | 22.0 KiB | 0.03% | 0.00x | 2.30 s | 0.89 s |
+| FFV1 | 6.01 MiB | 7.60% | — | 0.91 s | 0.86 s |
+| x264rgb lossless | 3.62 MiB | 4.57% | 0.60x | 1.61 s | 0.83 s |
 
 ## noise — 320x240x30 (raw 6.59 MiB)
 
 | Codec | File size | % of raw | vs FFV1 | Encode | Decode |
 |-------|----------:|---------:|--------:|-------:|-------:|
 | ZVX | 6.59 MiB | 100.01% | 0.90x | 2.51 s | 0.04 s |
-| FFV1 | 7.31 MiB | 110.96% | — | 0.29 s | 0.29 s |
+| FFV1 | 7.31 MiB | 110.96% | — | 0.30 s | 0.30 s |
 | x264rgb lossless | 6.61 MiB | 100.29% | 0.90x | 0.27 s | 0.09 s |
 
 ## footage — 1280x720x30 (raw 79.10 MiB)
 
 | Codec | File size | % of raw | vs FFV1 | Encode | Decode |
 |-------|----------:|---------:|--------:|-------:|-------:|
-| ZVX | 23.74 MiB | 30.01% | 0.85x | 8.90 s | 3.40 s |
-| FFV1 | 27.87 MiB | 35.23% | — | 2.07 s | 2.18 s |
-| x264rgb lossless | 44.76 MiB | 56.59% | 1.61x | 10.65 s | 6.74 s |
+| ZVX | 23.74 MiB | 30.01% | 0.85x | 8.84 s | 3.41 s |
+| FFV1 | 27.87 MiB | 35.23% | — | 2.12 s | 2.17 s |
+| x264rgb lossless | 44.76 MiB | 56.59% | 1.61x | 10.90 s | 6.65 s |
+
+## Audio (v0.49, container v26)
+
+Deterministic synthetic signals, 44.1 kHz stereo 16-bit, 1 s
+(PCM 176,400 bytes), file bytes including header, decode
+verified bit-exact. v0.48 is container v25 payload v1; v0.49
+exact-costs left/side + right/side coupling and context Rice
+against that form and PCM, so nothing regresses. Music-like,
+speech-like and transient signals here have correlated stereo
+(R = 0.85-0.92 x L), which is what left/side coupling exploits;
+the transient win is context Rice adapting to bursts.
+
+| Signal | v0.48 | v0.49 | change | v0.49 at 4096-sample frames |
+|--------|------:|------:|-------:|----------------------------:|
+| sine | 22,383 | 22,383 | 0 | 24,405 |
+| speech-like | 20,573 | 20,286 | -1.4% | 17,576 |
+| music-like | 48,646 | 39,006 | -19.8% | 37,940 |
+| quiet | 20,352 | 20,352 | 0 | 20,432 |
+| silence | 31 | 31 | 0 | 180 |
+| noise | 176,418 | 176,418 | 0 (PCM fallback) | 176,448 |
+| transient | 61,538 | 31,458 | -48.9% | 26,003 |
+| correlated | 24,024 | 22,654 | -5.7% | 24,475 |
+| anti-phase | 22,662 | 22,662 | 0 | 24,611 |
+
+Audio decode speed (v0.49): 64-bit bit accumulator +
+clz unary runs replace the bit-at-a-time reader;
+interleaved A/B best-of-20 CPU, 10 s 44.1 kHz stereo:
+sine16 13.7 -> 9.4 ms, speech16 49.4 -> 36.5, music16
+41.0 -> 29.4, noise16 21.6 -> 8.7, noise24 44.0 -> 25.4,
+quiet/loud16 9.8 -> 7.8 (1.18-2.5x faster, output
+identical).
+
+Video bench sizes are unchanged in v0.49 (video-only files
+stay container v25/v3, byte-identical; ball re-encodes
+byte-identical at 30,699 bytes, pan spot-check identical).
+
 
 ## Encode speed (multithreaded, v0.6)
 

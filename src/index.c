@@ -1,5 +1,5 @@
 /* index.c - seek index + chapters for ZVX files (v0.4; compact
- * index for container v23, packed index/footer for v24).
+ * index for container v23, packed index/footer for v24-v26).
  *
  * The writer appends metadata (only when chapters exist), the
  * index and a footer after the last frame: the 16-byte
@@ -174,7 +174,7 @@ static int peek_header(FILE *f, uint64_t *header_end)
         return -1;
     if (got < 6 || memcmp(hdr, "ZVX1", 4) != 0)
         return -1;
-    if (hdr[4] != 24 && hdr[4] != 25) {
+    if (hdr[4] < 24 || hdr[4] > 26) {
         if (header_end != NULL)
             *header_end = 32 + ((hdr[5] & 0x01u) != 0 ? 8 : 0);
         return hdr[4];
@@ -336,7 +336,7 @@ static int compact_representable(const zvx_index_entry *entries,
     uint64_t prev_offset = 0, prev_end = 0;
     size_t i;
 
-    if ((version == 24 || version == 25) && count == 0)
+    if (version >= 24 && count == 0)
         return frames_end == header_end;
     for (i = 0; i < count; i++) {
         const zvx_index_entry *e = &entries[i];
@@ -348,12 +348,12 @@ static int compact_representable(const zvx_index_entry *entries,
         if (e->payload_len > ZVX_INDEX_MAX_PAYLOAD)
             return 0;
         is_audio = e->type == 'A';
-        if (e->coded && (version != 25 || !is_audio ||
+        if (e->coded && (version < 25 || !is_audio ||
                          e->frame_no >= 0x80000000u))
             return 0;
         explicit_no = e->coded ||
                       e->frame_no != next_no[is_audio];
-        if (version == 24 || version == 25) {
+        if (version >= 24) {
             uint32_t tag = (is_audio ? 1u : 0u) |
                            (explicit_no ? 2u : 0u);
             hdr_len = uvarint_len(((uint64_t)e->payload_len << 2) |
@@ -373,7 +373,7 @@ static int compact_representable(const zvx_index_entry *entries,
         if (e->offset < header_end || end > frames_end ||
             end < e->offset)
             return 0;
-        if (version == 24 || version == 25) {
+        if (version >= 24) {
             if (i == 0 ? e->offset != header_end
                        : e->offset != prev_end)
                 return 0;
@@ -386,7 +386,7 @@ static int compact_representable(const zvx_index_entry *entries,
         prev_offset = e->offset;
         prev_end = end;
     }
-    if ((version == 24 || version == 25) && prev_end != frames_end)
+    if (version >= 24 && prev_end != frames_end)
         return 0;
     return 1;
 }
@@ -401,8 +401,7 @@ int zvx_write_index_ex(FILE *f, const zvx_index_entry *entries,
     uint64_t prev_offset = 0;
     size_t i;
 
-    if (container_version != 23 && container_version != 24 &&
-        container_version != 25)
+    if (container_version < 23 || container_version > 26)
         return zvx_write_index(f, entries, count, chapters, nchapters);
     if (!write_args_valid(f, entries, count, chapters, nchapters))
         return -1;
@@ -420,7 +419,7 @@ int zvx_write_index_ex(FILE *f, const zvx_index_entry *entries,
         if (peeked != -1 && peeked != container_version)
             return -1; /* compact index needs a matching header */
         if (peeked == -1) {
-            if (container_version == 24 || container_version == 25)
+            if (container_version >= 24)
                 return zvx_write_index(f, entries, count, chapters,
                                        nchapters) == 0
                            ? 1
@@ -460,7 +459,7 @@ int zvx_write_index_ex(FILE *f, const zvx_index_entry *entries,
                           : e->offset - header_end)
                    : e->offset - prev_offset;
 
-        if (container_version == 24 || container_version == 25) {
+        if (container_version >= 24) {
             if (write_uvarint(f, (delta << 3) | flags) != 0)
                 return -1;
         } else {
@@ -564,18 +563,18 @@ static int read_footer(FILE *f, footer_info *ft)
                     (uint64_t)ft->index_offset + 4 +
                             (uint64_t)ft->index_count * 20 ==
                         (uint64_t)(size - 16);
-        if ((ft->version != 24 && ft->version != 25) || exact) {
+        if (ft->version < 24 || ft->version > 26 || exact) {
             ft->form = 1;
             return 0;
         }
         /* v24 with a non-exact ZVXI: try the packed footer;
          * if that fails too, the magic makes it corrupt. */
     } else if (have_magic && magic_compact &&
-               ft->version != 24 && ft->version != 25) {
+               (ft->version < 24 || ft->version > 26)) {
         ft->form = 2;
         return 0;
     }
-    if ((ft->version == 24 || ft->version == 25) && size >= 3) {
+    if (ft->version >= 24 && ft->version <= 26 && size >= 3) {
         uint8_t tail[11];
         unsigned tail_len;
         size_t pos;
@@ -674,7 +673,7 @@ static int check_compact_frame_header(FILE *f, uint64_t offset,
         return -1;
     if (fseek(f, (long)offset, SEEK_SET) != 0)
         return -1;
-    if (version == 24 || version == 25) {
+    if (version >= 24) {
         uint32_t packed;
         int explicit_no;
         if (read_uvarint32_file(f, &packed) != 0)
@@ -688,7 +687,7 @@ static int check_compact_frame_header(FILE *f, uint64_t offset,
             int hdr_coded;
             if (read_uvarint32_file(f, &hdr_no) != 0)
                 return -1;
-            hdr_coded = version == 25 && type == 'A' &&
+            hdr_coded = version >= 25 && type == 'A' &&
                         (hdr_no & 0x80000000u) != 0;
             if (hdr_no != (frame_no |
                            (hdr_coded ? 0x80000000u : 0u)))
@@ -1058,12 +1057,11 @@ int zvx_read_index(FILE *f, zvx_index_entry **entries_out,
                 goto fail;
             if (read_u16le(buf + 18) > 1 ||
                 (entries[i].coded &&
-                 (container_version != 25 ||
+                 (container_version < 25 ||
                   entries[i].type != 'A')))
                 goto fail;
-            if (container_version == 23 ||
-                container_version == 24 ||
-                container_version == 25) {
+            if (container_version >= 23 &&
+                container_version <= 26) {
                 /* Legacy index in a v23/v24 file (fallback
                  * form): the frame header is compact/packed,
                  * so cross-check it instead of assuming
