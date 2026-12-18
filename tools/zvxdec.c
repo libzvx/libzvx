@@ -166,10 +166,10 @@ int main(int argc, char **argv)
 
     dec = zvx_decoder_create();
     if (dec != NULL)
-        /* v26 HDR/alpha payloads are the v3 codec; v26
+        /* v26/v27 HDR/alpha payloads are the v3 codec; their
          * 8-bit RGB payloads are the v23 codec. */
         zvx_decoder_set_container_version(
-            dec, version == 26 &&
+            dec, version >= 26 &&
                          (vi.bit_depth > 8 || vi.has_alpha)
                      ? 3
                      : version);

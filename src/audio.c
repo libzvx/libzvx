@@ -830,6 +830,360 @@ static size_t encode_channel(const int32_t *x, size_t n, int depth,
     return bw.err ? 0 : bw.pos;
 }
 
+
+/* ---- Adaptive entropy mode (payload v3, entropy mode 2) ----
+ *
+ * Scouted v0.50: on the established synthetic signals the
+ * residual distribution is far from the geometric shape Rice
+ * assumes (LPC residuals are tiny and strongly nonstationary:
+ * ideal context entropy is 20-45% below the v0.49 payload on
+ * sine/speech/music/quiet/corr, and a context-adaptive model
+ * that tracks the local scale does better still). Mode 2
+ * codes each residual with a binary arithmetic coder
+ * (Witten-Neal-Cleary, 32-bit interval, 12-bit adaptive
+ * probabilities, no transmitted tables) over a
+ * flag/sign/magnitude decomposition:
+ *   zero flag, sign (nonzero only), magnitude class
+ *   (unary bitlen(|r|)-1), then the magnitude's lower bits.
+ * Every binary symbol's context includes the previous
+ * residual's magnitude class pc = min(bitlen(prev_zz), 7);
+ * the flag also sees whether the previous residual was zero,
+ * the sign sees the previous sign class, the class unary
+ * sees its position, and a lower bit sees its distance from
+ * the magnitude MSB and the bit above it. Probabilities
+ * adapt per context with a fixed learning rate; encoder and
+ * decoder adapt identically, so nothing is signalled.
+ *
+ * Channel substream: type byte (k field zero), LPC header
+ * if any, uvarint arithmetic-stream length, warmup samples
+ * bit-packed and zero-padded to a byte boundary (type 5:
+ * the single sample, length 0), then the arithmetic stream.
+ * The encoder actually encodes this mode for the best
+ * predictor candidates of every coupling and emits it only
+ * when the finished payload is strictly smaller than the
+ * best v1/v2 payload, so no frame can regress. */
+
+#define ADAPT_RATE 5
+#define ADAPT_NCTX 272
+/* Context layout:
+ *   flag:  pc*2 + prev_zero                     [0, 16)
+ *   sign:  16 + pc*3 + prev_sign_class          [16, 40)
+ *   class: 64 + pc*12 + min(pos, 11)            [64, 160)
+ *   lower: 160 + (pc*7 + min(dist, 6))*2 + hi   [160, 272) */
+static void adapt_init(uint16_t *prob)
+{
+    int i;
+    for (i = 0; i < ADAPT_NCTX; i++)
+        prob[i] = 2048;
+    for (i = 64; i < 160; i++) {
+        int pos = (i - 64) % 12;
+        prob[i] = (uint16_t)(pos == 0 ? 1536 :
+                             pos == 1 ? 1024 :
+                             pos == 2 ? 768 : 512);
+    }
+}
+
+static int bitlen64(uint64_t v)
+{
+#if defined(__GNUC__) || defined(__clang__)
+    return v ? 64 - __builtin_clzll((unsigned long long)v) : 0;
+#else
+    int b = 0;
+    while (v != 0) {
+        b++;
+        v >>= 1;
+    }
+    return b;
+#endif
+}
+
+/* One adaptive probability update; p1 in [16, 4080] so the
+ * interval split always stays strictly inside (low, high]. */
+static void adapt_update(uint16_t *prob, int ctx, int bit)
+{
+    int p = prob[ctx];
+    if (bit)
+        p += (4096 - p) >> ADAPT_RATE;
+    else
+        p -= p >> ADAPT_RATE;
+    if (p < 16)
+        p = 16;
+    if (p > 4080)
+        p = 4080;
+    prob[ctx] = (uint16_t)p;
+}
+
+typedef struct {
+    uint32_t low, high;
+    uint64_t pending;
+    uint8_t *out;
+    size_t cap, pos;
+    uint32_t acc; /* bits accumulated MSB-first */
+    int nbits;
+    int err;
+} arith_enc;
+
+static void ae_emit(arith_enc *ae, int bit)
+{
+    ae->acc = (ae->acc << 1) | (uint32_t)bit;
+    if (++ae->nbits == 8) {
+        if (ae->pos >= ae->cap) {
+            ae->err = 1;
+            return;
+        }
+        ae->out[ae->pos++] = (uint8_t)ae->acc;
+        ae->acc = 0;
+        ae->nbits = 0;
+    }
+}
+
+static void ae_emit_pending(arith_enc *ae, int bit)
+{
+    uint64_t i;
+    ae_emit(ae, bit);
+    for (i = 0; i < ae->pending; i++)
+        ae_emit(ae, bit ^ 1);
+    ae->pending = 0;
+}
+
+static void ae_bit(arith_enc *ae, uint16_t *prob, int ctx, int bit)
+{
+    uint64_t range = (uint64_t)ae->high - ae->low + 1;
+    uint32_t split = ae->low +
+        (uint32_t)((range * (uint64_t)(4096 - prob[ctx])) >> 12);
+    if (bit == 0)
+        ae->high = split - 1;
+    else
+        ae->low = split;
+    adapt_update(prob, ctx, bit);
+    for (;;) {
+        if (ae->high < 0x80000000u) {
+            ae_emit_pending(ae, 0);
+        } else if (ae->low >= 0x80000000u) {
+            ae_emit_pending(ae, 1);
+            ae->low -= 0x80000000u;
+            ae->high -= 0x80000000u;
+        } else if (ae->low >= 0x40000000u &&
+                   ae->high < 0xc0000000u) {
+            ae->pending++;
+            ae->low -= 0x40000000u;
+            ae->high -= 0x40000000u;
+        } else {
+            break;
+        }
+        ae->low <<= 1;
+        ae->high = (ae->high << 1) | 1u;
+    }
+}
+
+static size_t ae_finish(arith_enc *ae)
+{
+    ae->pending++;
+    if (ae->low < 0x40000000u)
+        ae_emit_pending(ae, 0);
+    else
+        ae_emit_pending(ae, 1);
+    if (ae->nbits > 0) {
+        if (ae->pos >= ae->cap) {
+            ae->err = 1;
+            return 0;
+        }
+        ae->out[ae->pos++] =
+            (uint8_t)(ae->acc << (8 - ae->nbits));
+        ae->acc = 0;
+        ae->nbits = 0;
+    }
+    return ae->err ? 0 : ae->pos;
+}
+
+typedef struct {
+    const uint8_t *data;
+    size_t len;      /* arithmetic stream length */
+    size_t bitpos;   /* next bit to read (may exceed len*8) */
+    uint32_t low, high, value;
+} arith_dec;
+
+static int ad_next_bit(arith_dec *ad)
+{
+    size_t bp = ad->bitpos++;
+    if (bp >= ad->len * 8)
+        return 0; /* zero padding past the end */
+    return (ad->data[bp >> 3] >> (7 - (bp & 7u))) & 1u;
+}
+
+static void ad_init(arith_dec *ad, const uint8_t *data, size_t len)
+{
+    int i;
+    ad->data = data;
+    ad->len = len;
+    ad->bitpos = 0;
+    ad->low = 0;
+    ad->high = 0xffffffffu;
+    ad->value = 0;
+    for (i = 0; i < 32; i++)
+        ad->value = (ad->value << 1) | (uint32_t)ad_next_bit(ad);
+}
+
+static int ad_bit(arith_dec *ad, uint16_t *prob, int ctx)
+{
+    uint64_t range = (uint64_t)ad->high - ad->low + 1;
+    uint32_t split = ad->low +
+        (uint32_t)((range * (uint64_t)(4096 - prob[ctx])) >> 12);
+    int bit;
+    if (ad->value < split) {
+        bit = 0;
+        ad->high = split - 1;
+    } else {
+        bit = 1;
+        ad->low = split;
+    }
+    adapt_update(prob, ctx, bit);
+    for (;;) {
+        if (ad->high < 0x80000000u) {
+            /* nothing */
+        } else if (ad->low >= 0x80000000u) {
+            ad->low -= 0x80000000u;
+            ad->high -= 0x80000000u;
+            ad->value -= 0x80000000u;
+        } else if (ad->low >= 0x40000000u &&
+                   ad->high < 0xc0000000u) {
+            ad->low -= 0x40000000u;
+            ad->high -= 0x40000000u;
+            ad->value -= 0x40000000u;
+        } else {
+            break;
+        }
+        ad->low <<= 1;
+        ad->high = (ad->high << 1) | 1u;
+        ad->value = (ad->value << 1) | (uint32_t)ad_next_bit(ad);
+    }
+    return bit;
+}
+
+/* Previous-residual context class and sign class. */
+static int adapt_pc(uint64_t prev_zz)
+{
+    int b = bitlen64(prev_zz);
+    return b > 7 ? 7 : b;
+}
+
+/* Encode one channel substream in entropy mode 2 using a
+ * costed predictor choice. Returns bytes written or 0. */
+static size_t encode_channel_adaptive(const int32_t *x, size_t n,
+                                      int depth,
+                                      const chan_choice *ch,
+                                      uint8_t *out, size_t cap)
+{
+    size_t pos = 0, i, rn, warm_bytes, len_pos;
+    uint16_t prob[ADAPT_NCTX];
+    arith_enc ae;
+    bit_writer bw;
+    int64_t prev_r = 0;
+    uint64_t prev_zz = 0;
+    /* Header (type byte + LPC order/shift + coefficients)
+     * must fit before anything is written: at small caps
+     * fail cleanly like the Rice paths. */
+    if (cap < 1 + (ch->type == 4 ? 1 + 2 * (size_t)ch->order
+                                 : 0))
+        return 0;
+    out[pos++] = (uint8_t)ch->type; /* k field zero */
+    if (ch->type == 4) {
+        int j;
+        out[pos++] = (uint8_t)((ch->order - 1) |
+                               ((ch->shift - 8) << 5));
+        for (j = 0; j < ch->order; j++) {
+            uint16_t u = (uint16_t)ch->coef[j];
+            out[pos++] = (uint8_t)u;
+            out[pos++] = (uint8_t)(u >> 8);
+        }
+    }
+    if (pos + 5 > cap)
+        return 0;
+    len_pos = pos;
+    pos += 5; /* uvarint length, backpatched (may shrink) */
+    bw.out = out;
+    bw.cap = cap;
+    bw.pos = pos;
+    bw.acc = 0;
+    bw.nbits = 0;
+    bw.err = 0;
+    if (ch->type == 5) {
+        bw_put(&bw, (uint32_t)x[0] & ((1u << depth) - 1u), depth);
+        bw_flush(&bw);
+        if (bw.err)
+            return 0;
+        /* length 0: single-byte uvarint, shift substream up */
+        memmove(out + len_pos + 1, out + pos, bw.pos - pos);
+        out[len_pos] = 0;
+        return bw.pos - 4;
+    }
+    for (i = 0; i < (size_t)ch->order; i++)
+        bw_put(&bw, (uint32_t)x[i] & ((1u << depth) - 1u), depth);
+    bw_flush(&bw);
+    if (bw.err)
+        return 0;
+    warm_bytes = bw.pos - pos;
+    adapt_init(prob);
+    ae.low = 0;
+    ae.high = 0xffffffffu;
+    ae.pending = 0;
+    ae.out = out;
+    ae.cap = cap;
+    ae.pos = bw.pos;
+    ae.acc = 0;
+    ae.nbits = 0;
+    ae.err = 0;
+    rn = n - (size_t)ch->order;
+    for (i = 0; i < rn; i++) {
+        size_t idx = (size_t)ch->order + i;
+        int64_t r = (int64_t)x[idx] -
+                    predict(x, idx, ch->type, ch->coef,
+                            ch->order, ch->shift);
+        int pc = adapt_pc(prev_zz);
+        if (r == 0) {
+            ae_bit(&ae, prob, pc * 2 + (prev_r == 0), 1);
+        } else {
+            uint64_t m = r > 0 ? (uint64_t)r : (uint64_t)(-r);
+            int bl = bitlen64(m), j;
+            ae_bit(&ae, prob, pc * 2 + (prev_r == 0), 0);
+            ae_bit(&ae, prob,
+                   16 + pc * 3 + (prev_r < 0 ? 0 :
+                                  prev_r == 0 ? 1 : 2),
+                   r > 0);
+            for (j = 0; j < bl - 1; j++)
+                ae_bit(&ae, prob,
+                       64 + pc * 12 + (j > 11 ? 11 : j), 1);
+            ae_bit(&ae, prob,
+                   64 + pc * 12 + (bl - 1 > 11 ? 11 : bl - 1), 0);
+            for (j = bl - 2; j >= 0; j--) {
+                int dist = bl - 2 - j;
+                int hi = (int)((m >> (j + 1)) & 1u);
+                ae_bit(&ae, prob,
+                       160 + (pc * 7 + (dist > 6 ? 6 : dist)) * 2 + hi,
+                       (int)((m >> j) & 1u));
+            }
+        }
+        if (ae.err)
+            return 0;
+        prev_r = r;
+        prev_zz = zigzag64(r);
+    }
+    if (ae_finish(&ae) == 0)
+        return 0;
+    /* Backpatch the arithmetic length as a uvarint, shifting
+     * the warmup + stream down over the 5 reserved bytes. */
+    {
+        size_t alen = ae.pos - bw.pos;
+        size_t llen = uvarint_len((uint32_t)alen);
+        size_t total = ae.pos - len_pos - 5 + llen;
+        (void)warm_bytes;
+        memmove(out + len_pos + llen, out + len_pos + 5,
+                ae.pos - (len_pos + 5));
+        write_uvarint(out + len_pos, (uint32_t)alen);
+        return len_pos + total;
+    }
+}
+
 /* Coupling modes (2 channels): 0 = independent, 1 = mid/side
  * (mid = floor((L+R)/2), side = L-R), 2 = left/side
  * (L, R-L), 3 = right/side (R, L-R). The side channel uses
@@ -862,7 +1216,7 @@ static void apply_coupling(const int32_t *chan, int32_t *work,
 
 size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                            const zvx_audio_info *ai, uint8_t *out,
-                           size_t out_cap, int allow_v2)
+                           size_t out_cap, int allow_level)
 {
     size_t frame_bytes, n, i;
     int ch_count, bps, coupling, best_coupling = 0, best_p = 0;
@@ -875,6 +1229,15 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
     audio_ws ws;
     size_t best_total = 0, pos;
     int have_best = 0;
+    int allow_v2 = allow_level >= 1;
+    /* Payload v3 adaptive trial (allow_level >= 2): the best
+     * finished adaptive payload seen so far. It is emitted
+     * only when strictly smaller than the best v1/v2
+     * payload, so the adaptive mode can never regress a
+     * frame whatever predictor the trial picks. */
+    uint8_t *adapt_best = NULL, *adapt_trial = NULL;
+    uint8_t *adapt_chan = NULL;
+    size_t adapt_total = 0;
 
     if (pcm == NULL || out == NULL || !audio_params_valid(ai))
         return 0;
@@ -895,6 +1258,20 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
     best_choices = (chan_choice *)malloc((size_t)ch_count *
                                          sizeof(chan_choice));
     memset(&ws, 0, sizeof(ws));
+    if (allow_level >= 2 && out_cap > 0) {
+        adapt_best = (uint8_t *)malloc(out_cap);
+        adapt_trial = (uint8_t *)malloc(out_cap);
+        adapt_chan = (uint8_t *)malloc(out_cap);
+        if (!adapt_best || !adapt_trial || !adapt_chan) {
+            /* Trial buffers are an optimisation: on OOM
+             * fall back to the v1/v2 payload instead of
+             * failing the whole encode. */
+            free(adapt_best);
+            free(adapt_trial);
+            free(adapt_chan);
+            adapt_best = adapt_trial = adapt_chan = NULL;
+        }
+    }
     if (!chan || !work || !costs || !best_choices)
         goto fail;
     {
@@ -909,6 +1286,7 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
     max_coupling = ch_count == 2 ? (allow_v2 ? 3 : 1) : 0;
     for (coupling = 0; coupling <= max_coupling; coupling++) {
         int p, c, combo;
+        size_t coupling_best = 0;
         if (ch_count == 2) {
             apply_coupling(chan, work, n, coupling);
         } else {
@@ -944,6 +1322,8 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                 total += ch->header_bytes +
                          (size_t)((ch->bits + 7) / 8);
             }
+            if (ok && (coupling_best == 0 || total < coupling_best))
+                coupling_best = total;
             if (ok && (!have_best || total < best_total)) {
                 have_best = 1;
                 best_total = total;
@@ -956,9 +1336,107 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                 : costs[c].best[p];
             }
         }
+        /* Skip the trial when this coupling's best v1/v2
+         * total is more than twice the overall best: the
+         * adaptive mode's largest measured gain is ~50%
+         * (transient), so it cannot win from there, and
+         * skipping saves the trial encodes on losing
+         * couplings. This only ever forgoes a possible
+         * adaptive win; the emitted payload is still the
+         * exact best of everything actually encoded. */
+        if (allow_level >= 2 && adapt_trial != NULL &&
+            have_best && coupling_best <= best_total * 2) {
+            /* Trial the adaptive mode for this coupling with
+             * each channel's best context-Rice and best
+             * partitioned-Rice predictors (deduplicated),
+             * keeping the smaller finished substream per
+             * channel. The trial is capped at the best v1/v2
+             * total so far: anything not below it can never
+             * win, and the arithmetic encoder aborts on the
+             * cap instead of coding a losing frame in full. */
+            size_t tpos = 1 + uvarint_len((uint32_t)n);
+            /* An adaptive payload at or above the PCM size
+             * is never chosen by the caller, so cap the
+             * trial there too (noise-like frames abort the
+             * trial at the PCM bound instead of coding a
+             * losing frame in full). */
+            size_t trial_cap = best_total < out_cap ? best_total
+                                                    : out_cap;
+            if (trial_cap > pcm_len)
+                trial_cap = pcm_len;
+            int ok = trial_cap > tpos;
+            if (ok) {
+                adapt_trial[0] = (uint8_t)(coupling |
+                                           (2u << 4) | 0xc0u);
+                write_uvarint(adapt_trial + 1, (uint32_t)n);
+            }
+            for (c = 0; c < ch_count && ok; c++) {
+                int depth = ai->bits_per_sample +
+                            (coupling && c == 1 ? 1 : 0);
+                const chan_choice *cand[2];
+                size_t best_w = 0;
+                int ci;
+                cand[0] = costs[c].have_ctx ? &costs[c].best_ctx
+                                            : NULL;
+                /* Noise-like coupling (best v1/v2 at or
+                 * above PCM): one trial predictor is
+                 * enough to tell whether the adaptive mode
+                 * can beat PCM at all. */
+                cand[1] = (coupling_best < pcm_len &&
+                           costs[c].have[pmax])
+                               ? &costs[c].best[pmax]
+                               : NULL;
+                for (ci = 0; ci < 2; ci++) {
+                    size_t w;
+                    if (cand[ci] == NULL)
+                        continue;
+                    if (ci == 1 && cand[0] != NULL &&
+                        cand[1]->type == cand[0]->type &&
+                        cand[1]->order == cand[0]->order &&
+                        cand[1]->shift == cand[0]->shift &&
+                        memcmp(cand[1]->coef, cand[0]->coef,
+                               sizeof(cand[0]->coef)) == 0)
+                        continue;
+                    if (tpos >= trial_cap) {
+                        ok = 0;
+                        break;
+                    }
+                    w = encode_channel_adaptive(
+                        work + (size_t)c * n, n, depth, cand[ci],
+                        adapt_chan, trial_cap - tpos);
+                    if (w != 0 && (best_w == 0 || w < best_w)) {
+                        memcpy(adapt_trial + tpos, adapt_chan, w);
+                        best_w = w;
+                    }
+                }
+                if (best_w == 0)
+                    ok = 0;
+                else
+                    tpos += best_w;
+            }
+            if (ok && tpos < trial_cap &&
+                (adapt_total == 0 || tpos < adapt_total)) {
+                memcpy(adapt_best, adapt_trial, tpos);
+                adapt_total = tpos;
+            }
+        }
     }
-    if (!have_best || best_total > out_cap)
+    if (!have_best ||
+        (best_total > out_cap && adapt_total == 0))
         goto fail;
+    if (adapt_total != 0 && adapt_total < best_total) {
+        memcpy(out, adapt_best, adapt_total);
+        free(chan);
+        free(work);
+        free(costs);
+        free(best_choices);
+        free(ws.xw);
+        free(ws.win);
+        free(adapt_best);
+        free(adapt_trial);
+        free(adapt_chan);
+        return adapt_total;
+    }
     if (ch_count == 2) {
         apply_coupling(chan, work, n, best_coupling);
     } else {
@@ -993,6 +1471,9 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
     free(best_choices);
     free(ws.xw);
     free(ws.win);
+    free(adapt_best);
+    free(adapt_trial);
+    free(adapt_chan);
     return pos;
 fail:
     free(chan);
@@ -1001,6 +1482,9 @@ fail:
     free(best_choices);
     free(ws.xw);
     free(ws.win);
+    free(adapt_best);
+    free(adapt_trial);
+    free(adapt_chan);
     return 0;
 }
 
@@ -1024,16 +1508,22 @@ static size_t parse_header(const uint8_t *data, size_t len,
         return 0;
     if (data[0] & 0x80u) {
         /* Payload v2: bits 0..1 coupling, 2..3 partition
-         * order, 4..5 entropy mode, bit 6 reserved zero. */
-        if (data[0] & 0x40u)
-            return 0;
+         * order, 4..5 entropy mode, bit 6 reserved zero.
+         * Payload v3 sets bit 6 (a v2 decoder rejects it
+         * as reserved) and requires entropy mode 2
+         * (adaptive arithmetic) with partition order 0. */
         *coupling = data[0] & 3u;
         *p = (data[0] >> 2) & 3u;
         *entropy = (data[0] >> 4) & 3u;
-        if (*entropy > 1)
-            return 0;
-        if (*entropy == 1 && *p != 0)
-            return 0; /* context Rice has no partitions */
+        if (data[0] & 0x40u) {
+            if (*entropy != 2 || *p != 0)
+                return 0;
+        } else {
+            if (*entropy > 1)
+                return 0;
+            if (*entropy == 1 && *p != 0)
+                return 0; /* context Rice: no partitions */
+        }
     } else {
         if (data[0] & 0xf8u)
             return 0;
@@ -1267,6 +1757,132 @@ int zvx_audio_decode(const uint8_t *data, size_t len,
             ctx_k[2] = data[pos + 1] >> 4;
             ctx_k[3] = data[pos + 1] & 15u;
             pos += 2;
+        }
+        if (entropy == 2) {
+            /* Adaptive arithmetic substream: uvarint stream
+             * length, warmup bits padded to a byte, then
+             * the arithmetic stream. All lengths bounded
+             * against the remaining payload; magnitude
+             * class and sample range bounded as in the
+             * Rice paths. */
+            uint32_t alen = 0;
+            int ush = 0, ucnt = 0;
+            uint16_t prob[ADAPT_NCTX];
+            arith_dec ad;
+            int64_t prev_r = 0;
+            uint64_t prev_zz = 0;
+            size_t rn;
+            if (k != 0)
+                goto done;
+            for (;;) {
+                uint8_t b;
+                if (pos >= len || ucnt == 5)
+                    goto done;
+                b = data[pos++];
+                ucnt++;
+                if (ucnt == 5 && (b & 0x7fu) > 0x0fu)
+                    goto done;
+                alen |= (uint32_t)(b & 0x7fu) << ush;
+                if ((b & 0x80u) == 0) {
+                    if (ucnt > 1 && (b & 0x7fu) == 0)
+                        goto done; /* non-canonical */
+                    break;
+                }
+                ush += 7;
+            }
+            br.data = data;
+            br.len = len;
+            br.pos = pos;
+            br.start = pos;
+            br.acc = 0;
+            br.nbits = 0;
+            if (type == 5) {
+                uint64_t v;
+                if (alen != 0)
+                    goto done;
+                if (br_get(&br, depth, &v) != 0)
+                    goto done;
+                for (i = 0; i < n; i++)
+                    x[i] = sign_extend(v, depth);
+                if (br_finish(&br, &pos) != 0)
+                    goto done;
+                continue;
+            }
+            if ((size_t)order > n)
+                goto done;
+            rn = n - (size_t)order;
+            /* A residual is at most ~70 binary symbols at
+             * <= 8 bits each (probability clamp), so a
+             * longer stream is corrupt. */
+            if (alen == 0 && rn > 0)
+                goto done;
+            if ((uint64_t)alen > (uint64_t)rn * 72u + 64u)
+                goto done;
+            for (i = 0; i < (size_t)order; i++) {
+                uint64_t v;
+                if (br_get(&br, depth, &v) != 0)
+                    goto done;
+                x[i] = sign_extend(v, depth);
+            }
+            if (br_finish(&br, &pos) != 0)
+                goto done;
+            if (len - pos < alen)
+                goto done;
+            adapt_init(prob);
+            ad_init(&ad, data + pos, alen);
+            for (i = 0; i < rn; i++) {
+                size_t idx = (size_t)order + i;
+                int pc = adapt_pc(prev_zz);
+                int64_t r;
+                if (ad_bit(&ad, prob,
+                           pc * 2 + (prev_r == 0))) {
+                    r = 0;
+                } else {
+                    int sign = ad_bit(
+                        &ad, prob,
+                        16 + pc * 3 + (prev_r < 0 ? 0 :
+                                       prev_r == 0 ? 1 : 2));
+                    int blm1 = 0, j;
+                    uint64_t m;
+                    while (ad_bit(&ad, prob,
+                                  64 + pc * 12 +
+                                      (blm1 > 11 ? 11 : blm1))) {
+                        blm1++;
+                        if (blm1 > 33)
+                            goto done;
+                    }
+                    m = 1ull << blm1;
+                    for (j = blm1 - 1; j >= 0; j--) {
+                        int dist = blm1 - 1 - j;
+                        int hi_bit = (int)((m >> (j + 1)) & 1u);
+                        int b = ad_bit(
+                            &ad, prob,
+                            160 + (pc * 7 +
+                                   (dist > 6 ? 6 : dist)) * 2 +
+                                hi_bit);
+                        if (b)
+                            m |= 1ull << j;
+                    }
+                    r = sign ? (int64_t)m : -(int64_t)m;
+                }
+                {
+                    int64_t val = predict(x, idx, type, coef,
+                                          order, shift) + r;
+                    if (val < lo || val > hi)
+                        goto done;
+                    x[idx] = (int32_t)val;
+                }
+                prev_r = r;
+                prev_zz = zigzag64(r);
+            }
+            /* The decoder reads 32 lookahead bits plus one
+             * per renormalisation shift; the encoder emits
+             * at least the shifts plus flush bits, so a
+             * valid stream satisfies this bound. */
+            if (ad.bitpos > (size_t)alen * 8 + 32)
+                goto done;
+            pos += alen;
+            continue;
         }
         br.data = data;
         br.len = len;

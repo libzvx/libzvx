@@ -8704,11 +8704,23 @@ static void tile_qent(void *arg)
         uint32_t x_ = (ST);                                        \
         uint32_t xmax_ = (ZVX_RANS_L >> 4) * f_;                   \
         uint32_t q_, r_;                                           \
-        while (ZVX_UNLIKELY(x_ >= xmax_)) {                        \
+        /* Renorm is at most two bytes: the state entering
+         * the step is < 2^31 + 2^12 (q < 2^19 after the previous
+         * step, state = q << 12 + r + cum) and xmax >=
+         * (L >> 4) = 2^19 for f >= 1, so two shifts always
+         * bring x below xmax. If-if replaces the loop, as
+         * in the decoder. Same bytes, same failure point. */ \
+        if (ZVX_UNLIKELY(x_ >= xmax_)) {                           \
             if ((POS) == (BUF))                                    \
                 return (size_t)-1;                                 \
             *--(POS) = (uint8_t)(x_ & 0xffu);                      \
             x_ >>= 8;                                              \
+            if (x_ >= xmax_) {                                     \
+                if ((POS) == (BUF))                                \
+                    return (size_t)-1;                             \
+                *--(POS) = (uint8_t)(x_ & 0xffu);                  \
+                x_ >>= 8;                                          \
+            }                                                      \
         }                                                          \
         q_ = (uint32_t)(((uint64_t)x_ * inv[f_]) >> 32);           \
         r_ = x_ - q_ * f_;                                         \
@@ -8811,6 +8823,15 @@ encode_new_fused_impl(tile_enc_job *job, size_t n,
         const uint32_t *pf_sign = pf + PFC_SIGN_OFF;
         const uint32_t *pf_tail = pf + PFC_TAIL_OFF;
     for (i = n; i-- > 0;) {
+        /* Reverse raster walk: hardware prefetchers
+         * track it poorly once the pf table loads
+         * interleave, so pull the packed/aux/feat lines
+         * 24 symbols ahead explicitly. */
+        if (i >= 24) {
+            ZVX_PREFETCH(packed + i - 24);
+            ZVX_PREFETCH(aux + i - 24);
+            ZVX_PREFETCH(feat + i - 24);
+        }
         uint32_t pk = packed[i];
         uint32_t sym = pk & 0xffffu;
         uint32_t ax = aux[i];
@@ -18950,6 +18971,15 @@ encode_new_fused_impl_avx2(tile_enc_job *job, size_t n,
         const uint32_t *pf_sign = pf + PFC_SIGN_OFF;
         const uint32_t *pf_tail = pf + PFC_TAIL_OFF;
     for (i = n; i-- > 0;) {
+        /* Reverse raster walk: hardware prefetchers
+         * track it poorly once the pf table loads
+         * interleave, so pull the packed/aux/feat lines
+         * 24 symbols ahead explicitly. */
+        if (i >= 24) {
+            ZVX_PREFETCH(packed + i - 24);
+            ZVX_PREFETCH(aux + i - 24);
+            ZVX_PREFETCH(feat + i - 24);
+        }
         uint32_t pk = packed[i];
         uint32_t sym = pk & 0xffffu;
         uint32_t ax = aux[i];

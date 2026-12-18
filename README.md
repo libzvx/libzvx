@@ -11,7 +11,7 @@ decodes faster.
 
 | | |
 |---|---|
-| **Version** | v0.49 (container v26 with audio; v25/v3 video-only) |
+| **Version** | v0.50 (container v27 with audio; v25/v3 video-only) |
 | **Extension / magic** | `.zvx` / `ZVX1` |
 | **Implementation** | C11, no dependencies |
 | **License** | MIT |
@@ -91,10 +91,10 @@ shot on 65 mm film). Full method and numbers in
 
 | Clip | ZVX | FFV1 | x264rgb lossless | ZVX enc / dec | FFV1 enc / dec |
 |------|-----|------|------------------|---------------|----------------|
-| footage 1280×720×30 | **30.01%** | 35.23% | 56.59% | 8.84 / 3.41 | 2.12 / 2.17 |
-| pan 1280×720×30 | **0.03%** | 7.60% | 4.57% | 2.17 / 0.93 | — |
-| ball 320×240×60 | **0.22%** | 15.13% | 1.04% | 1.16 / 0.23 | — |
-| noise 320×240×30 | **100.01%** | 110.96% | 100.29% | 2.51 / 0.04 | — |
+| footage 1280×720×30 | **30.01%** | 35.23% | 56.59% | 9.07 / 3.67 | 2.20 / 2.21 |
+| pan 1280×720×30 | **0.03%** | 7.60% | 4.57% | 2.33 / 0.88 | — |
+| ball 320×240×60 | **0.22%** | 15.13% | 1.04% | 1.15 / 0.21 | — |
+| noise 320×240×30 | **100.01%** | 110.96% | 100.29% | 2.53 / 0.05 | — |
 
 On real footage ZVX is **0.85× the size of FFV1** and **0.53×
 lossless x264rgb**. That was not always true: the first honest
@@ -255,6 +255,39 @@ ERR_BUFFER. Intra residuals are now wrapped modulo the
 alphabet size and unwrapped on decode (a no-op for every
 previously valid pixel, so bench output is unchanged);
 a correlated-noise regression test covers it.
+v0.50 is a coded-audio size release (container v27,
+written only for streams with audio; video-only files
+stay byte-identical v25/v3 and bench video sizes are
+unchanged). Audio payload v3 adds adaptive binary
+arithmetic residual coding (zero flag / sign / magnitude
+class / lower bits, 272 adaptive contexts, no
+transmitted tables) on top of the v0.49 predictors and
+couplings; it is actually encoded for the best
+candidates and emitted only when strictly smaller than
+the best v0.49-form payload, so no frame regresses.
+Measured 44.1 kHz stereo 16-bit, 1 s, payload bytes vs
+v0.49: speech-like 20,263 -> 12,124 (-40%), music-like
+38,983 -> 29,800 (-24%), transient 31,435 -> 15,464
+(-51%), sine -44%, quiet -39%, correlated -42%;
+silence, noise and DC unchanged. Honest caveat: these
+synthetic residuals are small and nonstationary, which
+is Rice coding's weakest case — real-audio gains will
+be smaller. At the zvxenc 4096-sample frame size the
+gains hold (speech-like 17,487 -> 12,798, music-like
+37,848 -> 30,253). Scouted and rejected on measurement:
+rANS with transmitted tables (near the entropy bound
+but well above adaptive on speech/quiet/transient —
+per-frame tables cannot track within-frame scale
+drift), finer Rice partitions and wider context Rice.
+Disclosed cost: audio encode +7-35% vs v0.49 on
+compressible signals (+49% on noise, where trials
+abort at the PCM cap; still tens of ms per second of
+audio), decode
+~5-7 ms per second of stereo. Video encode gets a
+small byte-identical speed trim (fused rANS renorm,
+prefetch; footage encode ~-1% interleaved A/B,
+small clips within layout noise). v1-v26 files still
+decode bit-exact.
 v0.49 is a coded-audio size release plus a faster audio
 decoder (container v26, written
 only for streams with audio; video-only files stay
@@ -589,12 +622,15 @@ ideas that were measured and rejected, is in [SPEC.md](SPEC.md).
 
 ZVX is developed in small, measured, incremental releases
 (v0.2, v0.3, …), each one benchmarked against FFV1 and lossless
-x264rgb before it ships. Current state: **v0.49** — smaller than
+x264rgb before it ships. Current state: **v0.50** — smaller than
 FFV1 on real footage (0.85×), still slower; closing the speed
-gap is the active work. (v0.49, container v26 with audio,
-adds left/side + right/side coupling and context Rice to
-coded audio and brings packed framing + coded audio to
-HDR/alpha; video sizes unchanged. v0.48 is a speed-recovery
+gap is the active work. (v0.50, container v27 with audio,
+adds adaptive arithmetic residual coding to coded audio;
+video sizes unchanged, encode ~-1%. v0.49, container v26
+with audio, adds left/side + right/side coupling and
+context Rice to coded audio and brings packed framing +
+coded audio to HDR/alpha; video sizes unchanged. v0.48
+is a speed-recovery
 release over v0.47 with byte-identical output, container
 v25: audio encode 6-19x faster (cached LPC analysis +
 histogram Rice costing), AVX-512 present-row scans

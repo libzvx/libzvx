@@ -1,4 +1,5 @@
-/* audio.h - lossless coded audio payload (container v25/v26).
+/* audio.h - lossless coded audio payload (container
+ * v25 payload v1, v26 payload v2, v27 payload v3).
  *
  * A coded audio frame payload replaces raw interleaved PCM
  * (16/24-bit little-endian, as in the audio descriptor) with:
@@ -12,6 +13,14 @@
  *     partition order p, bits 4..5 entropy mode (0 = Rice
  *     partitions as v1, 1 = context Rice, which requires
  *     p = 0), bit 6 reserved (zero)
+ *   u8 header, payload v3 (container v27; bit 7 and bit 6
+ *     set; a v2
+ *     decoder rejects bit 6 as reserved): bits 0..1
+ *     coupling mode as v2, bits 2..3 partition order
+ *     (must be 0), bits 4..5 entropy mode (must be 2 =
+ *     adaptive arithmetic, below). Payload v3 must only
+ *     be written into a container version that postdates
+ *     it; the caller gates it via the encode level.
  *   uvarint nsamples (samples per channel, >= 1)
  *   one byte-aligned substream per channel:
  *     u8: bits 0..2 predictor type, bits 3..7 Rice parameter
@@ -39,6 +48,41 @@
  *       residuals (unary quotient, then k remainder bits),
  *       zero-padded to a byte boundary. Type 5 stores only
  *       the first sample.
+ *     Entropy mode 2 replaces the k nibbles and Rice
+ *       bitstream with: uvarint arithmetic-stream length,
+ *       the warmup samples bit-packed as above and
+ *       zero-padded to a byte boundary (type 5: the single
+ *       sample, length 0), then a binary arithmetic stream
+ *       (Witten-Neal-Cleary, 12-bit adaptive probabilities,
+ *       no transmitted tables) coding each residual as
+ *       zero flag / sign / magnitude class (unary
+ *       bitlen(|r|)-1) / magnitude lower bits, every binary
+ *       symbol contexted on the previous residual's
+ *       magnitude class min(bitlen(prev_zz), 7) plus
+ *       symbol-specific features (previous zero/sign,
+ *       class position, lower-bit distance from the MSB
+ *       and the bit above). The k field of the type byte
+ *       is zero in this mode. Exact coder (normative):
+ *       32-bit low/high, split = low + ((range *
+ *       (4096 - p1)) >> 12), bit 0 takes [low, split),
+ *       bit 1 [split, high]; p1 is a 12-bit adaptive
+ *       probability per context, updated after each bit
+ *       by p += (4096-p)>>5 (bit 1) or p -= p>>5 (bit 0),
+ *       clamped to [16, 4080]; initial p1 = 2048 except
+ *       magnitude-class contexts (64..159), which start
+ *       at 1536/1024/768/512 by class position 0/1/2/>=3.
+ *       Contexts (pc = min(bitlen(prev_zz), 7)): zero
+ *       flag pc*2 + (prev_r == 0); sign 16 + pc*3 +
+ *       (prev_r < 0 ? 0 : prev_r == 0 ? 1 : 2), bit =
+ *       (r > 0); magnitude class 64 + pc*12 +
+ *       min(position, 11), unary ones then a zero;
+ *       lower bits 160 + (pc*7 + min(distance from the
+ *       MSB, 6))*2 + bit above. Renormalisation and
+ *       flush are the standard WNC E1/E2/E3 rules with
+ *       pending-bit counting; the stream is zero-padded
+ *       to a byte. Decoders accept trailing slack in
+ *       the stated stream length (malleability only:
+ *       the decoded samples are unaffected).
  * Coupling: mid/side mid = floor((L+R)/2), side = L-R;
  * left/side (L, R-L); right/side (R, L-R).
  *
@@ -50,7 +94,11 @@
  * PCM form including frame-header signalling, so coded
  * audio never regresses a frame. A v2-capable encode still
  * emits the v1 header when the winner is representable in
- * v1 (coupling 0/1, entropy 0). */
+ * v1 (coupling 0/1, entropy 0). At encode level 2 the
+ * adaptive mode is actually encoded for the best predictor
+ * candidates of each coupling and emitted only when the
+ * finished payload is strictly smaller than the best
+ * v1/v2 payload, so it cannot regress a frame either. */
 #ifndef ZVX_AUDIO_H
 #define ZVX_AUDIO_H
 
@@ -64,14 +112,16 @@
  * or 0 on bad parameters / allocation failure. The result may
  * be larger than pcm_len; the caller exact-chooses.
  * zvx_audio_encode emits payload v1 only (byte-identical to
- * v0.48); _ex with allow_v2 also exact-costs the v2 coupling
- * modes and context Rice. */
+ * v0.48). _ex takes an encode level: 0 = payload v1,
+ * 1 = payload v2 allowed (coupling modes, context Rice),
+ * 2 = payload v3 allowed (adaptive arithmetic). The caller
+ * must pass the level its container version supports. */
 size_t zvx_audio_encode(const uint8_t *pcm, size_t pcm_len,
                         const zvx_audio_info *ai, uint8_t *out,
                         size_t out_cap);
 size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                            const zvx_audio_info *ai, uint8_t *out,
-                           size_t out_cap, int allow_v2);
+                           size_t out_cap, int allow_level);
 
 /* PCM length a coded payload expands to, or 0 when the
  * payload header is invalid. */

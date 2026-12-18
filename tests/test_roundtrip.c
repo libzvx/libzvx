@@ -16,6 +16,7 @@
 #include "rans.h"
 #include "codec.h"
 #include "../src/index.h"
+#include "../src/audio.h"
 
 static int failures = 0;
 
@@ -8308,6 +8309,141 @@ static void v26_audio_roundtrip(const char *name,
     fclose(f);
 }
 
+
+/* Payload v3 adaptive arithmetic (encode level 2): round-trip
+ * through the internal audio API, never larger than the
+ * level-1 payload, and corrupt v3 headers rejected. The
+ * container wiring for v3 is the caller's job; here the
+ * payload itself is exercised. */
+static void test_audio_v3(void)
+{
+    zvx_audio_info ai;
+    static uint8_t pcm[16384 * 3 * 3];
+    static uint8_t out1[sizeof(pcm) + 4096];
+    static uint8_t out2[sizeof(pcm) + 4096];
+    static uint8_t dec[sizeof(pcm)];
+    unsigned rng = 777;
+    int i, c, cfg;
+    static const struct { int chans, bits, n, kind; } cfgs[] = {
+        { 2, 16, 16384, 0 }, /* smooth correlated stereo */
+        { 2, 16, 4096, 1 },  /* quiet then loud */
+        { 1, 16, 4096, 0 },  /* mono smooth */
+        { 3, 16, 4096, 0 },  /* 3-channel smooth */
+        { 2, 24, 4096, 0 },  /* 24-bit smooth */
+        { 2, 16, 4096, 2 },  /* noise: must not regress */
+        { 2, 16, 7, 0 },     /* tiny */
+        { 2, 16, 1, 3 },     /* single sample extremes */
+        { 2, 16, 4096, 4 },  /* constant */
+    };
+    memset(&ai, 0, sizeof(ai));
+    ai.sample_rate = 44100;
+    for (cfg = 0; cfg < (int)(sizeof(cfgs) / sizeof(cfgs[0]));
+         cfg++) {
+        size_t plen, w1, w2, need;
+        char name[64];
+        ai.channels = (uint16_t)cfgs[cfg].chans;
+        ai.bits_per_sample = (uint8_t)cfgs[cfg].bits;
+        plen = (size_t)cfgs[cfg].n * cfgs[cfg].chans *
+               (cfgs[cfg].bits / 8);
+        for (i = 0; i < cfgs[cfg].n; i++)
+            for (c = 0; c < cfgs[cfg].chans; c++) {
+                int32_t v;
+                int scale = cfgs[cfg].bits == 24 ? 256 : 1;
+                switch (cfgs[cfg].kind) {
+                case 0:
+                    v = (int32_t)((9000 - c * 1000) *
+                                  ((i % 200) - 100) / 100) +
+                        (int32_t)(2000 * ((i % 57) - 28) / 28);
+                    break;
+                case 1:
+                    if (i < cfgs[cfg].n / 2) {
+                        v = (int32_t)(30 * ((i % 100) - 50) / 50);
+                    } else {
+                        rng = rng * 1664525u + 1013904223u;
+                        v = (int32_t)(rng >> 16) - 32768;
+                    }
+                    break;
+                case 2:
+                    rng = rng * 1664525u + 1013904223u;
+                    v = (int32_t)(rng >> 16) - 32768;
+                    break;
+                case 3:
+                    v = c == 0 ? -32768 : 32767;
+                    break;
+                default:
+                    v = 1000 - c * 500;
+                    break;
+                }
+                v26_put_sample(pcm, (size_t)i, cfgs[cfg].chans,
+                               cfgs[cfg].bits / 8, c, v * scale);
+            }
+        w1 = zvx_audio_encode_ex(pcm, plen, &ai, out1,
+                                 sizeof(out1), 1);
+        w2 = zvx_audio_encode_ex(pcm, plen, &ai, out2,
+                                 sizeof(out2), 2);
+        snprintf(name, sizeof(name), "v3 cfg%d no-regress", cfg);
+        CHECK(w2 != 0 && (w1 == 0 || w2 <= w1), name);
+        need = zvx_audio_decoded_size(out2, w2, &ai);
+        snprintf(name, sizeof(name), "v3 cfg%d roundtrip", cfg);
+        CHECK(need == plen &&
+                  zvx_audio_decode(out2, w2, &ai, dec, need) == 0 &&
+                  memcmp(dec, pcm, plen) == 0,
+              name);
+        if (cfg == 0) {
+            /* Smooth stereo must actually pick payload v3
+             * and beat the v2 payload by a wide margin. */
+            CHECK(w2 > 0 && (out2[0] & 0xc0u) == 0xc0u &&
+                      ((out2[0] >> 4) & 3u) == 2u,
+                  "v3: adaptive header emitted");
+            CHECK(w1 > 0 && w2 < w1 * 3 / 4,
+                  "v3: adaptive beats v2 payload");
+            /* Corrupt v3 headers: entropy != 2, p != 0,
+             * entropy 2 without bit 6, truncated stream. */
+            {
+                uint8_t save = out2[0];
+                out2[0] = (uint8_t)((save & 0xcfu) | (1u << 4));
+                CHECK(zvx_audio_decode(out2, w2, &ai, dec,
+                                       plen) != 0,
+                      "v3: entropy 1 with bit6 rejected");
+                out2[0] = (uint8_t)(save | (1u << 2));
+                CHECK(zvx_audio_decode(out2, w2, &ai, dec,
+                                       plen) != 0,
+                      "v3: partition order rejected");
+                out2[0] = (uint8_t)(save & ~0x40u);
+                CHECK(zvx_audio_decode(out2, w2, &ai, dec,
+                                       plen) != 0,
+                      "v3: entropy 2 without bit6 rejected");
+                out2[0] = save;
+                CHECK(zvx_audio_decode(out2, w2 - 1, &ai, dec,
+                                       plen) != 0,
+                      "v3: truncated payload rejected");
+            }
+            /* Small out_cap sweep at level 2: fail cleanly
+             * (0) or return a payload that fits and
+             * decodes; never write past the cap. */
+            {
+                static uint8_t small[512];
+                size_t cap;
+                int ok = 1;
+                for (cap = 0; cap <= sizeof(small); cap++) {
+                    size_t w = zvx_audio_encode_ex(
+                        pcm, plen, &ai, small, cap, 2);
+                    if (w > cap)
+                        ok = 0;
+                    if (w != 0 &&
+                        (zvx_audio_decoded_size(small, w,
+                                                &ai) != plen ||
+                         zvx_audio_decode(small, w, &ai, dec,
+                                          plen) != 0 ||
+                         memcmp(dec, pcm, plen) != 0))
+                        ok = 0;
+                }
+                CHECK(ok, "v3: small-cap sweep clean");
+            }
+        }
+    }
+}
+
 static void test_v26_audio(void)
 {
     zvx_video_info vi;
@@ -8323,14 +8459,14 @@ static void test_v26_audio(void)
     ai.sample_rate = 44100; ai.channels = 2;
     ai.bits_per_sample = 16;
 
-    /* Version selection: audio -> 26, video-only -> 25/3. */
-    CHECK(zvx_container_version_for_stream(&vi, &ai) == 26,
-          "v26: version_for_stream RGB+audio");
+    /* Version selection: audio -> 27, video-only -> 25/3. */
+    CHECK(zvx_container_version_for_stream(&vi, &ai) == 27,
+          "v27: version_for_stream RGB+audio");
     CHECK(zvx_container_version_for_stream(&vi, NULL) == 25,
           "v26: version_for_stream RGB only");
     vi.bit_depth = 10;
-    CHECK(zvx_container_version_for_stream(&vi, &ai) == 26,
-          "v26: version_for_stream HDR+audio");
+    CHECK(zvx_container_version_for_stream(&vi, &ai) == 27,
+          "v27: version_for_stream HDR+audio");
     CHECK(zvx_container_version_for_stream(&vi, NULL) == 3,
           "v26: version_for_stream HDR only");
     CHECK(zvx_container_version_for(&vi) == 3,
@@ -8340,8 +8476,8 @@ static void test_v26_audio(void)
         FILE *f = tmpfile();
         CHECK(f != NULL &&
                   zvx_write_header_ex(f, &vi, &ai, 24) != ZVX_OK &&
-                  zvx_write_header_ex(f, &vi, &ai, 27) != ZVX_OK,
-              "v26: write_header_ex rejects other versions");
+                  zvx_write_header_ex(f, &vi, &ai, 28) != ZVX_OK,
+              "v27: write_header_ex rejects other versions");
         if (f != NULL)
             fclose(f);
     }
@@ -8355,6 +8491,75 @@ static void test_v26_audio(void)
                        l + (int32_t)(300 * ((i % 31) - 15) / 15));
     }
     v26_audio_roundtrip("corr stereo", &ai, pcm, 4096 * 4, 1);
+
+    /* Container v27: same stream, payload v3 exact choice --
+     * coded, never larger than PCM, header/index/read back. */
+    {
+        FILE *f = tmpfile();
+        zvx_container_state ws, rs;
+        zvx_video_info vi2;
+        zvx_audio_info ai2;
+        zvx_index_entry entries[2];
+        int coded = 0, has_audio = 0, version = 0, rc;
+        uint32_t plen = 0, frame_no = 0;
+        uint8_t type = 0, *payload = NULL;
+        size_t payload_len = 0;
+        memset(entries, 0, sizeof(entries));
+        zvx_container_state_init(&ws, 27);
+        rc = f != NULL ? zvx_write_header_ex(f, &vi, &ai, 27)
+                       : ZVX_ERR_IO;
+        entries[0].frame_no = 0;
+        entries[0].offset = f != NULL ? (uint64_t)ftell(f) : 0;
+        entries[0].type = 'V'; entries[0].keyframe = 1;
+        entries[0].payload_len = 3;
+        if (rc == ZVX_OK)
+            rc = zvx_write_frame_header_ex(f, &ws, 'V', 0, 3);
+        if (rc == ZVX_OK && fwrite("vid", 1, 3, f) != 3)
+            rc = -1;
+        entries[1].frame_no = 0;
+        entries[1].offset = f != NULL ? (uint64_t)ftell(f) : 0;
+        entries[1].type = 'A';
+        if (rc == ZVX_OK)
+            rc = zvx_write_audio_frame(f, &ws, &ai, 0, pcm,
+                                       4096 * 4, &coded, &plen);
+        CHECK(rc == ZVX_OK && coded == 1 && plen <= 4096 * 4,
+              "v27: audio coded, never regresses");
+        entries[1].payload_len = plen;
+        entries[1].coded = (uint8_t)coded;
+        CHECK(f != NULL &&
+                  zvx_write_index_ex(f, entries, 2, NULL, 0,
+                                     27) == 0,
+              "v27: packed index");
+        if (f != NULL) {
+            uint8_t *out = (uint8_t *)malloc(4096 * 4);
+            size_t out_len = 0;
+            rewind(f);
+            rc = zvx_read_header_ex(f, &vi2, &ai2, &has_audio,
+                                    &version);
+            CHECK(rc == ZVX_OK && version == 27 && has_audio,
+                  "v27: header back");
+            zvx_container_state_init(&rs, version);
+            rc = zvx_read_frame_ex(f, &rs, &type, &frame_no,
+                                   &payload, &payload_len);
+            free(payload);
+            payload = NULL;
+            rc = zvx_read_frame_ex(f, &rs, &type, &frame_no,
+                                   &payload, &payload_len);
+            CHECK(rc == ZVX_OK && type == 'A' &&
+                      rs.last_audio_coded == 1 &&
+                      payload_len == plen,
+                  "v27: frame back");
+            rc = zvx_decode_audio_payload(payload, payload_len,
+                                          &ai2, out, 4096 * 4,
+                                          &out_len);
+            CHECK(rc == ZVX_OK && out_len == 4096 * 4 &&
+                      memcmp(out, pcm, 4096 * 4) == 0,
+                  "v27: bit-exact");
+            free(out);
+            free(payload);
+            fclose(f);
+        }
+    }
 
     /* Anti-phase stereo (right/side / mid-side territory). */
     for (i = 0; i < 4096; i++) {
@@ -8870,6 +9075,7 @@ int main(void)
     test_container_v24();
     test_coded_audio();
     test_v26_audio();
+    test_audio_v3();
     test_hdr_sequence(10, 0);
     test_hdr_sequence(12, 0);
     test_hdr_sequence(16, 0);
