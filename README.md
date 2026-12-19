@@ -11,7 +11,7 @@ decodes faster.
 
 | | |
 |---|---|
-| **Version** | v0.53 (container v29 with audio; v25/v3 video-only) |
+| **Version** | v0.54 (container v29 with audio; v25/v3 video-only) |
 | **Extension / magic** | `.zvx` / `ZVX1` |
 | **Implementation** | C11, no dependencies |
 | **License** | MIT |
@@ -255,6 +255,36 @@ ERR_BUFFER. Intra residuals are now wrapped modulo the
 alphabet size and unwrapped on decode (a no-op for every
 previously valid pixel, so bench output is unchanged);
 a correlated-noise regression test covers it.
+v0.54 is an audio speed-recovery release, bitstream
+unchanged: output is byte-identical to v0.53 at every
+encode level (48,632-check differential over signals x
+channels x depths x frame sizes x levels, plus
+small-buffer and random frames), container stays v29
+with audio / v25/v3 video-only, bench video sizes
+unchanged. The v0.53 level-4 trials were already
+cache-deduplicated across couplings and mostly abort on
+the win bound, so the work went into the inner loops:
+always-inlined arithmetic-coder bit paths (the compiler
+was emitting a call per coded bit), packed adaptive
+state (probability + count in one word per context),
+merged segment/context histogram passes, AVX2/FMA LPC
+costing histograms with scalar fallback (exact integer
+sums, so identical results), a provable proxy-selection
+bound for long-LPC candidates, and four partial sums in
+the LPC predictor. Measured interleaved A/B (44.1 kHz
+stereo 16-bit, 44100- and 4096-sample frames): audio
+encode total CPU 0.745x v0.53 at level 4 and 0.760x at
+level 3 (median of 7, every signal faster), audio
+decode 0.851x (best of 21); with plain repo flags (-O3, no -march)
+level 4 is 0.793x. Level 4 therefore still costs
+roughly 1.7x level 3 -- both got faster together.
+Video: adaptive arithmetic coding of the flag/sign
+streams was quantified exactly this cycle (per-tile
+reset, seek/parallel-safe: -0.30% to -0.33% footage,
+-0.86% texture, no change on pan/ball/demo/noise which
+use old-mode/raw) but estimated decode +10-30% CPU and
+encode +4-8% for that gain, so it was not shipped --
+the video codec is unchanged.
 v0.53 is a coded-audio size release (container v29,
 written only for streams with audio; video-only files
 stay byte-identical v25/v3 and bench video sizes are
@@ -712,9 +742,12 @@ ideas that were measured and rejected, is in [SPEC.md](SPEC.md).
 
 ZVX is developed in small, measured, incremental releases
 (v0.2, v0.3, …), each one benchmarked against FFV1 and lossless
-x264rgb before it ships. Current state: **v0.53** — smaller than
+x264rgb before it ships. Current state: **v0.54** — smaller than
 FFV1 on real footage (0.85×), still slower; closing the speed
-gap is the active work. (v0.53, container v29 with audio,
+gap is the active work. (v0.54 is an audio speed-recovery
+release, byte-identical output to v0.53, container v29
+with audio: audio encode ~25% faster at levels 3/4,
+decode ~15% faster; video unchanged. v0.53, container v29 with audio,
 adds payload v5 to coded audio; video unchanged.
 v0.52 is an audio-encode
 speed-recovery release, byte-identical output to v0.51,

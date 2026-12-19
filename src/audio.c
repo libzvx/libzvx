@@ -7,6 +7,18 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#if (defined(__x86_64__) || defined(__i386__)) && \
+    (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#define AUDIO_HAVE_AVX2_RT 1
+#else
+#define AUDIO_HAVE_AVX2_RT 0
+#endif
+#if defined(__GNUC__) || defined(__clang__)
+#define AUDIO_ALWAYS_INLINE inline __attribute__((always_inline))
+#else
+#define AUDIO_ALWAYS_INLINE inline
+#endif
 
 #define AUDIO_MAX_NSAMPLES (64u * 1024u * 1024u)
 #define AUDIO_LPC_SHIFT 12
@@ -21,7 +33,7 @@ static int audio_params_valid(const zvx_audio_info *ai)
            (ai->bits_per_sample == 16 || ai->bits_per_sample == 24);
 }
 
-static int32_t load_sample(const uint8_t *p, int bps)
+static AUDIO_ALWAYS_INLINE int32_t load_sample(const uint8_t *p, int bps)
 {
     if (bps == 16) {
         int32_t v = (int32_t)((uint32_t)p[0] | ((uint32_t)p[1] << 8));
@@ -34,7 +46,7 @@ static int32_t load_sample(const uint8_t *p, int bps)
     }
 }
 
-static void store_sample(uint8_t *p, int bps, int32_t v)
+static AUDIO_ALWAYS_INLINE void store_sample(uint8_t *p, int bps, int32_t v)
 {
     uint32_t u = (uint32_t)v;
     p[0] = (uint8_t)u;
@@ -43,7 +55,7 @@ static void store_sample(uint8_t *p, int bps, int32_t v)
         p[2] = (uint8_t)(u >> 16);
 }
 
-static uint64_t zigzag64(int64_t v)
+static AUDIO_ALWAYS_INLINE uint64_t zigzag64(int64_t v)
 {
     return v >= 0 ? (uint64_t)v * 2u : (uint64_t)(-(v + 1)) * 2u + 1u;
 }
@@ -54,13 +66,13 @@ static int64_t unzigzag64(uint64_t u)
 }
 
 /* floor(sum / 4096) for possibly negative sum. */
-static int64_t floor_shift(int64_t v, int shift)
+static AUDIO_ALWAYS_INLINE int64_t floor_shift(int64_t v, int shift)
 {
     return v >= 0 ? v >> shift
                   : -(((-v) + ((1ll << shift) - 1)) >> shift);
 }
 
-static int64_t predict_r(const int32_t *x, size_t i, int type,
+static AUDIO_ALWAYS_INLINE int64_t predict_r(const int32_t *x, size_t i, int type,
                          const int16_t *coef, int order, int shift,
                          int round_lpc)
 {
@@ -75,9 +87,19 @@ static int64_t predict_r(const int32_t *x, size_t i, int type,
         return 3 * (int64_t)x[i - 1] - 3 * (int64_t)x[i - 2] +
                x[i - 3];
     default: { /* LPC */
-        int64_t sum = 0;
-        int j;
-        for (j = 0; j < order; j++)
+        /* Four partial sums: integer addition is exact and
+         * associative here (|sum| < 2^45), so the result is
+         * identical; the split only breaks the add chain. */
+        int64_t s0 = 0, s1 = 0, s2 = 0, s3 = 0, sum;
+        int j = 0;
+        for (; j + 4 <= order; j += 4) {
+            s0 += (int64_t)coef[j] * x[i - 1 - (size_t)j];
+            s1 += (int64_t)coef[j + 1] * x[i - 2 - (size_t)j];
+            s2 += (int64_t)coef[j + 2] * x[i - 3 - (size_t)j];
+            s3 += (int64_t)coef[j + 3] * x[i - 4 - (size_t)j];
+        }
+        sum = (s0 + s1) + (s2 + s3);
+        for (; j < order; j++)
             sum += (int64_t)coef[j] * x[i - 1 - (size_t)j];
         if (round_lpc && shift > 0)
             sum += 1ll << (shift - 1);
@@ -151,7 +173,7 @@ typedef struct {
     int nbits; /* bit length of maxzz */
 } seg_hist;
 
-static int ctz64(uint64_t v)
+static AUDIO_ALWAYS_INLINE int ctz64(uint64_t v)
 {
 #if defined(__GNUC__) || defined(__clang__)
     return __builtin_ctzll((unsigned long long)v);
@@ -165,31 +187,47 @@ static int ctz64(uint64_t v)
 #endif
 }
 
-static void seg_hist_init(seg_hist *h, size_t n)
+static AUDIO_ALWAYS_INLINE int bitlen64(uint64_t v)
+{
+#if defined(__GNUC__) || defined(__clang__)
+    return v ? 64 - __builtin_clzll((unsigned long long)v) : 0;
+#else
+    int b = 0;
+    while (v != 0) {
+        b++;
+        v >>= 1;
+    }
+    return b;
+#endif
+}
+
+static AUDIO_ALWAYS_INLINE void seg_hist_init(seg_hist *h, size_t n)
 {
     memset(h, 0, sizeof(*h));
     h->n = n;
 }
 
-static void seg_hist_add(seg_hist *h, uint64_t v)
+/* Add zz to a segment histogram and a context histogram in
+ * one set-bit pass (the two histograms always receive the
+ * same residual). Counts are identical to two seg_hist_add
+ * calls. */
+static AUDIO_ALWAYS_INLINE void hist_add2(seg_hist *h, seg_hist *ch, uint64_t v)
 {
     if (v > h->maxzz)
         h->maxzz = v;
+    if (v > ch->maxzz)
+        ch->maxzz = v;
     while (v != 0) {
-        h->cnt[ctz64(v)]++;
+        int j = ctz64(v);
+        h->cnt[j]++;
+        ch->cnt[j]++;
         v &= v - 1;
     }
 }
 
-static void seg_hist_finish(seg_hist *h)
+static AUDIO_ALWAYS_INLINE void seg_hist_finish(seg_hist *h)
 {
-    uint64_t m = h->maxzz;
-    int b = 0;
-    while (m != 0) {
-        b++;
-        m >>= 1;
-    }
-    h->nbits = b;
+    h->nbits = bitlen64(h->maxzz);
 }
 
 /* Context Rice (payload v2, entropy mode 1): the Rice
@@ -200,7 +238,7 @@ static void seg_hist_finish(seg_hist *h)
  * as nibbles. Scouted v0.49: -3 to -4% on sine/speech/music/
  * quiet/transient vs partitioned Rice on the same residuals;
  * escape Rice and adaptive-k measured worse, rejected. */
-static int ctx_of(uint64_t prev_zz)
+static AUDIO_ALWAYS_INLINE int ctx_of(uint64_t prev_zz)
 {
 #if defined(__GNUC__) || defined(__clang__)
     int b = prev_zz ? 64 - __builtin_clzll(
@@ -215,14 +253,6 @@ static int ctx_of(uint64_t prev_zz)
 #endif
     b >>= 1;
     return b > 3 ? 3 : b;
-}
-
-static void ctx_hist_add(seg_hist ctx[4], uint64_t *prev, uint64_t zz)
-{
-    seg_hist *h = &ctx[ctx_of(*prev)];
-    seg_hist_add(h, zz);
-    h->n++;
-    *prev = zz;
 }
 
 /* Exact equivalent of scanning rice_bits() for k = 0..max_k:
@@ -304,10 +334,14 @@ static void lpc_analyze(const int32_t *x, size_t n, double *xw,
      * independent addition chains. */
     for (i = 0; i <= max_order; i++)
         r[i] = 0;
-    for (t = 0; t < n; t++) {
-        int lim = t < (size_t)max_order ? (int)t : max_order;
+    for (t = 0; t < n && t < (size_t)max_order; t++) {
         double xt = xw[t];
-        for (i = 0; i <= lim; i++)
+        for (i = 0; i <= (int)t; i++)
+            r[i] += xt * xw[t - (size_t)i];
+    }
+    for (; t < n; t++) {
+        double xt = xw[t];
+        for (i = 0; i <= max_order; i++)
             r[i] += xt * xw[t - (size_t)i];
     }
     if (r[0] == 0)
@@ -382,7 +416,7 @@ static void fixed_hist(const int32_t *x, size_t n, int type,
                        int nseg, seg_hist *seg, seg_hist ctx[4])
 {
     size_t rn = n - (size_t)type;
-    uint64_t prev = 0;
+    int prev_ctx = 0; /* ctx_of(0) */
     int s, c;
     for (c = 0; c < 4; c++)
         seg_hist_init(&ctx[c], 0);
@@ -410,8 +444,11 @@ static void fixed_hist(const int32_t *x, size_t n, int type,
                               3 * (int64_t)x[i + 1] - x[i]);
                 break;
             }
-            seg_hist_add(h, zz);
-            ctx_hist_add(ctx, &prev, zz);
+            hist_add2(h, &ctx[prev_ctx], zz);
+            ctx[prev_ctx].n++;
+            prev_ctx = bitlen64(zz) >> 1;
+            if (prev_ctx > 3)
+                prev_ctx = 3;
         }
         seg_hist_finish(h);
     }
@@ -424,7 +461,7 @@ static void fixed_hist(const int32_t *x, size_t n, int type,
  * sample loads. */
 #define LPC_HIST_BODY(NV)                                            \
     do {                                                             \
-        uint64_t prev[NV] = { 0 };                                   \
+        int prev_ctx[NV] = { 0 };                                   \
         int c;                                                       \
         for (v = 0; v < NV; v++)                                     \
             for (c = 0; c < 4; c++)                                  \
@@ -448,8 +485,11 @@ static void fixed_hist(const int32_t *x, size_t n, int type,
                     uint64_t zz =                                    \
                         zigzag64((int64_t)*xp -                      \
                                  floor_shift(sum[v], shift[v]));     \
-                    seg_hist_add(&seg[v][s], zz);                    \
-                    ctx_hist_add(ctx[v], &prev[v], zz);              \
+                    hist_add2(&seg[v][s], &ctx[v][prev_ctx[v]], zz); \
+                    ctx[v][prev_ctx[v]].n++;                         \
+                    prev_ctx[v] = bitlen64(zz) >> 1;                 \
+                    if (prev_ctx[v] > 3)                             \
+                        prev_ctx[v] = 3;                             \
                 }                                                    \
             }                                                        \
             for (v = 0; v < NV; v++)                                 \
@@ -460,6 +500,95 @@ static void fixed_hist(const int32_t *x, size_t n, int type,
                 seg_hist_finish(&ctx[v][c]);                         \
     } while (0)
 
+#if AUDIO_HAVE_AVX2_RT
+static inline int audio_cpu_avx2_fma(void)
+{
+    static _Thread_local int cached = -1;
+    if (cached < 0)
+        cached = __builtin_cpu_supports("avx2") &&
+                 __builtin_cpu_supports("fma");
+    return cached;
+}
+
+/* AVX2/FMA clone of the LPC histogram below. Prediction
+ * sums are accumulated in double over blocks of residuals:
+ * every product coef*x is an integer below 2^39 in
+ * magnitude and every partial sum an integer below 2^44,
+ * so each FMA is exact and the converted int64 sum is
+ * identical to the scalar integer sum. Residuals,
+ * histograms and context chains are then exactly the
+ * scalar ones. */
+static __attribute__((target("avx2,fma"))) void
+lpc_hist_avx2(const int32_t *x, size_t n, int order, int nv,
+              const int16_t coef[3][AUDIO_MAX_ORDER],
+              const int shift[3], int nseg, seg_hist seg[3][8],
+              seg_hist ctx[3][4])
+{
+    size_t rn = n - (size_t)order;
+    int prev_ctx[3] = { 0, 0, 0 };
+    int s, v, c;
+    for (v = 0; v < nv; v++)
+        for (c = 0; c < 4; c++)
+            seg_hist_init(&ctx[v][c], 0);
+    for (s = 0; s < nseg; s++) {
+        size_t start = seg_start(rn, s, nseg);
+        size_t end = seg_start(rn, s + 1, nseg);
+        size_t bs;
+        for (v = 0; v < nv; v++)
+            seg_hist_init(&seg[v][s], end - start);
+        for (bs = start; bs < end; bs += 256) {
+            double sums[3][256];
+            size_t be = bs + 256 < end ? bs + 256 : end;
+            size_t bn = be - bs, i;
+            int j;
+            for (v = 0; v < nv; v++) {
+                for (i = 0; i < bn; i++)
+                    sums[v][i] = 0;
+                for (j = 0; j < order; j++) {
+                    __m256d cd =
+                        _mm256_set1_pd((double)coef[v][j]);
+                    const int32_t *xp =
+                        x + (size_t)order + bs - 1 - (size_t)j;
+                    i = 0;
+                    for (; i + 4 <= bn; i += 4) {
+                        __m256d xv = _mm256_cvtepi32_pd(
+                            _mm_loadu_si128(
+                                (const __m128i *)(xp + i)));
+                        _mm256_storeu_pd(
+                            sums[v] + i,
+                            _mm256_fmadd_pd(
+                                cd, xv,
+                                _mm256_loadu_pd(sums[v] + i)));
+                    }
+                    for (; i < bn; i++)
+                        sums[v][i] +=
+                            (double)coef[v][j] * (double)xp[i];
+                }
+            }
+            for (i = 0; i < bn; i++) {
+                int64_t xv = x[(size_t)order + bs + i];
+                for (v = 0; v < nv; v++) {
+                    uint64_t zz = zigzag64(
+                        xv - floor_shift((int64_t)sums[v][i],
+                                         shift[v]));
+                    hist_add2(&seg[v][s], &ctx[v][prev_ctx[v]],
+                              zz);
+                    ctx[v][prev_ctx[v]].n++;
+                    prev_ctx[v] = bitlen64(zz) >> 1;
+                    if (prev_ctx[v] > 3)
+                        prev_ctx[v] = 3;
+                }
+            }
+        }
+        for (v = 0; v < nv; v++)
+            seg_hist_finish(&seg[v][s]);
+    }
+    for (v = 0; v < nv; v++)
+        for (c = 0; c < 4; c++)
+            seg_hist_finish(&ctx[v][c]);
+}
+#endif
+
 static void lpc_hist(const int32_t *x, size_t n, int order,
                      int nv, const int16_t coef[3][AUDIO_MAX_ORDER],
                      const int shift[3], int nseg,
@@ -467,6 +596,13 @@ static void lpc_hist(const int32_t *x, size_t n, int order,
 {
     size_t rn = n - (size_t)order;
     int s, v;
+#if AUDIO_HAVE_AVX2_RT
+    if (audio_cpu_avx2_fma()) {
+        lpc_hist_avx2(x, n, order, nv, coef, shift, nseg, seg,
+                      ctx);
+        return;
+    }
+#endif
     if (nv == 3)
         LPC_HIST_BODY(3);
     else if (nv == 2)
@@ -702,7 +838,7 @@ typedef struct {
     int err;
 } bit_writer;
 
-static void bw_put(bit_writer *bw, uint64_t v, int bits)
+static AUDIO_ALWAYS_INLINE void bw_put(bit_writer *bw, uint64_t v, int bits)
 {
     /* v must fit in bits (bits <= 32). */
     bw->acc = (bw->acc << bits) | (uint32_t)v;
@@ -719,7 +855,7 @@ static void bw_put(bit_writer *bw, uint64_t v, int bits)
     }
 }
 
-static void bw_flush(bit_writer *bw)
+static AUDIO_ALWAYS_INLINE void bw_flush(bit_writer *bw)
 {
     if (bw->nbits > 0) {
         if (bw->pos >= bw->cap) {
@@ -944,28 +1080,16 @@ static size_t encode_channel(const int32_t *x, size_t n, int depth,
 #define ADAPT_PARENT_BASE 1008
 
 typedef struct {
-    uint16_t prob[ADAPT_NCTX];
-    uint16_t cnt[ADAPT_NCTX]; /* mode 3 adaptation counts */
+    /* Packed per-context state: low 16 bits probability,
+     * high 16 bits adaptation count (capped at 255). One
+     * load/store per update instead of two arrays. */
+    uint32_t pc[ADAPT_NCTX];
     int mode;                 /* entropy mode 2, 3 or 4 */
     int64_t prev_r, prev2_r, prev3_r, prev4_r;
     uint64_t prev_zz;
 } adapt_state;
 
-static int bitlen64(uint64_t v)
-{
-#if defined(__GNUC__) || defined(__clang__)
-    return v ? 64 - __builtin_clzll((unsigned long long)v) : 0;
-#else
-    int b = 0;
-    while (v != 0) {
-        b++;
-        v >>= 1;
-    }
-    return b;
-#endif
-}
-
-static int adapt_pc(const adapt_state *st)
+static AUDIO_ALWAYS_INLINE int adapt_pc(const adapt_state *st)
 {
     int b;
     if (st->mode == 4)
@@ -1062,17 +1186,17 @@ static const int16_t adapt_parent_tab[1008] = {
     1098, 1099, 1100, 1101, 1102, 1103, 1104, 1105, 1106, 1107, 1108, 1109,
     1110, 1111, 1112, 1113, 1114, 1115, 1116, 1117, 1118, 1119, 1120, 1121,
 };
-static int adapt_parent(int ctx)
+static AUDIO_ALWAYS_INLINE int adapt_parent(int ctx)
 {
     return adapt_parent_tab[ctx];
 }
 
-static int adapt_psgn(int64_t r)
+static AUDIO_ALWAYS_INLINE int adapt_psgn(int64_t r)
 {
     return r < 0 ? 0 : r == 0 ? 1 : 2;
 }
 
-static int ctx_flag(const adapt_state *st)
+static AUDIO_ALWAYS_INLINE int ctx_flag(const adapt_state *st)
 {
     int pc = adapt_pc(st);
     if (st->mode == 2)
@@ -1082,7 +1206,7 @@ static int ctx_flag(const adapt_state *st)
            (st->prev4_r == 0);
 }
 
-static int ctx_sign(const adapt_state *st)
+static AUDIO_ALWAYS_INLINE int ctx_sign(const adapt_state *st)
 {
     int pc = adapt_pc(st);
     if (st->mode == 2)
@@ -1092,14 +1216,14 @@ static int ctx_sign(const adapt_state *st)
            adapt_psgn(st->prev3_r);
 }
 
-static int ctx_class(const adapt_state *st, int pos)
+static AUDIO_ALWAYS_INLINE int ctx_class(const adapt_state *st, int pos)
 {
     if (pos > 11)
         pos = 11;
     return (st->mode == 2 ? 64 : 352) + adapt_pc(st) * 12 + pos;
 }
 
-static int ctx_lower(const adapt_state *st, int dist, int hi,
+static AUDIO_ALWAYS_INLINE int ctx_lower(const adapt_state *st, int dist, int hi,
                      int j)
 {
     if (dist > 6)
@@ -1115,15 +1239,20 @@ static int ctx_lower(const adapt_state *st, int dist, int hi,
 
 static void adapt_init(adapt_state *st, int mode)
 {
+    /* Only the contexts the mode can reach are initialised:
+     * mode 2 uses [0,272), mode 3 [0,784), mode 4 all
+     * (including the parent bank). */
     int i, pc, pos, base = mode == 2 ? 64 : 352;
-    memset(st, 0, sizeof(*st));
+    int nctx = mode == 2 ? 272 : mode == 3 ? 784 : ADAPT_NCTX;
     st->mode = mode;
-    for (i = 0; i < ADAPT_NCTX; i++)
-        st->prob[i] = 2048;
+    st->prev_r = st->prev2_r = st->prev3_r = st->prev4_r = 0;
+    st->prev_zz = 0;
+    for (i = 0; i < nctx; i++)
+        st->pc[i] = 2048;
     for (pc = 0; pc < 8; pc++)
         for (pos = 0; pos < 12; pos++)
-            st->prob[base + pc * 12 + pos] =
-                (uint16_t)(pos == 0 ? 1536 :
+            st->pc[base + pc * 12 + pos] =
+                (uint32_t)(pos == 0 ? 1536 :
                            pos == 1 ? 1024 :
                            pos == 2 ? 768 : 512);
     if (mode == 4) {
@@ -1132,16 +1261,16 @@ static void adapt_init(adapt_state *st, int mode)
         int q, z;
         for (q = 0; q < 8; q++)
             for (z = 0; z < 16; z++)
-                st->prob[q * 16 + z] = (uint16_t)flag_init[q];
+                st->pc[q * 16 + z] = (uint32_t)flag_init[q];
         for (q = 0; q < 12; q++)
-            st->prob[ADAPT_PARENT_BASE + 32 + q] =
-                (uint16_t)(q == 0 ? 1536 :
+            st->pc[ADAPT_PARENT_BASE + 32 + q] =
+                (uint32_t)(q == 0 ? 1536 :
                            q == 1 ? 1024 :
                            q == 2 ? 768 : 512);
     }
 }
 
-static void adapt_push(adapt_state *st, int64_t r)
+static AUDIO_ALWAYS_INLINE void adapt_push(adapt_state *st, int64_t r)
 {
     st->prev4_r = st->prev3_r;
     st->prev3_r = st->prev2_r;
@@ -1156,23 +1285,19 @@ static void adapt_push(adapt_state *st, int64_t r)
  * the context is young and slower once it is well sampled
  * (counts capped at 255; only the thresholds matter). */
 static const uint8_t adapt_rate4[256];
-static void adapt_update(adapt_state *st, int ctx, int bit)
+static const uint8_t adapt_rate3[256];
+static AUDIO_ALWAYS_INLINE void adapt_update(adapt_state *st, int ctx, int bit)
 {
-    int p = st->prob[ctx];
+    uint32_t w = st->pc[ctx];
+    int p = (int)(w & 0xffffu);
     int rate = ADAPT_RATE;
+    int c = (int)(w >> 16);
     if (st->mode == 3) {
-        int c = st->cnt[ctx];
-        rate = c < 1 ? 1 : c < 3 ? 2 : c < 7 ? 3 :
-               c < 15 ? 4 : c < 63 ? 5 : 6;
-        if (c < 255)
-            st->cnt[ctx] = (uint16_t)(c + 1);
+        rate = adapt_rate3[c];
     } else if (st->mode == 4) {
-        int c = st->cnt[ctx];
         rate = adapt_rate4[c];
         if (ctx >= 448 && ctx < ADAPT_PARENT_BASE)
             rate++;
-        if (c < 255)
-            st->cnt[ctx] = (uint16_t)(c + 1);
         if (bit)
             p += ((4096 - p) >> rate) + 1;
         else
@@ -1181,13 +1306,13 @@ static void adapt_update(adapt_state *st, int ctx, int bit)
             p = 16;
         if (p > 4080)
             p = 4080;
-        st->prob[ctx] = (uint16_t)p;
+        st->pc[ctx] = (uint32_t)p |
+                      ((uint32_t)(c < 255 ? c + 1 : 255) << 16);
         if (ctx < ADAPT_PARENT_BASE) {
             int par = adapt_parent(ctx);
-            int c2 = st->cnt[par];
-            int p2 = st->prob[par];
-            if (c2 < 255)
-                st->cnt[par] = (uint16_t)(c2 + 1);
+            uint32_t w2 = st->pc[par];
+            int c2 = (int)(w2 >> 16);
+            int p2 = (int)(w2 & 0xffffu);
             if (bit)
                 p2 += (4096 - p2) >> adapt_rate4[c2];
             else
@@ -1196,7 +1321,9 @@ static void adapt_update(adapt_state *st, int ctx, int bit)
                 p2 = 16;
             if (p2 > 4080)
                 p2 = 4080;
-            st->prob[par] = (uint16_t)p2;
+            st->pc[par] = (uint32_t)p2 |
+                          ((uint32_t)(c2 < 255 ? c2 + 1 : 255)
+                           << 16);
         }
         return;
     }
@@ -1208,7 +1335,9 @@ static void adapt_update(adapt_state *st, int ctx, int bit)
         p = 16;
     if (p > 4080)
         p = 4080;
-    st->prob[ctx] = (uint16_t)p;
+    st->pc[ctx] = (uint32_t)p |
+                  ((uint32_t)(st->mode == 3 && c < 255 ? c + 1 : c)
+                   << 16);
 }
 
 typedef struct {
@@ -1223,7 +1352,7 @@ typedef struct {
     int err;
 } arith_enc;
 
-static void ae_emit(arith_enc *ae, int bit)
+static AUDIO_ALWAYS_INLINE void ae_emit(arith_enc *ae, int bit)
 {
     ae->acc = (ae->acc << 1) | (uint64_t)bit;
     if (++ae->nbits == 32) {
@@ -1240,7 +1369,7 @@ static void ae_emit(arith_enc *ae, int bit)
     }
 }
 
-static void ae_emit_pending(arith_enc *ae, int bit)
+static AUDIO_ALWAYS_INLINE void ae_emit_pending(arith_enc *ae, int bit)
 {
     uint64_t i, pend = ae->pending;
     ae->pending = 0;
@@ -1260,85 +1389,85 @@ static const uint8_t adapt_rate3[256] = { 1, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4,
  * probability update is exactly adapt_update's (fixed
  * rate 5 in mode 2, count-based rate in mode 3, same
  * clamps); the decoder keeps using adapt_update. */
-#define AE_BIT_FN(NAME, MODE)                                        \
-    static void NAME(arith_enc *ae, adapt_state *st, int ctx,        \
-                     int bit)                                        \
-    {                                                                \
-        uint64_t range = (uint64_t)ae->high - ae->low + 1;           \
-        int p = st->prob[ctx];                                       \
-        int mp = MODE == 4                                           \
-                     ? (p * 4 + st->prob[adapt_parent(ctx)]) / 5     \
-                     : p;                                            \
-        uint32_t split = ae->low +                                   \
-            (uint32_t)((range * (uint64_t)(4096 - mp)) >> 12);       \
-        if (bit == 0)                                                \
-            ae->high = split - 1;                                    \
-        else                                                         \
-            ae->low = split;                                         \
-        if (MODE == 4) {                                             \
-            int c = st->cnt[ctx];                                    \
-            int rate = adapt_rate4[c];                               \
-            if (ctx >= 448 && ctx < ADAPT_PARENT_BASE)               \
-                rate++;                                              \
-            if (c < 255)                                             \
-                st->cnt[ctx] = (uint16_t)(c + 1);                    \
-            if (bit)                                                 \
-                p += ((4096 - p) >> rate) + 1;                       \
-            else                                                     \
-                p -= (p >> rate) + 1;                                \
-        } else if (MODE == 3) {                                      \
-            int c = st->cnt[ctx];                                    \
-            int rate = adapt_rate3[c];                               \
-            if (c < 255)                                             \
-                st->cnt[ctx] = (uint16_t)(c + 1);                    \
-            if (bit)                                                 \
-                p += (4096 - p) >> rate;                             \
-            else                                                     \
-                p -= p >> rate;                                      \
-        } else if (bit) {                                            \
-            p += (4096 - p) >> ADAPT_RATE;                           \
-        } else {                                                     \
-            p -= p >> ADAPT_RATE;                                    \
-        }                                                            \
-        if (p < 16)                                                  \
-            p = 16;                                                  \
-        if (p > 4080)                                                \
-            p = 4080;                                                \
-        st->prob[ctx] = (uint16_t)p;                                 \
-        if (MODE == 4) {                                             \
-            int par = adapt_parent(ctx);                             \
-            int c2 = st->cnt[par];                                   \
-            int p2 = st->prob[par];                                  \
-            if (c2 < 255)                                            \
-                st->cnt[par] = (uint16_t)(c2 + 1);                   \
-            if (bit)                                                 \
-                p2 += (4096 - p2) >> adapt_rate4[c2];                \
-            else                                                     \
-                p2 -= p2 >> adapt_rate4[c2];                         \
-            if (p2 < 16)                                             \
-                p2 = 16;                                             \
-            if (p2 > 4080)                                           \
-                p2 = 4080;                                           \
-            st->prob[par] = (uint16_t)p2;                            \
-        }                                                            \
-        for (;;) {                                                   \
-            if (ae->high < 0x80000000u) {                            \
-                ae_emit_pending(ae, 0);                              \
-            } else if (ae->low >= 0x80000000u) {                     \
-                ae_emit_pending(ae, 1);                              \
-                ae->low -= 0x80000000u;                              \
-                ae->high -= 0x80000000u;                             \
-            } else if (ae->low >= 0x40000000u &&                     \
-                       ae->high < 0xc0000000u) {                     \
-                ae->pending++;                                       \
-                ae->low -= 0x40000000u;                              \
-                ae->high -= 0x40000000u;                             \
-            } else {                                                 \
-                break;                                               \
-            }                                                        \
-            ae->low <<= 1;                                           \
-            ae->high = (ae->high << 1) | 1u;                         \
-        }                                                            \
+#define AE_BIT_FN(NAME, MODE)                                         \
+    static AUDIO_ALWAYS_INLINE void NAME(arith_enc *ae, adapt_state *st, int ctx,         \
+                     int bit)                                         \
+    {                                                                 \
+        uint64_t range = (uint64_t)ae->high - ae->low + 1;            \
+        uint32_t w = st->pc[ctx];                                     \
+        int p = (int)(w & 0xffffu);                                   \
+        int c = (int)(w >> 16);                                       \
+        int par = MODE == 4 ? adapt_parent(ctx) : 0;                  \
+        uint32_t wp = MODE == 4 ? st->pc[par] : 0;                    \
+        int mp = MODE == 4                                            \
+                     ? (p * 4 + (int)(wp & 0xffffu)) / 5              \
+                     : p;                                             \
+        uint32_t split = ae->low +                                    \
+            (uint32_t)((range * (uint64_t)(4096 - mp)) >> 12);        \
+        if (bit == 0)                                                 \
+            ae->high = split - 1;                                     \
+        else                                                          \
+            ae->low = split;                                          \
+        if (MODE == 4) {                                              \
+            int rate = adapt_rate4[c];                                \
+            if (ctx >= 448 && ctx < ADAPT_PARENT_BASE)                \
+                rate++;                                               \
+            if (bit)                                                  \
+                p += ((4096 - p) >> rate) + 1;                        \
+            else                                                      \
+                p -= (p >> rate) + 1;                                 \
+        } else if (MODE == 3) {                                       \
+            int rate = adapt_rate3[c];                                \
+            if (bit)                                                  \
+                p += (4096 - p) >> rate;                              \
+            else                                                      \
+                p -= p >> rate;                                       \
+        } else if (bit) {                                             \
+            p += (4096 - p) >> ADAPT_RATE;                            \
+        } else {                                                      \
+            p -= p >> ADAPT_RATE;                                     \
+        }                                                             \
+        if (p < 16)                                                   \
+            p = 16;                                                   \
+        if (p > 4080)                                                 \
+            p = 4080;                                                 \
+        st->pc[ctx] = (uint32_t)p |                                   \
+                      ((uint32_t)(MODE == 2 ? c                       \
+                                   : c < 255 ? c + 1 : 255)           \
+                       << 16);                                        \
+        if (MODE == 4) {                                              \
+            int c2 = (int)(wp >> 16);                                 \
+            int p2 = (int)(wp & 0xffffu);                             \
+            if (bit)                                                  \
+                p2 += (4096 - p2) >> adapt_rate4[c2];                 \
+            else                                                      \
+                p2 -= p2 >> adapt_rate4[c2];                          \
+            if (p2 < 16)                                              \
+                p2 = 16;                                              \
+            if (p2 > 4080)                                            \
+                p2 = 4080;                                            \
+            st->pc[par] = (uint32_t)p2 |                              \
+                          ((uint32_t)(c2 < 255 ? c2 + 1 : 255)        \
+                           << 16);                                    \
+        }                                                             \
+        for (;;) {                                                    \
+            if (ae->high < 0x80000000u) {                             \
+                ae_emit_pending(ae, 0);                               \
+            } else if (ae->low >= 0x80000000u) {                      \
+                ae_emit_pending(ae, 1);                               \
+                ae->low -= 0x80000000u;                               \
+                ae->high -= 0x80000000u;                              \
+            } else if (ae->low >= 0x40000000u &&                      \
+                       ae->high < 0xc0000000u) {                      \
+                ae->pending++;                                        \
+                ae->low -= 0x40000000u;                               \
+                ae->high -= 0x40000000u;                              \
+            } else {                                                  \
+                break;                                                \
+            }                                                         \
+            ae->low <<= 1;                                            \
+            ae->high = (ae->high << 1) | 1u;                          \
+        }                                                             \
     }
 AE_BIT_FN(ae_bit2, 2)
 AE_BIT_FN(ae_bit3, 3)
@@ -1376,7 +1505,7 @@ typedef struct {
     uint32_t low, high, value;
 } arith_dec;
 
-static int ad_next_bit(arith_dec *ad)
+static AUDIO_ALWAYS_INLINE int ad_next_bit(arith_dec *ad)
 {
     size_t bp = ad->bitpos++;
     if (bp >= ad->len * 8)
@@ -1397,13 +1526,14 @@ static void ad_init(arith_dec *ad, const uint8_t *data, size_t len)
         ad->value = (ad->value << 1) | (uint32_t)ad_next_bit(ad);
 }
 
-static int ad_bit(arith_dec *ad, adapt_state *st, int ctx)
+static AUDIO_ALWAYS_INLINE int ad_bit(arith_dec *ad, adapt_state *st, int ctx)
 {
     uint64_t range = (uint64_t)ad->high - ad->low + 1;
-    int mp = st->prob[ctx];
+    int mp = (int)(st->pc[ctx] & 0xffffu);
     uint32_t split;
     if (st->mode == 4)
-        mp = (mp * 4 + st->prob[adapt_parent(ctx)]) / 5;
+        mp = (mp * 4 +
+              (int)(st->pc[adapt_parent(ctx)] & 0xffffu)) / 5;
     split = ad->low +
         (uint32_t)((range * (uint64_t)(4096 - mp)) >> 12);
     int bit;
@@ -1547,13 +1677,14 @@ static size_t encode_channel_adaptive(const int32_t *x, size_t n,
      * the resolving bit and its pending opposites, or
      * the flush's pending + 2), so once that lower bound
      * puts the substream past w_max the trial cannot win
-     * and stops; checked every 64 residuals. */
+     * and stops; checked every 32 residuals. */
 #define ADAPT_LOOP(MODE, AE_BIT)                                     \
     do {                                                             \
         int pc = 0, zpat = 15, s1 = 1, s2 = 1, s3 = 1;              \
         int use_resid = resid != NULL && *resid_done;                \
         for (i = 0; i < rn; i++) {                                   \
             int64_t r;                                               \
+            int pc_next = 0;                                         \
             if (use_resid) {                                         \
                 r = resid[i];                                        \
             } else {                                                 \
@@ -1572,6 +1703,10 @@ static size_t encode_channel_adaptive(const int32_t *x, size_t n,
                 uint64_t m = r > 0 ? (uint64_t)r : (uint64_t)(-r);   \
                 int bl = bitlen64(m), j;                             \
                 int cbase = (MODE == 2 ? 64 : 352) + pc * 12;        \
+                int lbase = MODE == 2 ? 160 + pc * 14                \
+                            : MODE == 4 ? 448 + pc * 70              \
+                                        : 448 + pc * 42;             \
+                pc_next = bl > 7 ? 7 : bl;                           \
                 AE_BIT(&ae, &st,                                     \
                        MODE == 2 ? pc * 2 + ((zpat >> 3) & 1)        \
                                  : pc * 16 + zpat, 0);               \
@@ -1591,18 +1726,18 @@ static size_t encode_channel_adaptive(const int32_t *x, size_t n,
                         dist = 6;                                    \
                     AE_BIT(&ae, &st,                                 \
                            MODE == 2                                 \
-                               ? 160 + (pc * 7 + dist) * 2 + hi      \
+                               ? lbase + (dist * 2 + hi)             \
                                : MODE == 4                           \
-                               ? 448 + ((pc * 7 + dist) * 2 + hi) * 5\
+                               ? lbase + (dist * 2 + hi) * 5         \
                                      + (j > 4 ? 4 : j)               \
-                               : 448 + ((pc * 7 + dist) * 2 + hi) * 3\
+                               : lbase + (dist * 2 + hi) * 3         \
                                      + (j > 2 ? 2 : j),              \
                            (int)((m >> j) & 1u));                    \
                 }                                                    \
             }                                                        \
             if (ae.err)                                              \
                 return 0;                                            \
-            if ((i & 63) == 63) {                                    \
+            if ((i & 31) == 31) {                                    \
                 size_t alen_lb = (size_t)((8 * (ae.pos - bw.pos) +   \
                                            (size_t)ae.nbits +        \
                                            (size_t)ae.pending + 2 +  \
@@ -1612,11 +1747,10 @@ static size_t encode_channel_adaptive(const int32_t *x, size_t n,
                     w_max)                                           \
                     return 0;                                        \
             }                                                        \
-            {                                                        \
-                int b = MODE == 4                                    \
-                            ? bitlen64(r > 0 ? (uint64_t)r           \
-                                             : (uint64_t)(-r))       \
-                            : bitlen64(zigzag64(r));                 \
+            if (MODE == 4) {                                         \
+                pc = pc_next;                                        \
+            } else {                                                 \
+                int b = bitlen64(zigzag64(r));                       \
                 pc = b > 7 ? 7 : b;                                  \
             }                                                        \
             zpat = (r == 0 ? 8 : 0) | (zpat >> 1);                   \
@@ -1661,9 +1795,11 @@ static void apply_coupling(const int32_t *chan, int32_t *work,
                            size_t n, int coupling)
 {
     size_t i;
-    memcpy(work, chan, 2 * n * sizeof(int32_t));
-    if (coupling == 0)
+    if (coupling == 0) {
+        memcpy(work, chan, 2 * n * sizeof(int32_t));
         return;
+    }
+    /* Couplings 1..3 overwrite both channels below. */
     for (i = 0; i < n; i++) {
         int32_t l = chan[i], r = chan[n + i];
         if (coupling == 1) {
@@ -1747,27 +1883,51 @@ typedef struct {
     int done;
 } extra_cands;
 
-static double cand_proxy(const int32_t *x, size_t n,
-                         const adapt_cand *cd, int depth)
+/* Subsampled residual-size proxy. With a finite limit the
+ * scan may stop early and return a value above the limit:
+ * every remaining term is non-negative and floating-point
+ * addition of non-negative terms is monotone, so once the
+ * partial sum plus the (exact) overhead term exceeds the
+ * limit the finished score would too. Callers only use
+ * such a result to prove the candidate cannot be selected,
+ * so the selection is unchanged. */
+static double cand_proxy_lim(const int32_t *x, size_t n,
+                             const adapt_cand *cd, int depth,
+                             double limit)
 {
     size_t step = n > 8192 ? 8 : 4;
     size_t t;
     double score = 0;
+    double overhead = (2.0 * cd->order + 4 +
+                       (double)cd->order * depth / 8.0) *
+                      8.0 / (double)step;
+    int since_check = 0;
     for (t = (size_t)cd->order; t < n; t += step) {
         int64_t r = (int64_t)x[t] -
                     predict_r(x, t, cd->type == 6 ? 4 : cd->type,
                               cd->coef, cd->order, cd->shift, 1);
         uint64_t m = r > 0 ? (uint64_t)r : (uint64_t)(-r);
         /* approx bits: bitlen + fractional top bits */
-        score += m ? bitlen64(m) +
-                         (double)(m >> (bitlen64(m) > 3
-                                            ? bitlen64(m) - 3
-                                            : 0)) / 8.0
-                   : 0.5;
+        if (m) {
+            int bl = bitlen64(m);
+            score += bl + (double)(m >> (bl > 3 ? bl - 3 : 0)) / 8.0;
+        } else {
+            score += 0.5;
+        }
+        if (++since_check == 64) {
+            since_check = 0;
+            if (score + overhead > limit)
+                return limit + 1.0;
+        }
     }
-    score += (2.0 * cd->order + 4 +
-              (double)cd->order * depth / 8.0) * 8.0 / (double)step;
+    score += overhead;
     return score;
+}
+
+static double cand_proxy(const int32_t *x, size_t n,
+                         const adapt_cand *cd, int depth)
+{
+    return cand_proxy_lim(x, n, cd, depth, 1e100);
 }
 
 static void gen_extra_candidates(const int32_t *x, size_t n,
@@ -1794,21 +1954,37 @@ static void gen_extra_candidates(const int32_t *x, size_t n,
         double coefs[5][64];
         int valid[5] = { 0 };
         size_t t;
-        for (t = 0; t < n; t++) {
-            double ph = (double)t / (double)(n - 1);
-            double w = wt == 0
-                           ? (hann_win ? hann_win[t]
-                                       : 0.5 - 0.5 * cos(6.283185307179586 * ph))
-                       : wt == 1 ? 1.0
-                                 : 1.0 - (2 * ph - 1) * (2 * ph - 1);
-            xw[t] = (double)x[t] * w;
+        /* Per-window loops; every xw[t] value is exactly the
+         * one the combined loop computed (rectangular is
+         * x * 1.0, Hann/Welch use the same expressions). */
+        if (wt == 0 && hann_win != NULL) {
+            for (t = 0; t < n; t++)
+                xw[t] = (double)x[t] * hann_win[t];
+        } else if (wt == 1) {
+            for (t = 0; t < n; t++)
+                xw[t] = (double)x[t];
+        } else {
+            for (t = 0; t < n; t++) {
+                double ph = (double)t / (double)(n - 1);
+                double w = wt == 0
+                               ? 0.5 - 0.5 * cos(6.283185307179586 * ph)
+                               : 1.0 - (2 * ph - 1) * (2 * ph - 1);
+                xw[t] = (double)x[t] * w;
+            }
         }
         for (i = 0; i <= 64; i++)
             r[i] = 0;
-        for (t = 0; t < n; t++) {
-            int lim = t < 64 ? (int)t : 64;
+        /* Each r[i] accumulates in ascending t exactly as
+         * before; splitting at t = 64 only fixes the inner
+         * trip count. */
+        for (t = 0; t < n && t < 64; t++) {
             double xt = xw[t];
-            for (i = 0; i <= lim; i++)
+            for (i = 0; i <= (int)t; i++)
+                r[i] += xt * xw[t - (size_t)i];
+        }
+        for (; t < n; t++) {
+            double xt = xw[t];
+            for (i = 0; i <= 64; i++)
                 r[i] += xt * xw[t - (size_t)i];
         }
         if (r[0] == 0)
@@ -1862,7 +2038,6 @@ static void gen_extra_candidates(const int32_t *x, size_t n,
                 }
                 if (!okq)
                     continue;
-                score[npool] = cand_proxy(x, n, cd, depth);
                 npool++;
             }
         }
@@ -1871,6 +2046,52 @@ static void gen_extra_candidates(const int32_t *x, size_t n,
     if (npool == 0 || best_std == NULL)
         return;
     best_score = cand_proxy(x, n, best_std, depth);
+    /* Score the pool with a provable selection bound: a
+     * candidate is selected only if its score is at most
+     * 1.01 * best_score and among the three smallest, so
+     * once three exact scores are known any candidate whose
+     * partial proxy already exceeds min(gate, third best)
+     * cannot be selected (three strictly smaller scores
+     * exist, or the gate fails) and its scan aborts. Larger
+     * orders are scored first only to tighten the bound
+     * sooner; scores and selection are unchanged. */
+    {
+        int idx[24], a, b, n_exact = 0;
+        double top[ADAPT_EXTRA_MAX];
+        double gate = best_score * 1.01;
+        for (a = 0; a < npool; a++)
+            idx[a] = a;
+        for (a = 1; a < npool; a++) {
+            int v = idx[a];
+            for (b = a - 1;
+                 b >= 0 && pool[idx[b]].order < pool[v].order;
+                 b--)
+                idx[b + 1] = idx[b];
+            idx[b + 1] = v;
+        }
+        for (a = 0; a < npool; a++) {
+            int pi = idx[a];
+            double limit = gate;
+            double sc;
+            if (n_exact >= ADAPT_EXTRA_MAX &&
+                top[ADAPT_EXTRA_MAX - 1] < limit)
+                limit = top[ADAPT_EXTRA_MAX - 1];
+            sc = cand_proxy_lim(x, n, &pool[pi], depth, limit);
+            score[pi] = sc;
+            if (sc <= limit) {
+                /* Insert into the three smallest exact
+                 * scores seen so far. */
+                int pos = n_exact < ADAPT_EXTRA_MAX
+                              ? n_exact++
+                              : ADAPT_EXTRA_MAX - 1;
+                while (pos > 0 && top[pos - 1] > sc) {
+                    top[pos] = top[pos - 1];
+                    pos--;
+                }
+                top[pos] = sc;
+            }
+        }
+    }
     /* Select up to ADAPT_EXTRA_MAX best by proxy, gated
      * against the best standard candidate. */
     for (i = 0; i < ADAPT_EXTRA_MAX; i++) {
