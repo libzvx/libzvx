@@ -11,7 +11,7 @@ decodes faster.
 
 | | |
 |---|---|
-| **Version** | v0.51 (container v28 with audio; v25/v3 video-only) |
+| **Version** | v0.52 (container v28 with audio; v25/v3 video-only) |
 | **Extension / magic** | `.zvx` / `ZVX1` |
 | **Implementation** | C11, no dependencies |
 | **License** | MIT |
@@ -255,6 +255,31 @@ ERR_BUFFER. Intra residuals are now wrapped modulo the
 alphabet size and unwrapped on decode (a no-op for every
 previously valid pixel, so bench output is unchanged);
 a correlated-noise regression test covers it.
+v0.52 is an audio-encode speed-recovery release,
+bitstream unchanged: output is byte-identical to v0.51
+at every encode level (20,161-check differential over
+signals x channels x depths x frame sizes x levels,
+plus small-buffer and random frames), container stays
+v28 with audio / v25/v3 video-only, bench video sizes
+unchanged. The four stereo couplings' eight channel
+slots hold only five distinct data streams, so costing
+and finished adaptive substreams are now cached by
+data identity; adaptive trials abort early once a
+provable lower bound on their final length passes the
+current best (preserving v0.51's exact cap-rejection
+behaviour), LPC residuals are reused between the two
+adaptive-mode trials, and the arithmetic-coder inner
+loop is mode-specialised. Measured interleaved A/B,
+median of 9, 44.1 kHz stereo 16-bit level 3: encode
+CPU 0.58-0.68x v0.51 across signals (silence 0.81x) (music-like
+252 -> 157 ms per second of audio, speech-like
+285 -> 173 ms, realistic generated speech/music
+0.60-0.65x; level 2 similar), no regressions, sizes
+unchanged. Video speed ideas measured this cycle
+(winner-first scheme costing, binary boundary-candidate
+pruning, finer magnitude abort checks) all came out
+neutral-to-slower and were rejected -- the video codec
+is unchanged. v1-v28 files still decode bit-exact.
 v0.51 is a coded-audio size release (container v28,
 written only for streams with audio; video-only files
 stay byte-identical v25/v3 and bench video sizes are
@@ -654,9 +679,11 @@ ideas that were measured and rejected, is in [SPEC.md](SPEC.md).
 
 ZVX is developed in small, measured, incremental releases
 (v0.2, v0.3, …), each one benchmarked against FFV1 and lossless
-x264rgb before it ships. Current state: **v0.51** — smaller than
+x264rgb before it ships. Current state: **v0.52** — smaller than
 FFV1 on real footage (0.85×), still slower; closing the speed
-gap is the active work. (v0.51, container v28 with audio,
+gap is the active work. (v0.52 is an audio-encode
+speed-recovery release, byte-identical output to v0.51,
+container v28 with audio. v0.51, container v28 with audio,
 refines the adaptive-arithmetic audio contexts; video
 unchanged. v0.50, container v27 with audio,
 adds adaptive arithmetic residual coding to coded audio;

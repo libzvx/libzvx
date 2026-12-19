@@ -1,4 +1,6 @@
-/* zvx.c - libzvx implementation (v0.51: container v28 --
+/* zvx.c - libzvx implementation (v0.52: audio encode
+ * speed recovery, bitstream unchanged from v0.51,
+ * container stays v28; v0.51: container v28 --
  * coded audio payload v4 (refined adaptive-arithmetic
  * contexts, exact-choice vs payload v3/v2/v1/PCM) for
  * streams with audio; video-only files stay byte-identical
