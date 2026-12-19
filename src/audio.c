@@ -1,6 +1,6 @@
 /* audio.c - lossless coded audio payload (container
  * v25 payload v1, v26 payload v2, v27 payload v3,
- * v28 payload v4).
+ * v28 payload v4, v29 payload v5).
  * See audio.h for the format. */
 #include "audio.h"
 
@@ -60,8 +60,9 @@ static int64_t floor_shift(int64_t v, int shift)
                   : -(((-v) + ((1ll << shift) - 1)) >> shift);
 }
 
-static int64_t predict(const int32_t *x, size_t i, int type,
-                       const int16_t *coef, int order, int shift)
+static int64_t predict_r(const int32_t *x, size_t i, int type,
+                         const int16_t *coef, int order, int shift,
+                         int round_lpc)
 {
     switch (type) {
     case 0:
@@ -78,9 +79,17 @@ static int64_t predict(const int32_t *x, size_t i, int type,
         int j;
         for (j = 0; j < order; j++)
             sum += (int64_t)coef[j] * x[i - 1 - (size_t)j];
+        if (round_lpc && shift > 0)
+            sum += 1ll << (shift - 1);
         return floor_shift(sum, shift);
     }
     }
+}
+
+static int64_t predict(const int32_t *x, size_t i, int type,
+                       const int16_t *coef, int order, int shift)
+{
+    return predict_r(x, i, type, coef, order, shift, 0);
 }
 
 /* ---- Exact fast costing (v0.48, encode speed only) ----
@@ -114,6 +123,17 @@ typedef struct {
     uint64_t bits;      /* bitstream bits (warmup + residuals) */
     size_t header_bytes;
 } chan_choice;
+
+/* Adaptive-trial predictor candidate. Wider than
+ * chan_choice: mode 4 also trials long LPC (type 6,
+ * order up to 64) from extra analyses. */
+#define AUDIO_MAX_ORDER4 64
+typedef struct {
+    int type; /* 0..6 (6 = long LPC, mode 4 only) */
+    int order;
+    int shift;
+    int16_t coef[AUDIO_MAX_ORDER4];
+} adapt_cand;
 
 /* Rice costing summary of one residual segment: cnt[j] counts
  * the zigzag values with bit j set. With S(k) = sum(zz >> k),
@@ -902,12 +922,31 @@ static size_t encode_channel(const int32_t *x, size_t n, int depth,
  * speech2 -1.1%, music2 -4.3%; speech +0.4% and 24-bit
  * piano +0.8% regress, so the encoder trials both modes
  * and exact-chooses (see zvx_audio_encode_ex). */
-#define ADAPT_NCTX 784
+/* Entropy mode 4 (payload v5, scouted v0.53) keeps the
+ * mode 3 decomposition with: pc = min(bitlen(|prev_r|), 7)
+ * (finer at small magnitudes), lower-bit position class
+ * min(j, 4) (lower contexts [448, 1008)), parent-context
+ * mixing p_used = (4*p_ctx + p_parent)/5 with a coarser
+ * parent bank [1008, 1122) (flag: pc; sign: pc + prev sign
+ * class; class: position; lower: distance/bit-above/
+ * position), a slower count-based rate schedule (shift
+ * 1,2,3,4,5 for counts 0, 1-2, 3-8, 9-24, 25-94, then 6;
+ * lower-bit contexts one shift slower still), a minimum
+ * probability step of 1, flag probabilities initialised
+ * by pc, and round-to-nearest LPC prediction. Parent
+ * probabilities adapt with the same schedule (no lower
+ * offset, no minimum step). Measured v0.53 scouting on
+ * the realistic generated suite: each piece -0.03..-0.18%,
+ * combined -0.86% (contexts) before extra predictor
+ * candidates; exact choice against modes 3/2 bounds the
+ * downside at zero per frame. */
+#define ADAPT_NCTX 1122
+#define ADAPT_PARENT_BASE 1008
 
 typedef struct {
     uint16_t prob[ADAPT_NCTX];
     uint16_t cnt[ADAPT_NCTX]; /* mode 3 adaptation counts */
-    int mode;                 /* entropy mode 2 or 3 */
+    int mode;                 /* entropy mode 2, 3 or 4 */
     int64_t prev_r, prev2_r, prev3_r, prev4_r;
     uint64_t prev_zz;
 } adapt_state;
@@ -928,8 +967,104 @@ static int bitlen64(uint64_t v)
 
 static int adapt_pc(const adapt_state *st)
 {
-    int b = bitlen64(st->prev_zz);
+    int b;
+    if (st->mode == 4)
+        b = bitlen64(st->prev_r > 0 ? (uint64_t)st->prev_r
+                                    : (uint64_t)(-st->prev_r));
+    else
+        b = bitlen64(st->prev_zz);
     return b > 7 ? 7 : b;
+}
+
+static const int16_t adapt_parent_tab[1008] = {
+    1008, 1008, 1008, 1008, 1008, 1008, 1008, 1008, 1008, 1008, 1008, 1008,
+    1008, 1008, 1008, 1008, 1009, 1009, 1009, 1009, 1009, 1009, 1009, 1009,
+    1009, 1009, 1009, 1009, 1009, 1009, 1009, 1009, 1010, 1010, 1010, 1010,
+    1010, 1010, 1010, 1010, 1010, 1010, 1010, 1010, 1010, 1010, 1010, 1010,
+    1011, 1011, 1011, 1011, 1011, 1011, 1011, 1011, 1011, 1011, 1011, 1011,
+    1011, 1011, 1011, 1011, 1012, 1012, 1012, 1012, 1012, 1012, 1012, 1012,
+    1012, 1012, 1012, 1012, 1012, 1012, 1012, 1012, 1013, 1013, 1013, 1013,
+    1013, 1013, 1013, 1013, 1013, 1013, 1013, 1013, 1013, 1013, 1013, 1013,
+    1014, 1014, 1014, 1014, 1014, 1014, 1014, 1014, 1014, 1014, 1014, 1014,
+    1014, 1014, 1014, 1014, 1015, 1015, 1015, 1015, 1015, 1015, 1015, 1015,
+    1015, 1015, 1015, 1015, 1015, 1015, 1015, 1015, 1016, 1016, 1016, 1016,
+    1016, 1016, 1016, 1016, 1016, 1017, 1017, 1017, 1017, 1017, 1017, 1017,
+    1017, 1017, 1018, 1018, 1018, 1018, 1018, 1018, 1018, 1018, 1018, 1019,
+    1019, 1019, 1019, 1019, 1019, 1019, 1019, 1019, 1020, 1020, 1020, 1020,
+    1020, 1020, 1020, 1020, 1020, 1021, 1021, 1021, 1021, 1021, 1021, 1021,
+    1021, 1021, 1022, 1022, 1022, 1022, 1022, 1022, 1022, 1022, 1022, 1023,
+    1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1024, 1024, 1024, 1024,
+    1024, 1024, 1024, 1024, 1024, 1025, 1025, 1025, 1025, 1025, 1025, 1025,
+    1025, 1025, 1026, 1026, 1026, 1026, 1026, 1026, 1026, 1026, 1026, 1027,
+    1027, 1027, 1027, 1027, 1027, 1027, 1027, 1027, 1028, 1028, 1028, 1028,
+    1028, 1028, 1028, 1028, 1028, 1029, 1029, 1029, 1029, 1029, 1029, 1029,
+    1029, 1029, 1030, 1030, 1030, 1030, 1030, 1030, 1030, 1030, 1030, 1031,
+    1031, 1031, 1031, 1031, 1031, 1031, 1031, 1031, 1032, 1032, 1032, 1032,
+    1032, 1032, 1032, 1032, 1032, 1033, 1033, 1033, 1033, 1033, 1033, 1033,
+    1033, 1033, 1034, 1034, 1034, 1034, 1034, 1034, 1034, 1034, 1034, 1035,
+    1035, 1035, 1035, 1035, 1035, 1035, 1035, 1035, 1036, 1036, 1036, 1036,
+    1036, 1036, 1036, 1036, 1036, 1037, 1037, 1037, 1037, 1037, 1037, 1037,
+    1037, 1037, 1038, 1038, 1038, 1038, 1038, 1038, 1038, 1038, 1038, 1039,
+    1039, 1039, 1039, 1039, 1039, 1039, 1039, 1039, 1044, 1045, 1046, 1047,
+    1048, 1049, 1050, 1051, 1040, 1041, 1042, 1043, 1044, 1045, 1046, 1047,
+    1048, 1049, 1050, 1051, 1040, 1041, 1042, 1043, 1044, 1045, 1046, 1047,
+    1048, 1049, 1050, 1051, 1040, 1041, 1042, 1043, 1044, 1045, 1046, 1047,
+    1048, 1049, 1050, 1051, 1040, 1041, 1042, 1043, 1044, 1045, 1046, 1047,
+    1048, 1049, 1050, 1051, 1040, 1041, 1042, 1043, 1044, 1045, 1046, 1047,
+    1048, 1049, 1050, 1051, 1040, 1041, 1042, 1043, 1044, 1045, 1046, 1047,
+    1048, 1049, 1050, 1051, 1040, 1041, 1042, 1043, 1044, 1045, 1046, 1047,
+    1048, 1049, 1050, 1051, 1040, 1041, 1042, 1043, 1044, 1045, 1046, 1047,
+    1048, 1049, 1050, 1051, 1052, 1053, 1054, 1055, 1056, 1057, 1058, 1059,
+    1060, 1061, 1062, 1063, 1064, 1065, 1066, 1067, 1068, 1069, 1070, 1071,
+    1072, 1073, 1074, 1075, 1076, 1077, 1078, 1079, 1080, 1081, 1082, 1083,
+    1084, 1085, 1086, 1087, 1088, 1089, 1090, 1091, 1092, 1093, 1094, 1095,
+    1096, 1097, 1098, 1099, 1100, 1101, 1102, 1103, 1104, 1105, 1106, 1107,
+    1108, 1109, 1110, 1111, 1112, 1113, 1114, 1115, 1116, 1117, 1118, 1119,
+    1120, 1121, 1052, 1053, 1054, 1055, 1056, 1057, 1058, 1059, 1060, 1061,
+    1062, 1063, 1064, 1065, 1066, 1067, 1068, 1069, 1070, 1071, 1072, 1073,
+    1074, 1075, 1076, 1077, 1078, 1079, 1080, 1081, 1082, 1083, 1084, 1085,
+    1086, 1087, 1088, 1089, 1090, 1091, 1092, 1093, 1094, 1095, 1096, 1097,
+    1098, 1099, 1100, 1101, 1102, 1103, 1104, 1105, 1106, 1107, 1108, 1109,
+    1110, 1111, 1112, 1113, 1114, 1115, 1116, 1117, 1118, 1119, 1120, 1121,
+    1052, 1053, 1054, 1055, 1056, 1057, 1058, 1059, 1060, 1061, 1062, 1063,
+    1064, 1065, 1066, 1067, 1068, 1069, 1070, 1071, 1072, 1073, 1074, 1075,
+    1076, 1077, 1078, 1079, 1080, 1081, 1082, 1083, 1084, 1085, 1086, 1087,
+    1088, 1089, 1090, 1091, 1092, 1093, 1094, 1095, 1096, 1097, 1098, 1099,
+    1100, 1101, 1102, 1103, 1104, 1105, 1106, 1107, 1108, 1109, 1110, 1111,
+    1112, 1113, 1114, 1115, 1116, 1117, 1118, 1119, 1120, 1121, 1052, 1053,
+    1054, 1055, 1056, 1057, 1058, 1059, 1060, 1061, 1062, 1063, 1064, 1065,
+    1066, 1067, 1068, 1069, 1070, 1071, 1072, 1073, 1074, 1075, 1076, 1077,
+    1078, 1079, 1080, 1081, 1082, 1083, 1084, 1085, 1086, 1087, 1088, 1089,
+    1090, 1091, 1092, 1093, 1094, 1095, 1096, 1097, 1098, 1099, 1100, 1101,
+    1102, 1103, 1104, 1105, 1106, 1107, 1108, 1109, 1110, 1111, 1112, 1113,
+    1114, 1115, 1116, 1117, 1118, 1119, 1120, 1121, 1052, 1053, 1054, 1055,
+    1056, 1057, 1058, 1059, 1060, 1061, 1062, 1063, 1064, 1065, 1066, 1067,
+    1068, 1069, 1070, 1071, 1072, 1073, 1074, 1075, 1076, 1077, 1078, 1079,
+    1080, 1081, 1082, 1083, 1084, 1085, 1086, 1087, 1088, 1089, 1090, 1091,
+    1092, 1093, 1094, 1095, 1096, 1097, 1098, 1099, 1100, 1101, 1102, 1103,
+    1104, 1105, 1106, 1107, 1108, 1109, 1110, 1111, 1112, 1113, 1114, 1115,
+    1116, 1117, 1118, 1119, 1120, 1121, 1052, 1053, 1054, 1055, 1056, 1057,
+    1058, 1059, 1060, 1061, 1062, 1063, 1064, 1065, 1066, 1067, 1068, 1069,
+    1070, 1071, 1072, 1073, 1074, 1075, 1076, 1077, 1078, 1079, 1080, 1081,
+    1082, 1083, 1084, 1085, 1086, 1087, 1088, 1089, 1090, 1091, 1092, 1093,
+    1094, 1095, 1096, 1097, 1098, 1099, 1100, 1101, 1102, 1103, 1104, 1105,
+    1106, 1107, 1108, 1109, 1110, 1111, 1112, 1113, 1114, 1115, 1116, 1117,
+    1118, 1119, 1120, 1121, 1052, 1053, 1054, 1055, 1056, 1057, 1058, 1059,
+    1060, 1061, 1062, 1063, 1064, 1065, 1066, 1067, 1068, 1069, 1070, 1071,
+    1072, 1073, 1074, 1075, 1076, 1077, 1078, 1079, 1080, 1081, 1082, 1083,
+    1084, 1085, 1086, 1087, 1088, 1089, 1090, 1091, 1092, 1093, 1094, 1095,
+    1096, 1097, 1098, 1099, 1100, 1101, 1102, 1103, 1104, 1105, 1106, 1107,
+    1108, 1109, 1110, 1111, 1112, 1113, 1114, 1115, 1116, 1117, 1118, 1119,
+    1120, 1121, 1052, 1053, 1054, 1055, 1056, 1057, 1058, 1059, 1060, 1061,
+    1062, 1063, 1064, 1065, 1066, 1067, 1068, 1069, 1070, 1071, 1072, 1073,
+    1074, 1075, 1076, 1077, 1078, 1079, 1080, 1081, 1082, 1083, 1084, 1085,
+    1086, 1087, 1088, 1089, 1090, 1091, 1092, 1093, 1094, 1095, 1096, 1097,
+    1098, 1099, 1100, 1101, 1102, 1103, 1104, 1105, 1106, 1107, 1108, 1109,
+    1110, 1111, 1112, 1113, 1114, 1115, 1116, 1117, 1118, 1119, 1120, 1121,
+};
+static int adapt_parent(int ctx)
+{
+    return adapt_parent_tab[ctx];
 }
 
 static int adapt_psgn(int64_t r)
@@ -971,6 +1106,9 @@ static int ctx_lower(const adapt_state *st, int dist, int hi,
         dist = 6;
     if (st->mode == 2)
         return 160 + (adapt_pc(st) * 7 + dist) * 2 + hi;
+    if (st->mode == 4)
+        return 448 + ((adapt_pc(st) * 7 + dist) * 2 + hi) * 5 +
+               (j > 4 ? 4 : j);
     return 448 + ((adapt_pc(st) * 7 + dist) * 2 + hi) * 3 +
            (j > 2 ? 2 : j);
 }
@@ -988,6 +1126,19 @@ static void adapt_init(adapt_state *st, int mode)
                 (uint16_t)(pos == 0 ? 1536 :
                            pos == 1 ? 1024 :
                            pos == 2 ? 768 : 512);
+    if (mode == 4) {
+        static const int flag_init[8] = { 3000, 2200, 1400, 900,
+                                          600, 450, 350, 300 };
+        int q, z;
+        for (q = 0; q < 8; q++)
+            for (z = 0; z < 16; z++)
+                st->prob[q * 16 + z] = (uint16_t)flag_init[q];
+        for (q = 0; q < 12; q++)
+            st->prob[ADAPT_PARENT_BASE + 32 + q] =
+                (uint16_t)(q == 0 ? 1536 :
+                           q == 1 ? 1024 :
+                           q == 2 ? 768 : 512);
+    }
 }
 
 static void adapt_push(adapt_state *st, int64_t r)
@@ -1004,6 +1155,7 @@ static void adapt_push(adapt_state *st, int64_t r)
  * Mode 2 uses the fixed rate; mode 3 adapts faster while
  * the context is young and slower once it is well sampled
  * (counts capped at 255; only the thresholds matter). */
+static const uint8_t adapt_rate4[256];
 static void adapt_update(adapt_state *st, int ctx, int bit)
 {
     int p = st->prob[ctx];
@@ -1014,6 +1166,39 @@ static void adapt_update(adapt_state *st, int ctx, int bit)
                c < 15 ? 4 : c < 63 ? 5 : 6;
         if (c < 255)
             st->cnt[ctx] = (uint16_t)(c + 1);
+    } else if (st->mode == 4) {
+        int c = st->cnt[ctx];
+        rate = adapt_rate4[c];
+        if (ctx >= 448 && ctx < ADAPT_PARENT_BASE)
+            rate++;
+        if (c < 255)
+            st->cnt[ctx] = (uint16_t)(c + 1);
+        if (bit)
+            p += ((4096 - p) >> rate) + 1;
+        else
+            p -= (p >> rate) + 1;
+        if (p < 16)
+            p = 16;
+        if (p > 4080)
+            p = 4080;
+        st->prob[ctx] = (uint16_t)p;
+        if (ctx < ADAPT_PARENT_BASE) {
+            int par = adapt_parent(ctx);
+            int c2 = st->cnt[par];
+            int p2 = st->prob[par];
+            if (c2 < 255)
+                st->cnt[par] = (uint16_t)(c2 + 1);
+            if (bit)
+                p2 += (4096 - p2) >> adapt_rate4[c2];
+            else
+                p2 -= p2 >> adapt_rate4[c2];
+            if (p2 < 16)
+                p2 = 16;
+            if (p2 > 4080)
+                p2 = 4080;
+            st->prob[par] = (uint16_t)p2;
+        }
+        return;
     }
     if (bit)
         p += (4096 - p) >> rate;
@@ -1064,6 +1249,9 @@ static void ae_emit_pending(arith_enc *ae, int bit)
         ae_emit(ae, bit ^ 1);
 }
 
+/* Mode 4 adaptation rate by count (slower schedule). */
+static const uint8_t adapt_rate4[256] = { 1, 2, 2, 3, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6 };
+
 /* Mode 3 adaptation rate by per-context symbol count
  * (the adapt_update thresholds, tabulated). */
 static const uint8_t adapt_rate3[256] = { 1, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6 };
@@ -1078,13 +1266,27 @@ static const uint8_t adapt_rate3[256] = { 1, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4,
     {                                                                \
         uint64_t range = (uint64_t)ae->high - ae->low + 1;           \
         int p = st->prob[ctx];                                       \
+        int mp = MODE == 4                                           \
+                     ? (p * 4 + st->prob[adapt_parent(ctx)]) / 5     \
+                     : p;                                            \
         uint32_t split = ae->low +                                   \
-            (uint32_t)((range * (uint64_t)(4096 - p)) >> 12);        \
+            (uint32_t)((range * (uint64_t)(4096 - mp)) >> 12);       \
         if (bit == 0)                                                \
             ae->high = split - 1;                                    \
         else                                                         \
             ae->low = split;                                         \
-        if (MODE == 3) {                                             \
+        if (MODE == 4) {                                             \
+            int c = st->cnt[ctx];                                    \
+            int rate = adapt_rate4[c];                               \
+            if (ctx >= 448 && ctx < ADAPT_PARENT_BASE)               \
+                rate++;                                              \
+            if (c < 255)                                             \
+                st->cnt[ctx] = (uint16_t)(c + 1);                    \
+            if (bit)                                                 \
+                p += ((4096 - p) >> rate) + 1;                       \
+            else                                                     \
+                p -= (p >> rate) + 1;                                \
+        } else if (MODE == 3) {                                      \
             int c = st->cnt[ctx];                                    \
             int rate = adapt_rate3[c];                               \
             if (c < 255)                                             \
@@ -1103,6 +1305,22 @@ static const uint8_t adapt_rate3[256] = { 1, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4,
         if (p > 4080)                                                \
             p = 4080;                                                \
         st->prob[ctx] = (uint16_t)p;                                 \
+        if (MODE == 4) {                                             \
+            int par = adapt_parent(ctx);                             \
+            int c2 = st->cnt[par];                                   \
+            int p2 = st->prob[par];                                  \
+            if (c2 < 255)                                            \
+                st->cnt[par] = (uint16_t)(c2 + 1);                   \
+            if (bit)                                                 \
+                p2 += (4096 - p2) >> adapt_rate4[c2];                \
+            else                                                     \
+                p2 -= p2 >> adapt_rate4[c2];                         \
+            if (p2 < 16)                                             \
+                p2 = 16;                                             \
+            if (p2 > 4080)                                           \
+                p2 = 4080;                                           \
+            st->prob[par] = (uint16_t)p2;                            \
+        }                                                            \
         for (;;) {                                                   \
             if (ae->high < 0x80000000u) {                            \
                 ae_emit_pending(ae, 0);                              \
@@ -1124,6 +1342,7 @@ static const uint8_t adapt_rate3[256] = { 1, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4,
     }
 AE_BIT_FN(ae_bit2, 2)
 AE_BIT_FN(ae_bit3, 3)
+AE_BIT_FN(ae_bit4, 4)
 #undef AE_BIT_FN
 
 static size_t ae_finish(arith_enc *ae)
@@ -1181,8 +1400,12 @@ static void ad_init(arith_dec *ad, const uint8_t *data, size_t len)
 static int ad_bit(arith_dec *ad, adapt_state *st, int ctx)
 {
     uint64_t range = (uint64_t)ad->high - ad->low + 1;
-    uint32_t split = ad->low +
-        (uint32_t)((range * (uint64_t)(4096 - st->prob[ctx])) >> 12);
+    int mp = st->prob[ctx];
+    uint32_t split;
+    if (st->mode == 4)
+        mp = (mp * 4 + st->prob[adapt_parent(ctx)]) / 5;
+    split = ad->low +
+        (uint32_t)((range * (uint64_t)(4096 - mp)) >> 12);
     int bit;
     if (ad->value < split) {
         bit = 0;
@@ -1214,8 +1437,8 @@ static int ad_bit(arith_dec *ad, adapt_state *st, int ctx)
     return bit;
 }
 
-/* Encode one channel substream in entropy mode 2 or 3
- * using a costed predictor choice. Returns bytes written
+/* Encode one channel substream in entropy mode 2, 3 or 4
+ * using a predictor candidate. Returns bytes written
  * or 0. w_max is a provable win bound from the caller:
  * a finished substream longer than w_max cannot be part
  * of a winning payload, so the trial may abort as soon
@@ -1239,7 +1462,7 @@ static int ad_bit(arith_dec *ad, adapt_state *st, int ctx)
  * caller reapplies that exact rejection. */
 static size_t encode_channel_adaptive(const int32_t *x, size_t n,
                                       int depth,
-                                      const chan_choice *ch,
+                                      const adapt_cand *ch,
                                       uint8_t *out, size_t cap,
                                       int mode, size_t w_max,
                                       int64_t *resid,
@@ -1254,13 +1477,20 @@ static size_t encode_channel_adaptive(const int32_t *x, size_t n,
      * must fit before anything is written: at small caps
      * fail cleanly like the Rice paths. */
     if (cap < 1 + (ch->type == 4 ? 1 + 2 * (size_t)ch->order
-                                 : 0))
+                   : ch->type == 6 ? 2 + 2 * (size_t)ch->order
+                                   : 0))
         return 0;
     out[pos++] = (uint8_t)ch->type; /* k field zero */
-    if (ch->type == 4) {
+    if (ch->type == 4 || ch->type == 6) {
         int j;
-        out[pos++] = (uint8_t)((ch->order - 1) |
-                               ((ch->shift - 8) << 5));
+        if (ch->type == 4) {
+            out[pos++] = (uint8_t)((ch->order - 1) |
+                                   ((ch->shift - 8) << 5));
+        } else {
+            /* Long LPC: order-1 byte, shift byte. */
+            out[pos++] = (uint8_t)(ch->order - 1);
+            out[pos++] = (uint8_t)ch->shift;
+        }
         for (j = 0; j < ch->order; j++) {
             uint16_t u = (uint16_t)ch->coef[j];
             out[pos++] = (uint8_t)u;
@@ -1329,8 +1559,8 @@ static size_t encode_channel_adaptive(const int32_t *x, size_t n,
             } else {                                                 \
                 size_t idx = (size_t)ch->order + i;                  \
                 r = (int64_t)x[idx] -                                \
-                    predict(x, idx, ch->type, ch->coef,              \
-                            ch->order, ch->shift);                   \
+                    predict_r(x, idx, ch->type, ch->coef,            \
+                              ch->order, ch->shift, MODE == 4);      \
                 if (resid != NULL)                                   \
                     resid[i] = r;                                    \
             }                                                        \
@@ -1362,6 +1592,9 @@ static size_t encode_channel_adaptive(const int32_t *x, size_t n,
                     AE_BIT(&ae, &st,                                 \
                            MODE == 2                                 \
                                ? 160 + (pc * 7 + dist) * 2 + hi      \
+                               : MODE == 4                           \
+                               ? 448 + ((pc * 7 + dist) * 2 + hi) * 5\
+                                     + (j > 4 ? 4 : j)               \
                                : 448 + ((pc * 7 + dist) * 2 + hi) * 3\
                                      + (j > 2 ? 2 : j),              \
                            (int)((m >> j) & 1u));                    \
@@ -1380,7 +1613,10 @@ static size_t encode_channel_adaptive(const int32_t *x, size_t n,
                     return 0;                                        \
             }                                                        \
             {                                                        \
-                int b = bitlen64(zigzag64(r));                       \
+                int b = MODE == 4                                    \
+                            ? bitlen64(r > 0 ? (uint64_t)r           \
+                                             : (uint64_t)(-r))       \
+                            : bitlen64(zigzag64(r));                 \
                 pc = b > 7 ? 7 : b;                                  \
             }                                                        \
             zpat = (r == 0 ? 8 : 0) | (zpat >> 1);                   \
@@ -1391,8 +1627,10 @@ static size_t encode_channel_adaptive(const int32_t *x, size_t n,
     } while (0)
     if (mode == 2)
         ADAPT_LOOP(2, ae_bit2);
-    else
+    else if (mode == 3)
         ADAPT_LOOP(3, ae_bit3);
+    else
+        ADAPT_LOOP(4, ae_bit4);
 #undef ADAPT_LOOP
     if (resid != NULL)
         *resid_done = 1;
@@ -1460,7 +1698,7 @@ static int stereo_data_id(int coupling, int c)
 
 typedef struct {
     int data_id, mode, type, order, shift;
-    int16_t coef[AUDIO_MAX_ORDER];
+    int16_t coef[AUDIO_MAX_ORDER4];
     size_t w;     /* exact substream length, 0 if unknown */
     int delta;    /* write-through excess when w is exact */
     size_t lb;    /* proven lower bound: true length > lb */
@@ -1483,6 +1721,167 @@ static void free_encode_caches(adapt_cache_entry *acache,
         for (i = 0; i < nslots; i++)
             free(resid_cache[i]);
         free(resid_cache);
+    }
+}
+
+
+/* ---- Mode 4 extra predictor candidates (scouted v0.53) ----
+ * The Rice-costed candidate pool only ever sees Hann-window
+ * LPC at orders 4/8/12/16/24/32 and shifts 11/13/15. On the
+ * realistic generated suite, extra analyses (rectangular /
+ * Welch windows, orders up to 64, shifts 12/14) exact-chosen
+ * in the adaptive trial were worth up to -8% on piano-like
+ * material and -0.6..-1.3% aggregate at 4096-sample frames
+ * (less at 44100, where the standard pool is already good).
+ * Candidates are generated per distinct channel stream,
+ * ranked by a subsampled residual-size proxy, and at most
+ * three are trialled, only when their proxy beats the best
+ * standard candidate's proxy by any margin (x1.01 slack for
+ * context effects the proxy cannot see). Order > 32 uses
+ * substream type 6; the rest are ordinary type 4. This is
+ * encoder-side only except for type 6 signalling. */
+#define ADAPT_EXTRA_MAX 3
+typedef struct {
+    adapt_cand cand[ADAPT_EXTRA_MAX];
+    int n;
+    int done;
+} extra_cands;
+
+static double cand_proxy(const int32_t *x, size_t n,
+                         const adapt_cand *cd, int depth)
+{
+    size_t step = n > 8192 ? 8 : 4;
+    size_t t;
+    double score = 0;
+    for (t = (size_t)cd->order; t < n; t += step) {
+        int64_t r = (int64_t)x[t] -
+                    predict_r(x, t, cd->type == 6 ? 4 : cd->type,
+                              cd->coef, cd->order, cd->shift, 1);
+        uint64_t m = r > 0 ? (uint64_t)r : (uint64_t)(-r);
+        /* approx bits: bitlen + fractional top bits */
+        score += m ? bitlen64(m) +
+                         (double)(m >> (bitlen64(m) > 3
+                                            ? bitlen64(m) - 3
+                                            : 0)) / 8.0
+                   : 0.5;
+    }
+    score += (2.0 * cd->order + 4 +
+              (double)cd->order * depth / 8.0) * 8.0 / (double)step;
+    return score;
+}
+
+static void gen_extra_candidates(const int32_t *x, size_t n,
+                                 int depth,
+                                 const adapt_cand *best_std,
+                                 const double *hann_win,
+                                 extra_cands *out)
+{
+    static const int orders[] = { 16, 24, 32, 48, 64 };
+    double *xw;
+    adapt_cand pool[24];
+    double score[24];
+    int npool = 0, wt, oi, i, j;
+    double best_score;
+    out->n = 0;
+    out->done = 1;
+    if (n < 1024)
+        return;
+    xw = (double *)malloc(n * sizeof(double));
+    if (xw == NULL)
+        return;
+    for (wt = 0; wt < 3; wt++) {
+        double r[65], a[64], ap[64], err;
+        double coefs[5][64];
+        int valid[5] = { 0 };
+        size_t t;
+        for (t = 0; t < n; t++) {
+            double ph = (double)t / (double)(n - 1);
+            double w = wt == 0
+                           ? (hann_win ? hann_win[t]
+                                       : 0.5 - 0.5 * cos(6.283185307179586 * ph))
+                       : wt == 1 ? 1.0
+                                 : 1.0 - (2 * ph - 1) * (2 * ph - 1);
+            xw[t] = (double)x[t] * w;
+        }
+        for (i = 0; i <= 64; i++)
+            r[i] = 0;
+        for (t = 0; t < n; t++) {
+            int lim = t < 64 ? (int)t : 64;
+            double xt = xw[t];
+            for (i = 0; i <= lim; i++)
+                r[i] += xt * xw[t - (size_t)i];
+        }
+        if (r[0] == 0)
+            continue;
+        err = r[0];
+        for (i = 0; i < 64; i++) {
+            double acc = r[i + 1], lambda;
+            for (j = 0; j < i; j++)
+                acc -= a[j] * r[i - j];
+            lambda = acc / err;
+            ap[i] = lambda;
+            for (j = 0; j < i; j++)
+                ap[j] = a[j] - lambda * a[i - 1 - j];
+            memcpy(a, ap, (size_t)(i + 1) * sizeof(double));
+            for (oi = 0; oi < 5; oi++)
+                if (orders[oi] == i + 1) {
+                    memcpy(coefs[oi], a,
+                           (size_t)(i + 1) * sizeof(double));
+                    valid[oi] = 1;
+                }
+            err *= 1.0 - lambda * lambda;
+            if (err <= 0)
+                break;
+        }
+        for (oi = 0; oi < 5; oi++) {
+            int order = orders[oi];
+            int shifts[3] = { 13, 12, 14 };
+            int ns = order == 32 ? 3 : 1;
+            int si;
+            if (!valid[oi] || (size_t)order >= n)
+                continue;
+            for (si = 0; si < ns; si++) {
+                adapt_cand *cd;
+                int okq = 1;
+                if (npool >= 24)
+                    break;
+                cd = &pool[npool];
+                memset(cd, 0, sizeof(*cd));
+                cd->type = order > 32 ? 6 : 4;
+                cd->order = order;
+                cd->shift = shifts[si];
+                for (j = 0; j < order; j++) {
+                    double q = coefs[oi][j] * (double)(1 << cd->shift);
+                    long v = q >= 0 ? (long)(q + 0.5)
+                                    : -(long)(-q + 0.5);
+                    if (v < -32768 || v > 32767) {
+                        okq = 0;
+                        break;
+                    }
+                    cd->coef[j] = (int16_t)v;
+                }
+                if (!okq)
+                    continue;
+                score[npool] = cand_proxy(x, n, cd, depth);
+                npool++;
+            }
+        }
+    }
+    free(xw);
+    if (npool == 0 || best_std == NULL)
+        return;
+    best_score = cand_proxy(x, n, best_std, depth);
+    /* Select up to ADAPT_EXTRA_MAX best by proxy, gated
+     * against the best standard candidate. */
+    for (i = 0; i < ADAPT_EXTRA_MAX; i++) {
+        int bi = -1;
+        for (j = 0; j < npool; j++)
+            if (score[j] > 0 && (bi < 0 || score[j] < score[bi]))
+                bi = j;
+        if (bi < 0 || score[bi] > best_score * 1.01)
+            break;
+        out->cand[out->n++] = pool[bi];
+        score[bi] = -1;
     }
 }
 
@@ -1520,6 +1919,8 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
     int nacache = 0;
     int64_t **resid_cache = NULL;
     int *resid_done = NULL;
+    extra_cands extra_cache[5];
+    memset(extra_cache, 0, sizeof(extra_cache));
     chan_choice *resid_key = NULL;
     int nresid_slots = 0;
 
@@ -1674,9 +2075,21 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
          * couplings. This only ever forgoes a possible
          * adaptive win; the emitted payload is still the
          * exact best of everything actually encoded. */
-        int trial_mode;
-        for (trial_mode = allow_level >= 3 ? 3 : 2;
-             trial_mode >= 2; trial_mode--)
+        /* Trial order: at level 4 the mode 3 and mode 2
+         * trials run first exactly as at level 3 (so their
+         * result is reproduced bit-for-bit), then mode 4
+         * exact-chooses against it; a level-4 frame can
+         * therefore never regress against level 3. */
+        int trial_modes[3];
+        int ntrial_modes = 0, tmi;
+        if (allow_level >= 3)
+            trial_modes[ntrial_modes++] = 3;
+        trial_modes[ntrial_modes++] = 2;
+        if (allow_level >= 4)
+            trial_modes[ntrial_modes++] = 4;
+        for (tmi = 0; tmi < ntrial_modes; tmi++)
+        if (1) {
+            int trial_mode = trial_modes[tmi];
         if (allow_level >= 2 && adapt_trial != NULL &&
             have_best && coupling_best <= best_total * 2) {
             /* Trial the adaptive mode for this coupling with
@@ -1719,27 +2132,40 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                 bound = adapt_total;
             int ok = bound > tpos;
             if (ok) {
-                adapt_trial[0] = (uint8_t)(coupling |
-                                           ((unsigned)trial_mode << 4) |
-                                           0xc0u);
+                /* Payload v5 (mode 4): partition-order field
+                 * 1 with entropy field 3; a v4 decoder
+                 * rejects it because it requires p = 0 when
+                 * bit 6 is set. */
+                adapt_trial[0] =
+                    trial_mode == 4
+                        ? (uint8_t)(coupling | (1u << 2) |
+                                    (3u << 4) | 0xc0u)
+                        : (uint8_t)(coupling |
+                                    ((unsigned)trial_mode << 4) |
+                                    0xc0u);
                 write_uvarint(adapt_trial + 1, (uint32_t)n);
             }
             for (c = 0; c < ch_count && ok; c++) {
                 int depth = ai->bits_per_sample +
                             (coupling && c == 1 ? 1 : 0);
-                const chan_choice *cand[5];
+                adapt_cand candv[12];
+                const adapt_cand *cand[12];
                 size_t best_w = 0;
-                int ci, ncand = 2;
-                cand[0] = costs[c].have_ctx ? &costs[c].best_ctx
-                                            : NULL;
+                int ci, ncand = 0;
+                {
+                    const chan_choice *std_cand[5];
+                    int nstd = 0, si;
+                    std_cand[nstd++] = costs[c].have_ctx
+                                           ? &costs[c].best_ctx
+                                           : NULL;
                 /* Noise-like coupling (best v1/v2 at or
                  * above PCM): one trial predictor is
                  * enough to tell whether the adaptive mode
                  * can beat PCM at all. */
-                cand[1] = (coupling_best < pcm_len &&
-                           costs[c].have[pmax])
-                               ? &costs[c].best[pmax]
-                               : NULL;
+                    std_cand[nstd++] = (coupling_best < pcm_len &&
+                                        costs[c].have[pmax])
+                                           ? &costs[c].best[pmax]
+                                           : NULL;
                 /* Mode 3 also trials the best predictor of
                  * each coarser partition order whose Rice
                  * total is within 1.5x of the context-Rice
@@ -1751,16 +2177,65 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                  * keeps the original two candidates, so a
                  * level-3 encode's mode-2 trial reproduces
                  * the payload-v3 result exactly. */
-                if (coupling_best < pcm_len && trial_mode == 3) {
-                    int pp;
-                    for (pp = 0; pp < pmax; pp++)
-                        cand[ncand++] =
-                            (costs[c].have[pp] &&
-                             costs[c].have_ctx &&
-                             costs[c].best_total[pp] * 2 <=
-                                 costs[c].best_ctx_total * 3)
-                                ? &costs[c].best[pp]
-                                : NULL;
+                    if (coupling_best < pcm_len &&
+                        trial_mode == 3) {
+                        int pp;
+                        for (pp = 0; pp < pmax; pp++)
+                            std_cand[nstd++] =
+                                (costs[c].have[pp] &&
+                                 costs[c].have_ctx &&
+                                 costs[c].best_total[pp] * 2 <=
+                                     costs[c].best_ctx_total * 3)
+                                    ? &costs[c].best[pp]
+                                    : NULL;
+                    }
+                    for (si = 0; si < nstd; si++) {
+                        if (std_cand[si] == NULL) {
+                            cand[ncand++] = NULL;
+                            continue;
+                        }
+                        memset(&candv[ncand], 0,
+                               sizeof(candv[ncand]));
+                        candv[ncand].type = std_cand[si]->type;
+                        candv[ncand].order = std_cand[si]->order;
+                        candv[ncand].shift = std_cand[si]->shift;
+                        memcpy(candv[ncand].coef,
+                               std_cand[si]->coef,
+                               sizeof(std_cand[si]->coef));
+                        cand[ncand] = &candv[ncand];
+                        ncand++;
+                    }
+                    /* Mode 4 extra predictor candidates. */
+                    if (trial_mode == 4 &&
+                        coupling_best < pcm_len && ncand > 0 &&
+                        cand[0] != NULL) {
+                        int data_id0 = ch_count == 2
+                                           ? stereo_data_id(
+                                                 coupling, c)
+                                           : -1;
+                        extra_cands local_extra;
+                        const extra_cands *ec;
+                        if (data_id0 >= 0) {
+                            if (!extra_cache[data_id0].done)
+                                gen_extra_candidates(
+                                    work + (size_t)c * n, n,
+                                    depth, cand[0], ws.win,
+                                    &extra_cache[data_id0]);
+                            ec = &extra_cache[data_id0];
+                        } else {
+                            memset(&local_extra, 0,
+                                   sizeof(local_extra));
+                            gen_extra_candidates(
+                                work + (size_t)c * n, n, depth,
+                                cand[0], ws.win, &local_extra);
+                            ec = &local_extra;
+                        }
+                        for (si = 0; si < ec->n; si++) {
+                            candv[ncand] = ec->cand[si];
+                            cand[ncand] = &candv[ncand];
+                            ncand++;
+                        }
+                    }
                 }
                 for (ci = 0; ci < ncand; ci++) {
                     size_t w, w_max, rem_min;
@@ -1829,8 +2304,8 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                         if (ce != NULL && w_max <= ce->lb)
                             continue;
                     }
-                    if (resid_cache != NULL &&
-                        cand[ci]->type == 4) {
+                    if (resid_cache != NULL && trial_mode < 4 &&
+                        ci < 5 && cand[ci]->type == 4) {
                         int slot = c * 5 + ci;
                         if (resid_cache[slot] == NULL)
                             resid_cache[slot] =
@@ -1845,9 +2320,21 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                     cand[ci]->shift ||
                                 memcmp(resid_key[slot].coef,
                                        cand[ci]->coef,
-                                       sizeof(cand[0]->coef)) !=
+                                       sizeof(resid_key[slot]
+                                                  .coef)) !=
                                     0) {
-                                resid_key[slot] = *cand[ci];
+                                memset(&resid_key[slot], 0,
+                                       sizeof(resid_key[slot]));
+                                resid_key[slot].type =
+                                    cand[ci]->type;
+                                resid_key[slot].order =
+                                    cand[ci]->order;
+                                resid_key[slot].shift =
+                                    cand[ci]->shift;
+                                memcpy(resid_key[slot].coef,
+                                       cand[ci]->coef,
+                                       sizeof(resid_key[slot]
+                                                  .coef));
                                 resid_done[slot] = 0;
                             }
                             resid = resid_cache[slot];
@@ -1913,6 +2400,7 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                 memcpy(adapt_best, adapt_trial, tpos);
                 adapt_total = tpos;
             }
+        }
         }
     }
     if (!have_best ||
@@ -2025,8 +2513,15 @@ static size_t parse_header(const uint8_t *data, size_t len,
         *p = (data[0] >> 2) & 3u;
         *entropy = (data[0] >> 4) & 3u;
         if (data[0] & 0x40u) {
-            if ((*entropy != 2 && *entropy != 3) || *p != 0)
+            /* Payload v5 (entropy mode 4): partition-order
+             * field 1, entropy field 3. */
+            if (*p == 1 && *entropy == 3) {
+                *entropy = 4;
+                *p = 0;
+            } else if ((*entropy != 2 && *entropy != 3) ||
+                       *p != 0) {
                 return 0;
+            }
         } else {
             if (*entropy > 1)
                 return 0;
@@ -2214,7 +2709,7 @@ int zvx_audio_decode(const uint8_t *data, size_t len,
         int shift = AUDIO_LPC_SHIFT;
         int part_k[8] = { 0 };
         int ctx_k[4] = { 0 };
-        int16_t coef[AUDIO_MAX_ORDER] = { 0 };
+        int16_t coef[AUDIO_MAX_ORDER4] = { 0 };
         bit_reader br;
         int32_t lo = -(1 << (depth - 1));
         int32_t hi = (1 << (depth - 1)) - 1;
@@ -2223,9 +2718,30 @@ int zvx_audio_decode(const uint8_t *data, size_t len,
         type = data[pos] & 7u;
         k = data[pos] >> 3;
         pos++;
-        if (type > 5)
+        if (type > 6)
             goto done;
-        if (type == 4) {
+        if (type == 6) {
+            /* Long LPC (payload v5 only): order-1 byte,
+             * shift byte, coefficients. */
+            int j;
+            if (entropy != 4 || k != 0)
+                goto done;
+            if (len - pos < 2)
+                goto done;
+            order = data[pos] + 1;
+            shift = data[pos + 1];
+            pos += 2;
+            if (order > AUDIO_MAX_ORDER4 || shift < 8 ||
+                shift > 15)
+                goto done;
+            if (len - pos < 2 * (size_t)order)
+                goto done;
+            for (j = 0; j < order; j++) {
+                coef[j] = (int16_t)((uint16_t)data[pos] |
+                                    ((uint16_t)data[pos + 1] << 8));
+                pos += 2;
+            }
+        } else if (type == 4) {
             int j;
             if (pos >= len)
                 goto done;
@@ -2364,8 +2880,11 @@ int zvx_audio_decode(const uint8_t *data, size_t len,
                     r = sign ? (int64_t)m : -(int64_t)m;
                 }
                 {
-                    int64_t val = predict(x, idx, type, coef,
-                                          order, shift) + r;
+                    int64_t val =
+                        predict_r(x, idx,
+                                  type == 6 ? 4 : type, coef,
+                                  order, shift, entropy == 4) +
+                        r;
                     if (val < lo || val > hi)
                         goto done;
                     x[idx] = (int32_t)val;

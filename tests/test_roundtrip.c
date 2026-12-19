@@ -8322,6 +8322,7 @@ static void test_audio_v3(void)
     static uint8_t out1[sizeof(pcm) + 4096];
     static uint8_t out2[sizeof(pcm) + 4096];
     static uint8_t out3[sizeof(pcm) + 4096];
+    static uint8_t out4[sizeof(pcm) + 4096];
     static uint8_t dec[sizeof(pcm)];
     unsigned rng = 777;
     int i, c, cfg;
@@ -8340,7 +8341,7 @@ static void test_audio_v3(void)
     ai.sample_rate = 44100;
     for (cfg = 0; cfg < (int)(sizeof(cfgs) / sizeof(cfgs[0]));
          cfg++) {
-        size_t plen, w1, w2, w3, need;
+        size_t plen, w1, w2, w3, w4, need;
         char name[64];
         ai.channels = (uint16_t)cfgs[cfg].chans;
         ai.bits_per_sample = (uint8_t)cfgs[cfg].bits;
@@ -8394,6 +8395,18 @@ static void test_audio_v3(void)
         snprintf(name, sizeof(name), "v4 cfg%d roundtrip", cfg);
         CHECK(need == plen &&
                   zvx_audio_decode(out3, w3, &ai, dec, need) == 0 &&
+                  memcmp(dec, pcm, plen) == 0,
+              name);
+        /* Payload v5 (level 4): never larger than level 3,
+         * round-trips bit-exact. */
+        w4 = zvx_audio_encode_ex(pcm, plen, &ai, out4,
+                                 sizeof(out4), 4);
+        snprintf(name, sizeof(name), "v5 cfg%d no-regress", cfg);
+        CHECK(w4 != 0 && w4 <= w3, name);
+        need = zvx_audio_decoded_size(out4, w4, &ai);
+        snprintf(name, sizeof(name), "v5 cfg%d roundtrip", cfg);
+        CHECK(need == plen &&
+                  zvx_audio_decode(out4, w4, &ai, dec, need) == 0 &&
                   memcmp(dec, pcm, plen) == 0,
               name);
         need = zvx_audio_decoded_size(out2, w2, &ai);
@@ -8458,7 +8471,8 @@ static void test_audio_v3(void)
              * mode-3 headers rejected; level-3 small-cap
              * sweep clean. */
             CHECK(w3 > 0 && (out3[0] & 0xc0u) == 0xc0u &&
-                      ((out3[0] >> 4) & 3u) == 3u,
+                      ((out3[0] >> 4) & 3u) == 3u &&
+                      ((out3[0] >> 2) & 3u) == 0u,
                   "v4: refined header emitted");
             CHECK(w3 < w2, "v4: refined beats v3 payload");
             {
@@ -8506,6 +8520,88 @@ static void test_audio_v3(void)
                 }
                 CHECK(ok, "v4: small-cap sweep clean");
             }
+            /* Payload v5 on smooth stereo: mode 4 must win
+             * and emit the v5 header (bits 7+6, partition
+             * field 1, entropy field 3); corrupt v5 headers
+             * rejected; level-4 small-cap sweep clean. */
+            CHECK(w4 > 0 && (out4[0] & 0xc0u) == 0xc0u &&
+                      ((out4[0] >> 2) & 3u) == 1u &&
+                      ((out4[0] >> 4) & 3u) == 3u,
+                  "v5: mode-4 header emitted");
+            CHECK(w4 < w3, "v5: mode 4 beats v4 payload");
+            {
+                uint8_t save = out4[0];
+                out4[0] = (uint8_t)((save & 0xf3u) | (2u << 2));
+                CHECK(zvx_audio_decode(out4, w4, &ai, dec,
+                                       plen) != 0,
+                      "v5: partition field 2 rejected");
+                out4[0] = (uint8_t)((save & 0xcfu) | (2u << 4));
+                CHECK(zvx_audio_decode(out4, w4, &ai, dec,
+                                       plen) != 0,
+                      "v5: entropy 2 with p=1 rejected");
+                out4[0] = (uint8_t)(save & ~0x40u);
+                CHECK(zvx_audio_decode(out4, w4, &ai, dec,
+                                       plen) != 0,
+                      "v5: header without bit6 rejected");
+                out4[0] = save;
+                CHECK(zvx_audio_decode(out4, w4 - 1, &ai, dec,
+                                       plen) != 0,
+                      "v5: truncated payload rejected");
+            }
+            {
+                static uint8_t small[8192];
+                size_t cap;
+                int ok = 1;
+                for (cap = w4 > 600 ? w4 - 600 : 0;
+                     cap <= w4 + 8 && cap + 64 <= sizeof(small);
+                     cap += cap < w4 - 8 ? 7 : 1) {
+                    size_t w, j;
+                    memset(small, 0xa5, sizeof(small));
+                    w = zvx_audio_encode_ex(pcm, plen, &ai,
+                                            small, cap, 4);
+                    if (w > cap)
+                        ok = 0;
+                    for (j = cap; j < cap + 64; j++)
+                        if (small[j] != 0xa5)
+                            ok = 0;
+                    if (w != 0 &&
+                        (zvx_audio_decoded_size(small, w,
+                                                &ai) != plen ||
+                         zvx_audio_decode(small, w, &ai, dec,
+                                          plen) != 0 ||
+                         memcmp(dec, pcm, plen) != 0))
+                        ok = 0;
+                }
+                CHECK(ok, "v5: small-cap sweep clean");
+            }
+            /* Corrupt type-6 (long LPC) payloads, mono:
+             * header 0xf4 = v5, 16 samples. Order/shift out
+             * of range, k != 0, type 6 outside mode 4 and
+             * truncated coefficients must all reject. */
+            {
+                static const uint8_t bad[][9] = {
+                    { 0xf4,16,6,64,13,0,0,0,0 },  /* order 65 */
+                    { 0xf4,16,6,0,7,0,0,0,0 },    /* shift 7 */
+                    { 0xf4,16,6,0,16,0,0,0,0 },   /* shift 16 */
+                    { 0xf4,16,0x0e,0,13,0,0,0,0 },/* k != 0 */
+                    { 0xe0,16,6,0,13,0,0,0,0 },   /* mode 3 */
+                    { 0xf4,16,6,15,13,0,0,0,0 },  /* trunc. */
+                    { 0xf8,16,0,0,0,0,0,0,0 },    /* p = 2 */
+                };
+                zvx_audio_info mai;
+                uint8_t mout[64];
+                size_t bi;
+                int ok = 1;
+                memset(&mai, 0, sizeof(mai));
+                mai.sample_rate = 44100; mai.channels = 1;
+                mai.bits_per_sample = 16;
+                for (bi = 0; bi < sizeof(bad) / sizeof(bad[0]);
+                     bi++)
+                    if (zvx_audio_decode(bad[bi], 9, &mai, mout,
+                                         sizeof(mout)) == 0)
+                        ok = 0;
+                CHECK(ok, "v5: corrupt type-6 rejected");
+            }
         }
     }
 }
@@ -8515,7 +8611,7 @@ static void test_v26_audio(void)
     zvx_video_info vi;
     zvx_audio_info ai;
     static uint8_t pcm[8192 * 3 * 3];
-    uint32_t plen27 = 0;
+    uint32_t plen27 = 0, plen28 = 0;
     unsigned rng = 4242;
     int i, c;
 
@@ -8526,14 +8622,14 @@ static void test_v26_audio(void)
     ai.sample_rate = 44100; ai.channels = 2;
     ai.bits_per_sample = 16;
 
-    /* Version selection: audio -> 28, video-only -> 25/3. */
-    CHECK(zvx_container_version_for_stream(&vi, &ai) == 28,
-          "v28: version_for_stream RGB+audio");
+    /* Version selection: audio -> 29, video-only -> 25/3. */
+    CHECK(zvx_container_version_for_stream(&vi, &ai) == 29,
+          "v29: version_for_stream RGB+audio");
     CHECK(zvx_container_version_for_stream(&vi, NULL) == 25,
           "v26: version_for_stream RGB only");
     vi.bit_depth = 10;
-    CHECK(zvx_container_version_for_stream(&vi, &ai) == 28,
-          "v28: version_for_stream HDR+audio");
+    CHECK(zvx_container_version_for_stream(&vi, &ai) == 29,
+          "v29: version_for_stream HDR+audio");
     CHECK(zvx_container_version_for_stream(&vi, NULL) == 3,
           "v26: version_for_stream HDR only");
     CHECK(zvx_container_version_for(&vi) == 3,
@@ -8543,8 +8639,8 @@ static void test_v26_audio(void)
         FILE *f = tmpfile();
         CHECK(f != NULL &&
                   zvx_write_header_ex(f, &vi, &ai, 24) != ZVX_OK &&
-                  zvx_write_header_ex(f, &vi, &ai, 29) != ZVX_OK,
-              "v28: write_header_ex rejects other versions");
+                  zvx_write_header_ex(f, &vi, &ai, 30) != ZVX_OK,
+              "v29: write_header_ex rejects other versions");
         if (f != NULL)
             fclose(f);
     }
@@ -8662,6 +8758,7 @@ static void test_v26_audio(void)
         CHECK(rc == ZVX_OK && coded == 1 && plen <= 4096 * 4 &&
                   plen <= plen27,
               "v28: audio coded, never regresses vs v27");
+        plen28 = plen;
         entries[1].payload_len = plen;
         entries[1].coded = (uint8_t)coded;
         CHECK(f != NULL &&
@@ -8687,7 +8784,8 @@ static void test_v26_audio(void)
                       rs.last_audio_coded == 1 &&
                       payload_len == plen &&
                       payload_len > 0 &&
-                      ((payload[0] >> 4) & 3u) == 3u,
+                      ((payload[0] >> 4) & 3u) == 3u &&
+                      ((payload[0] >> 2) & 3u) == 0u,
                   "v28: frame back, payload v4 header");
             rc = zvx_decode_audio_payload(payload, payload_len,
                                           &ai2, out, 4096 * 4,
@@ -8695,6 +8793,79 @@ static void test_v26_audio(void)
             CHECK(rc == ZVX_OK && out_len == 4096 * 4 &&
                       memcmp(out, pcm, 4096 * 4) == 0,
                   "v28: bit-exact");
+            free(out);
+            free(payload);
+            fclose(f);
+        }
+    }
+
+    /* Container v29: same stream, payload v5 exact choice --
+     * coded, never larger than PCM, header/index/read back. */
+    {
+        FILE *f = tmpfile();
+        zvx_container_state ws, rs;
+        zvx_video_info vi2;
+        zvx_audio_info ai2;
+        zvx_index_entry entries[2];
+        int coded = 0, has_audio = 0, version = 0, rc;
+        uint32_t plen = 0, frame_no = 0;
+        uint8_t type = 0, *payload = NULL;
+        size_t payload_len = 0;
+        memset(entries, 0, sizeof(entries));
+        zvx_container_state_init(&ws, 29);
+        rc = f != NULL ? zvx_write_header_ex(f, &vi, &ai, 29)
+                       : ZVX_ERR_IO;
+        entries[0].frame_no = 0;
+        entries[0].offset = f != NULL ? (uint64_t)ftell(f) : 0;
+        entries[0].type = 'V'; entries[0].keyframe = 1;
+        entries[0].payload_len = 3;
+        if (rc == ZVX_OK)
+            rc = zvx_write_frame_header_ex(f, &ws, 'V', 0, 3);
+        if (rc == ZVX_OK && fwrite("vid", 1, 3, f) != 3)
+            rc = -1;
+        entries[1].frame_no = 0;
+        entries[1].offset = f != NULL ? (uint64_t)ftell(f) : 0;
+        entries[1].type = 'A';
+        if (rc == ZVX_OK)
+            rc = zvx_write_audio_frame(f, &ws, &ai, 0, pcm,
+                                       4096 * 4, &coded, &plen);
+        CHECK(rc == ZVX_OK && coded == 1 && plen <= 4096 * 4 &&
+                  plen <= plen28,
+              "v29: audio coded, never regresses vs v28");
+        entries[1].payload_len = plen;
+        entries[1].coded = (uint8_t)coded;
+        CHECK(f != NULL &&
+                  zvx_write_index_ex(f, entries, 2, NULL, 0,
+                                     29) == 0,
+              "v29: packed index");
+        if (f != NULL) {
+            uint8_t *out = (uint8_t *)malloc(4096 * 4);
+            size_t out_len = 0;
+            rewind(f);
+            rc = zvx_read_header_ex(f, &vi2, &ai2, &has_audio,
+                                    &version);
+            CHECK(rc == ZVX_OK && version == 29 && has_audio,
+                  "v29: header back");
+            zvx_container_state_init(&rs, version);
+            rc = zvx_read_frame_ex(f, &rs, &type, &frame_no,
+                                   &payload, &payload_len);
+            free(payload);
+            payload = NULL;
+            rc = zvx_read_frame_ex(f, &rs, &type, &frame_no,
+                                   &payload, &payload_len);
+            CHECK(rc == ZVX_OK && type == 'A' &&
+                      rs.last_audio_coded == 1 &&
+                      payload_len == plen &&
+                      payload_len > 0 &&
+                      ((payload[0] >> 4) & 3u) == 3u &&
+                      ((payload[0] >> 2) & 3u) == 1u,
+                  "v29: frame back, payload v5 header");
+            rc = zvx_decode_audio_payload(payload, payload_len,
+                                          &ai2, out, 4096 * 4,
+                                          &out_len);
+            CHECK(rc == ZVX_OK && out_len == 4096 * 4 &&
+                      memcmp(out, pcm, 4096 * 4) == 0,
+                  "v29: bit-exact");
             free(out);
             free(payload);
             fclose(f);

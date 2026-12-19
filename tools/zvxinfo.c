@@ -121,7 +121,7 @@ int main(int argc, char **argv)
              * 8, v21+ 8-bit RGB in byte 0 (flags bit 0 =
              * predicted); v1 frames are all keyframes.
              * HDR/alpha payloads are the v3 codec (byte 8)
-             * in container v3 and v26-v28 alike. */
+             * in container v3 and v26-v29 alike. */
             if ((version >= 21 && vi.bit_depth == 8 &&
                  !vi.has_alpha && payload_len >= 1 &&
                  (payload[0] & 0x01) != 0) ||

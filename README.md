@@ -11,7 +11,7 @@ decodes faster.
 
 | | |
 |---|---|
-| **Version** | v0.52 (container v28 with audio; v25/v3 video-only) |
+| **Version** | v0.53 (container v29 with audio; v25/v3 video-only) |
 | **Extension / magic** | `.zvx` / `ZVX1` |
 | **Implementation** | C11, no dependencies |
 | **License** | MIT |
@@ -255,6 +255,39 @@ ERR_BUFFER. Intra residuals are now wrapped modulo the
 alphabet size and unwrapped on decode (a no-op for every
 previously valid pixel, so bench output is unchanged);
 a correlated-noise regression test covers it.
+v0.53 is a coded-audio size release (container v29,
+written only for streams with audio; video-only files
+stay byte-identical v25/v3 and bench video sizes are
+unchanged). Audio payload v5 (entropy mode 4) refines
+the payload-v4 adaptive contexts -- previous-residual
+magnitude class on |prev| instead of zigzag, lower-bit
+position class capped at 4, parent-context probability
+mixing (4:1), slower count-based adaptation with a
+minimum step, flag probabilities initialised by class --
+rounds LPC prediction to nearest, and trials extra
+long-LPC predictor candidates (orders up to 64, Hann/
+rectangular/Welch analyses, proxy-gated) alongside the
+standard pool. The level-3 trials run first and mode 4
+is exact-chosen against them, so no frame regresses
+against payload v4, v3, v2, v1 or PCM; encode levels
+0-3 are byte-identical to v0.52. Measured 44.1 kHz
+stereo 16-bit payload bytes vs v0.52 (44100-sample and
+4096-sample frames): realistic generated suite
+(formant speech, chord music, piano, strings, pluck,
+drums, choir, mix) -1.33% aggregate, all-signal suite
+-1.35%; speech-like signals only -0.1% to -0.9%, and
+harmonic synthetic signals (piano -5.9% aggregate)
+likely flatter the long-LPC gain vs real recordings --
+the realistic aggregate is the honest guide. Mono and
+24-bit configs -0.9% to -1.5%. Disclosed cost: audio
+encode at the new level is ~1.76x v0.52 level 3
+(interleaved A/B, median of 7; range 1.32-2.20x across
+signals), decode ~1.11x. Video speed/size ideas
+measured this cycle (exact-cost abort publish interval,
+scattered-row abort order, EG-delta alt-costing abort,
+magnitude histogram merge) all came out mixed or
+slower and were rejected -- the video codec is
+unchanged. v1-v28 files still decode bit-exact.
 v0.52 is an audio-encode speed-recovery release,
 bitstream unchanged: output is byte-identical to v0.51
 at every encode level (20,161-check differential over
@@ -679,9 +712,11 @@ ideas that were measured and rejected, is in [SPEC.md](SPEC.md).
 
 ZVX is developed in small, measured, incremental releases
 (v0.2, v0.3, …), each one benchmarked against FFV1 and lossless
-x264rgb before it ships. Current state: **v0.52** — smaller than
+x264rgb before it ships. Current state: **v0.53** — smaller than
 FFV1 on real footage (0.85×), still slower; closing the speed
-gap is the active work. (v0.52 is an audio-encode
+gap is the active work. (v0.53, container v29 with audio,
+adds payload v5 to coded audio; video unchanged.
+v0.52 is an audio-encode
 speed-recovery release, byte-identical output to v0.51,
 container v28 with audio. v0.51, container v28 with audio,
 refines the adaptive-arithmetic audio contexts; video

@@ -1,6 +1,6 @@
 /* audio.h - lossless coded audio payload (container
  * v25 payload v1, v26 payload v2, v27 payload v3,
- * v28 payload v4).
+ * v28 payload v4, v29 payload v5).
  *
  * A coded audio frame payload replaces raw interleaved PCM
  * (16/24-bit little-endian, as in the audio descriptor) with:
@@ -23,7 +23,11 @@
  *     v28) is identical except entropy mode 3 (refined
  *     adaptive contexts, below), which a v3 decoder
  *     rejects because it requires mode 2 when bit 6 is
- *     set. Payloads v3/v4 must only be written into a
+ *     set. Payload v5 (container v29) is bits 7+6 set,
+ *     partition-order field 1, entropy field 3 (entropy
+ *     mode 4, below); a v4 decoder rejects it because it
+ *     requires partition order 0 when bit 6 is set.
+ *     Payloads v3/v4/v5 must only be written into a
  *     container version that postdates them; the caller
  *     gates them via the encode level.
  *   uvarint nsamples (samples per channel, >= 1)
@@ -38,8 +42,13 @@
  *       order-1 in bits 0..4, order 1..32, shift-8 in
  *       bits 5..7, then order int16 LE coefficients;
  *       prediction is floor(sum(coef[j]*x[i-1-j]) /
+ *       2^shift), except in entropy mode 4 where it is
+ *       round-to-nearest, floor((sum + 2^(shift-1)) /
  *       2^shift)), 5 = constant (every sample equals the
- *       first; no k nibbles in any mode)
+ *       first; no k nibbles in any mode), 6 = long LPC
+ *       (entropy mode 4 only; next bytes are order-1,
+ *       order 1..64, and shift 8..15, then order int16 LE
+ *       coefficients; prediction as type 4 in mode 4)
  *     [partition k nibbles, ceil(2^p / 2) bytes, p > 0]
  *     [context k nibbles, 2 bytes, entropy mode 1: k for
  *       contexts 0..3, high nibble first. The context of a
@@ -97,7 +106,27 @@
  *       Mode 3 rate depends on how many symbols the
  *       context has coded: shift 1, 2, 3, 4, 5 for counts
  *       0, 1-2, 3-6, 7-14, 15-62, then 6 (count capped
- *       at 255). Renormalisation and
+ *       at 255). Mode 4 (1122 contexts) keeps the mode 3
+ *       layout with pc = min(bitlen(|prev_r|), 7) and
+ *       lower bits 448 + ((pc*7 + min(distance, 6))*2 +
+ *       bit above)*5 + min(bit position, 4) ([448, 1008)),
+ *       and mixes each context probability with a coarser
+ *       parent context in [1008, 1122) (flag: pc; sign:
+ *       pc and prev sign class; class: position; lower:
+ *       distance, bit above and position class):
+ *       p_used = (4*p_ctx + p_parent) / 5 (integer
+ *       division). Mode 4 rate by count: shift 1, 2, 3,
+ *       4, 5 for counts 0, 1-2, 3-8, 9-24, 25-94, then 6,
+ *       with lower-bit contexts one shift slower; the
+ *       context update has a minimum step of 1 (p +=
+ *       ((4096-p)>>rate)+1 or p -= (p>>rate)+1, same
+ *       clamps); parent probabilities adapt with the same
+ *       schedule but no lower offset and no minimum step.
+ *       Mode 4 flag contexts start at p1 = 3000, 2200,
+ *       1400, 900, 600, 450, 350, 300 by pc 0..7; parent
+ *       class contexts start like class contexts; all
+ *       other initial probabilities as above.
+ *       Renormalisation and
  *       flush are the standard WNC E1/E2/E3 rules with
  *       pending-bit counting; the stream is zero-padded
  *       to a byte. Decoders accept trailing slack in
@@ -124,7 +153,15 @@
  * partition orders, gated to Rice totals within 1.5x of
  * the context-Rice best) and the smallest finished
  * payload wins, so a level-3 frame never regresses
- * against payload v3 either. */
+ * against payload v3 either. At encode level 4 the
+ * level-3 trials run first, then mode 4 is trialled
+ * (best context-Rice + best partitioned-Rice candidates
+ * plus extra LPC candidates from Hann/rectangular/
+ * Welch-window analyses at orders up to 64, proxy-gated;
+ * the coarser-partition candidates are mode-3-only) and
+ * exact-chosen, so a
+ * level-4 frame never regresses against level 3.
+ * Levels 0-3 output is byte-identical to v0.52. */
 #ifndef ZVX_AUDIO_H
 #define ZVX_AUDIO_H
 
@@ -142,9 +179,12 @@
  * 1 = payload v2 allowed (coupling modes, context Rice),
  * 2 = payload v3 allowed (adaptive arithmetic),
  * 3 = payload v4 allowed (refined adaptive contexts;
- * both adaptive modes trialled, exact choice). Levels
- * 0-2 output is byte-identical to v0.50. The caller must
- * pass the level its container version supports. */
+ * both adaptive modes trialled, exact choice),
+ * 4 = payload v5 allowed (mode 4 contexts, rounded LPC,
+ * extra predictor candidates; exact choice against
+ * level 3). Levels 0-3 output is byte-identical to
+ * v0.52. The caller must pass the level its container
+ * version supports. */
 size_t zvx_audio_encode(const uint8_t *pcm, size_t pcm_len,
                         const zvx_audio_info *ai, uint8_t *out,
                         size_t out_cap);
