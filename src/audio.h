@@ -1,5 +1,6 @@
 /* audio.h - lossless coded audio payload (container
- * v25 payload v1, v26 payload v2, v27 payload v3).
+ * v25 payload v1, v26 payload v2, v27 payload v3,
+ * v28 payload v4).
  *
  * A coded audio frame payload replaces raw interleaved PCM
  * (16/24-bit little-endian, as in the audio descriptor) with:
@@ -18,9 +19,13 @@
  *     decoder rejects bit 6 as reserved): bits 0..1
  *     coupling mode as v2, bits 2..3 partition order
  *     (must be 0), bits 4..5 entropy mode (must be 2 =
- *     adaptive arithmetic, below). Payload v3 must only
- *     be written into a container version that postdates
- *     it; the caller gates it via the encode level.
+ *     adaptive arithmetic, below). Payload v4 (container
+ *     v28) is identical except entropy mode 3 (refined
+ *     adaptive contexts, below), which a v3 decoder
+ *     rejects because it requires mode 2 when bit 6 is
+ *     set. Payloads v3/v4 must only be written into a
+ *     container version that postdates them; the caller
+ *     gates them via the encode level.
  *   uvarint nsamples (samples per channel, >= 1)
  *   one byte-aligned substream per channel:
  *     u8: bits 0..2 predictor type, bits 3..7 Rice parameter
@@ -48,7 +53,7 @@
  *       residuals (unary quotient, then k remainder bits),
  *       zero-padded to a byte boundary. Type 5 stores only
  *       the first sample.
- *     Entropy mode 2 replaces the k nibbles and Rice
+ *     Entropy modes 2 and 3 replace the k nibbles and Rice
  *       bitstream with: uvarint arithmetic-stream length,
  *       the warmup samples bit-packed as above and
  *       zero-padded to a byte boundary (type 5: the single
@@ -61,23 +66,38 @@
  *       magnitude class min(bitlen(prev_zz), 7) plus
  *       symbol-specific features (previous zero/sign,
  *       class position, lower-bit distance from the MSB
- *       and the bit above). The k field of the type byte
+ *       and the bit above); mode 3 refines the contexts
+ *       with the recent residual history (below). The k
+ *       field of the type byte
  *       is zero in this mode. Exact coder (normative):
  *       32-bit low/high, split = low + ((range *
  *       (4096 - p1)) >> 12), bit 0 takes [low, split),
  *       bit 1 [split, high]; p1 is a 12-bit adaptive
  *       probability per context, updated after each bit
- *       by p += (4096-p)>>5 (bit 1) or p -= p>>5 (bit 0),
- *       clamped to [16, 4080]; initial p1 = 2048 except
- *       magnitude-class contexts (64..159), which start
- *       at 1536/1024/768/512 by class position 0/1/2/>=3.
- *       Contexts (pc = min(bitlen(prev_zz), 7)): zero
- *       flag pc*2 + (prev_r == 0); sign 16 + pc*3 +
- *       (prev_r < 0 ? 0 : prev_r == 0 ? 1 : 2), bit =
- *       (r > 0); magnitude class 64 + pc*12 +
- *       min(position, 11), unary ones then a zero;
- *       lower bits 160 + (pc*7 + min(distance from the
- *       MSB, 6))*2 + bit above. Renormalisation and
+ *       by p += (4096-p)>>rate (bit 1) or p -= p>>rate
+ *       (bit 0), clamped to [16, 4080]; initial p1 = 2048
+ *       except magnitude-class contexts, which start at
+ *       1536/1024/768/512 by class position 0/1/2/>=3.
+ *       Mode 2 rate is fixed at 5. Contexts (pc =
+ *       min(bitlen(prev_zz), 7)): zero flag pc*2 +
+ *       (prev_r == 0); sign 16 + pc*3 + (prev_r < 0 ? 0 :
+ *       prev_r == 0 ? 1 : 2), bit = (r > 0); magnitude
+ *       class 64 + pc*12 + min(position, 11), unary ones
+ *       then a zero; lower bits 160 + (pc*7 +
+ *       min(distance from the MSB, 6))*2 + bit above.
+ *       Mode 3 (784 contexts): zero flag pc*16 + the
+ *       zero/nonzero pattern of the previous four
+ *       residuals as bits 8/4/2/1 (newest first); sign
+ *       128 + ((pc*3 + s(prev)) * 3 + s(prev2)) * 3 +
+ *       s(prev3), where s() is the sign class 0 negative,
+ *       1 zero, 2 positive; magnitude class 352 + pc*12 +
+ *       min(position, 11); lower bits 448 + ((pc*7 +
+ *       min(distance, 6))*2 + bit above)*3 + min(bit
+ *       position, 2). Residuals before the first are zero.
+ *       Mode 3 rate depends on how many symbols the
+ *       context has coded: shift 1, 2, 3, 4, 5 for counts
+ *       0, 1-2, 3-6, 7-14, 15-62, then 6 (count capped
+ *       at 255). Renormalisation and
  *       flush are the standard WNC E1/E2/E3 rules with
  *       pending-bit counting; the stream is zero-padded
  *       to a byte. Decoders accept trailing slack in
@@ -98,7 +118,13 @@
  * adaptive mode is actually encoded for the best predictor
  * candidates of each coupling and emitted only when the
  * finished payload is strictly smaller than the best
- * v1/v2 payload, so it cannot regress a frame either. */
+ * v1/v2 payload, so it cannot regress a frame either.
+ * At encode level 3 both adaptive modes are trialled
+ * (mode 3 with extra predictor candidates from coarser
+ * partition orders, gated to Rice totals within 1.5x of
+ * the context-Rice best) and the smallest finished
+ * payload wins, so a level-3 frame never regresses
+ * against payload v3 either. */
 #ifndef ZVX_AUDIO_H
 #define ZVX_AUDIO_H
 
@@ -114,8 +140,11 @@
  * zvx_audio_encode emits payload v1 only (byte-identical to
  * v0.48). _ex takes an encode level: 0 = payload v1,
  * 1 = payload v2 allowed (coupling modes, context Rice),
- * 2 = payload v3 allowed (adaptive arithmetic). The caller
- * must pass the level its container version supports. */
+ * 2 = payload v3 allowed (adaptive arithmetic),
+ * 3 = payload v4 allowed (refined adaptive contexts;
+ * both adaptive modes trialled, exact choice). Levels
+ * 0-2 output is byte-identical to v0.50. The caller must
+ * pass the level its container version supports. */
 size_t zvx_audio_encode(const uint8_t *pcm, size_t pcm_len,
                         const zvx_audio_info *ai, uint8_t *out,
                         size_t out_cap);

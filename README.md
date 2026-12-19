@@ -11,7 +11,7 @@ decodes faster.
 
 | | |
 |---|---|
-| **Version** | v0.50 (container v27 with audio; v25/v3 video-only) |
+| **Version** | v0.51 (container v28 with audio; v25/v3 video-only) |
 | **Extension / magic** | `.zvx` / `ZVX1` |
 | **Implementation** | C11, no dependencies |
 | **License** | MIT |
@@ -255,6 +255,38 @@ ERR_BUFFER. Intra residuals are now wrapped modulo the
 alphabet size and unwrapped on decode (a no-op for every
 previously valid pixel, so bench output is unchanged);
 a correlated-noise regression test covers it.
+v0.51 is a coded-audio size release (container v28,
+written only for streams with audio; video-only files
+stay byte-identical v25/v3 and bench video sizes are
+unchanged). Audio payload v4 refines the adaptive
+arithmetic contexts of payload v3 with residual history
+(zero flag on the previous four residuals' zero pattern,
+sign on the previous three sign classes, lower bits on
+bit-position class; 784 contexts) and count-based
+adaptation rates; both adaptive modes are actually
+encoded and the smallest finished payload wins, so no
+frame regresses against payload v3, v2, v1 or PCM.
+Measured 44.1 kHz stereo 16-bit, 1 s, payload bytes vs
+v0.50: music-like 29,800 -> 28,069 (-5.8%), transient
+15,464 -> 12,350 (-20.1%), quiet 12,360 -> 10,946
+(-11.4%), correlated -2.2%, sine -0.9%; speech-like,
+silence, noise and DC unchanged (exact choice keeps the
+v3 form). On more realistic generated signals (formant
+speech, chord/kick music, inharmonic piano) the gain is
+-1.1% to -4.5% -- the honest guide for real audio, since
+the quiet/transient synthetic gains are inflated by
+zero/sign periodicity. At the zvxenc 4096-sample frame
+size: music-like -5.5%, transient -22.2%, quiet -12.3%,
+speech-like -0.6%. Disclosed cost: trialling both
+adaptive modes makes audio encode roughly 1.6-2.3x the
+v0.50 time at 4096-sample frames (hundreds of ms per
+second of stereo audio on this VM); decode is
+comparable to payload v3.
+Video speed ideas measured this cycle (branchless
+decode renorm, exact-cost clones, unroll pragmas,
+restrict qualifiers) all came out neutral-to-slower in
+interleaved A/B and were rejected -- the video codec is
+unchanged. v1-v27 files still decode bit-exact.
 v0.50 is a coded-audio size release (container v27,
 written only for streams with audio; video-only files
 stay byte-identical v25/v3 and bench video sizes are
@@ -622,9 +654,11 @@ ideas that were measured and rejected, is in [SPEC.md](SPEC.md).
 
 ZVX is developed in small, measured, incremental releases
 (v0.2, v0.3, …), each one benchmarked against FFV1 and lossless
-x264rgb before it ships. Current state: **v0.50** — smaller than
+x264rgb before it ships. Current state: **v0.51** — smaller than
 FFV1 on real footage (0.85×), still slower; closing the speed
-gap is the active work. (v0.50, container v27 with audio,
+gap is the active work. (v0.51, container v28 with audio,
+refines the adaptive-arithmetic audio contexts; video
+unchanged. v0.50, container v27 with audio,
 adds adaptive arithmetic residual coding to coded audio;
 video sizes unchanged, encode ~-1%. v0.49, container v26
 with audio, adds left/side + right/side coupling and

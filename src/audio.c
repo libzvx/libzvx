@@ -1,5 +1,6 @@
 /* audio.c - lossless coded audio payload (container
- * v25 payload v1, v26 payload v2).
+ * v25 payload v1, v26 payload v2, v27 payload v3,
+ * v28 payload v4).
  * See audio.h for the format. */
 #include "audio.h"
 
@@ -831,7 +832,8 @@ static size_t encode_channel(const int32_t *x, size_t n, int depth,
 }
 
 
-/* ---- Adaptive entropy mode (payload v3, entropy mode 2) ----
+/* ---- Adaptive entropy modes (payload v3 mode 2,
+ * payload v4 mode 3) ----
  *
  * Scouted v0.50: on the established synthetic signals the
  * residual distribution is far from the geometric shape Rice
@@ -851,37 +853,58 @@ static size_t encode_channel(const int32_t *x, size_t n, int depth,
  * the sign sees the previous sign class, the class unary
  * sees its position, and a lower bit sees its distance from
  * the magnitude MSB and the bit above it. Probabilities
- * adapt per context with a fixed learning rate; encoder and
- * decoder adapt identically, so nothing is signalled.
+ * adapt per context (fixed rate in mode 2, count-based
+ * rate and history-refined contexts in mode 3; see the
+ * context layout below); encoder and decoder adapt
+ * identically, so nothing is signalled.
  *
  * Channel substream: type byte (k field zero), LPC header
  * if any, uvarint arithmetic-stream length, warmup samples
  * bit-packed and zero-padded to a byte boundary (type 5:
  * the single sample, length 0), then the arithmetic stream.
- * The encoder actually encodes this mode for the best
- * predictor candidates of every coupling and emits it only
- * when the finished payload is strictly smaller than the
- * best v1/v2 payload, so no frame can regress. */
+ * The encoder actually encodes these modes for the best
+ * predictor candidates of every coupling and emits the
+ * result only when the finished payload is strictly
+ * smaller than the best v1/v2 payload, so no frame can
+ * regress. */
 
 #define ADAPT_RATE 5
-#define ADAPT_NCTX 272
-/* Context layout:
+/* Entropy mode 2 (payload v3) contexts, pc =
+ * min(bitlen(prev_zz), 7):
  *   flag:  pc*2 + prev_zero                     [0, 16)
  *   sign:  16 + pc*3 + prev_sign_class          [16, 40)
  *   class: 64 + pc*12 + min(pos, 11)            [64, 160)
- *   lower: 160 + (pc*7 + min(dist, 6))*2 + hi   [160, 272) */
-static void adapt_init(uint16_t *prob)
-{
-    int i;
-    for (i = 0; i < ADAPT_NCTX; i++)
-        prob[i] = 2048;
-    for (i = 64; i < 160; i++) {
-        int pos = (i - 64) % 12;
-        prob[i] = (uint16_t)(pos == 0 ? 1536 :
-                             pos == 1 ? 1024 :
-                             pos == 2 ? 768 : 512);
-    }
-}
+ *   lower: 160 + (pc*7 + min(dist, 6))*2 + hi   [160, 272)
+ * Entropy mode 3 (payload v4, scouted v0.51) refines the
+ * contexts with the recent residual history and adapts
+ * faster while a context is young:
+ *   flag:  pc*16 + zero pattern of the previous four
+ *          residuals (bits 8/4/2/1, newest first) [0, 128)
+ *   sign:  128 + ((pc*3 + sign class of prev) * 3 +
+ *          sign class of prev2) * 3 + sign class of
+ *          prev3                                  [128, 344)
+ *   class: 352 + pc*12 + min(pos, 11)           [352, 448)
+ *   lower: 448 + ((pc*7 + min(dist, 6))*2 + hi)*3 +
+ *          min(bit position, 2)                 [448, 784)
+ * Sign classes are 0 negative, 1 zero, 2 positive; the
+ * residuals before the first are zero. Mode 3 adaptation
+ * rate (shift) by per-context symbol count: 1, 2, 3, 4, 5
+ * for counts 0, 1-2, 3-6, 7-14, 15-62, then 6. Measured
+ * v0.51 (pure mode 3 vs mode 2, 44.1 kHz stereo 16-bit
+ * 1 s): music -5.8%, transient -20%, quiet -11%, piano
+ * -1.3% (more with the extra trial predictors below),
+ * speech2 -1.1%, music2 -4.3%; speech +0.4% and 24-bit
+ * piano +0.8% regress, so the encoder trials both modes
+ * and exact-chooses (see zvx_audio_encode_ex). */
+#define ADAPT_NCTX 784
+
+typedef struct {
+    uint16_t prob[ADAPT_NCTX];
+    uint16_t cnt[ADAPT_NCTX]; /* mode 3 adaptation counts */
+    int mode;                 /* entropy mode 2 or 3 */
+    int64_t prev_r, prev2_r, prev3_r, prev4_r;
+    uint64_t prev_zz;
+} adapt_state;
 
 static int bitlen64(uint64_t v)
 {
@@ -897,20 +920,104 @@ static int bitlen64(uint64_t v)
 #endif
 }
 
-/* One adaptive probability update; p1 in [16, 4080] so the
- * interval split always stays strictly inside (low, high]. */
-static void adapt_update(uint16_t *prob, int ctx, int bit)
+static int adapt_pc(const adapt_state *st)
 {
-    int p = prob[ctx];
+    int b = bitlen64(st->prev_zz);
+    return b > 7 ? 7 : b;
+}
+
+static int adapt_psgn(int64_t r)
+{
+    return r < 0 ? 0 : r == 0 ? 1 : 2;
+}
+
+static int ctx_flag(const adapt_state *st)
+{
+    int pc = adapt_pc(st);
+    if (st->mode == 2)
+        return pc * 2 + (st->prev_r == 0);
+    return pc * 16 + (st->prev_r == 0) * 8 +
+           (st->prev2_r == 0) * 4 + (st->prev3_r == 0) * 2 +
+           (st->prev4_r == 0);
+}
+
+static int ctx_sign(const adapt_state *st)
+{
+    int pc = adapt_pc(st);
+    if (st->mode == 2)
+        return 16 + pc * 3 + adapt_psgn(st->prev_r);
+    return 128 + ((pc * 3 + adapt_psgn(st->prev_r)) * 3 +
+                  adapt_psgn(st->prev2_r)) * 3 +
+           adapt_psgn(st->prev3_r);
+}
+
+static int ctx_class(const adapt_state *st, int pos)
+{
+    if (pos > 11)
+        pos = 11;
+    return (st->mode == 2 ? 64 : 352) + adapt_pc(st) * 12 + pos;
+}
+
+static int ctx_lower(const adapt_state *st, int dist, int hi,
+                     int j)
+{
+    if (dist > 6)
+        dist = 6;
+    if (st->mode == 2)
+        return 160 + (adapt_pc(st) * 7 + dist) * 2 + hi;
+    return 448 + ((adapt_pc(st) * 7 + dist) * 2 + hi) * 3 +
+           (j > 2 ? 2 : j);
+}
+
+static void adapt_init(adapt_state *st, int mode)
+{
+    int i, pc, pos, base = mode == 2 ? 64 : 352;
+    memset(st, 0, sizeof(*st));
+    st->mode = mode;
+    for (i = 0; i < ADAPT_NCTX; i++)
+        st->prob[i] = 2048;
+    for (pc = 0; pc < 8; pc++)
+        for (pos = 0; pos < 12; pos++)
+            st->prob[base + pc * 12 + pos] =
+                (uint16_t)(pos == 0 ? 1536 :
+                           pos == 1 ? 1024 :
+                           pos == 2 ? 768 : 512);
+}
+
+static void adapt_push(adapt_state *st, int64_t r)
+{
+    st->prev4_r = st->prev3_r;
+    st->prev3_r = st->prev2_r;
+    st->prev2_r = st->prev_r;
+    st->prev_r = r;
+    st->prev_zz = zigzag64(r);
+}
+
+/* One adaptive probability update; p1 in [16, 4080] so the
+ * interval split always stays strictly inside (low, high].
+ * Mode 2 uses the fixed rate; mode 3 adapts faster while
+ * the context is young and slower once it is well sampled
+ * (counts capped at 255; only the thresholds matter). */
+static void adapt_update(adapt_state *st, int ctx, int bit)
+{
+    int p = st->prob[ctx];
+    int rate = ADAPT_RATE;
+    if (st->mode == 3) {
+        int c = st->cnt[ctx];
+        rate = c < 1 ? 1 : c < 3 ? 2 : c < 7 ? 3 :
+               c < 15 ? 4 : c < 63 ? 5 : 6;
+        if (c < 255)
+            st->cnt[ctx] = (uint16_t)(c + 1);
+    }
     if (bit)
-        p += (4096 - p) >> ADAPT_RATE;
+        p += (4096 - p) >> rate;
     else
-        p -= p >> ADAPT_RATE;
+        p -= p >> rate;
     if (p < 16)
         p = 16;
     if (p > 4080)
         p = 4080;
-    prob[ctx] = (uint16_t)p;
+    st->prob[ctx] = (uint16_t)p;
 }
 
 typedef struct {
@@ -946,16 +1053,16 @@ static void ae_emit_pending(arith_enc *ae, int bit)
     ae->pending = 0;
 }
 
-static void ae_bit(arith_enc *ae, uint16_t *prob, int ctx, int bit)
+static void ae_bit(arith_enc *ae, adapt_state *st, int ctx, int bit)
 {
     uint64_t range = (uint64_t)ae->high - ae->low + 1;
     uint32_t split = ae->low +
-        (uint32_t)((range * (uint64_t)(4096 - prob[ctx])) >> 12);
+        (uint32_t)((range * (uint64_t)(4096 - st->prob[ctx])) >> 12);
     if (bit == 0)
         ae->high = split - 1;
     else
         ae->low = split;
-    adapt_update(prob, ctx, bit);
+    adapt_update(st, ctx, bit);
     for (;;) {
         if (ae->high < 0x80000000u) {
             ae_emit_pending(ae, 0);
@@ -1024,11 +1131,11 @@ static void ad_init(arith_dec *ad, const uint8_t *data, size_t len)
         ad->value = (ad->value << 1) | (uint32_t)ad_next_bit(ad);
 }
 
-static int ad_bit(arith_dec *ad, uint16_t *prob, int ctx)
+static int ad_bit(arith_dec *ad, adapt_state *st, int ctx)
 {
     uint64_t range = (uint64_t)ad->high - ad->low + 1;
     uint32_t split = ad->low +
-        (uint32_t)((range * (uint64_t)(4096 - prob[ctx])) >> 12);
+        (uint32_t)((range * (uint64_t)(4096 - st->prob[ctx])) >> 12);
     int bit;
     if (ad->value < split) {
         bit = 0;
@@ -1037,7 +1144,7 @@ static int ad_bit(arith_dec *ad, uint16_t *prob, int ctx)
         bit = 1;
         ad->low = split;
     }
-    adapt_update(prob, ctx, bit);
+    adapt_update(st, ctx, bit);
     for (;;) {
         if (ad->high < 0x80000000u) {
             /* nothing */
@@ -1060,26 +1167,19 @@ static int ad_bit(arith_dec *ad, uint16_t *prob, int ctx)
     return bit;
 }
 
-/* Previous-residual context class and sign class. */
-static int adapt_pc(uint64_t prev_zz)
-{
-    int b = bitlen64(prev_zz);
-    return b > 7 ? 7 : b;
-}
-
-/* Encode one channel substream in entropy mode 2 using a
- * costed predictor choice. Returns bytes written or 0. */
+/* Encode one channel substream in entropy mode 2 or 3
+ * using a costed predictor choice. Returns bytes written
+ * or 0. */
 static size_t encode_channel_adaptive(const int32_t *x, size_t n,
                                       int depth,
                                       const chan_choice *ch,
-                                      uint8_t *out, size_t cap)
+                                      uint8_t *out, size_t cap,
+                                      int mode)
 {
     size_t pos = 0, i, rn, warm_bytes, len_pos;
-    uint16_t prob[ADAPT_NCTX];
+    adapt_state st;
     arith_enc ae;
     bit_writer bw;
-    int64_t prev_r = 0;
-    uint64_t prev_zz = 0;
     /* Header (type byte + LPC order/shift + coefficients)
      * must fit before anything is written: at small caps
      * fail cleanly like the Rice paths. */
@@ -1123,7 +1223,7 @@ static size_t encode_channel_adaptive(const int32_t *x, size_t n,
     if (bw.err)
         return 0;
     warm_bytes = bw.pos - pos;
-    adapt_init(prob);
+    adapt_init(&st, mode);
     ae.low = 0;
     ae.high = 0xffffffffu;
     ae.pending = 0;
@@ -1139,34 +1239,26 @@ static size_t encode_channel_adaptive(const int32_t *x, size_t n,
         int64_t r = (int64_t)x[idx] -
                     predict(x, idx, ch->type, ch->coef,
                             ch->order, ch->shift);
-        int pc = adapt_pc(prev_zz);
         if (r == 0) {
-            ae_bit(&ae, prob, pc * 2 + (prev_r == 0), 1);
+            ae_bit(&ae, &st, ctx_flag(&st), 1);
         } else {
             uint64_t m = r > 0 ? (uint64_t)r : (uint64_t)(-r);
             int bl = bitlen64(m), j;
-            ae_bit(&ae, prob, pc * 2 + (prev_r == 0), 0);
-            ae_bit(&ae, prob,
-                   16 + pc * 3 + (prev_r < 0 ? 0 :
-                                  prev_r == 0 ? 1 : 2),
-                   r > 0);
+            ae_bit(&ae, &st, ctx_flag(&st), 0);
+            ae_bit(&ae, &st, ctx_sign(&st), r > 0);
             for (j = 0; j < bl - 1; j++)
-                ae_bit(&ae, prob,
-                       64 + pc * 12 + (j > 11 ? 11 : j), 1);
-            ae_bit(&ae, prob,
-                   64 + pc * 12 + (bl - 1 > 11 ? 11 : bl - 1), 0);
+                ae_bit(&ae, &st, ctx_class(&st, j), 1);
+            ae_bit(&ae, &st, ctx_class(&st, bl - 1), 0);
             for (j = bl - 2; j >= 0; j--) {
                 int dist = bl - 2 - j;
                 int hi = (int)((m >> (j + 1)) & 1u);
-                ae_bit(&ae, prob,
-                       160 + (pc * 7 + (dist > 6 ? 6 : dist)) * 2 + hi,
+                ae_bit(&ae, &st, ctx_lower(&st, dist, hi, j),
                        (int)((m >> j) & 1u));
             }
         }
         if (ae.err)
             return 0;
-        prev_r = r;
-        prev_zz = zigzag64(r);
+        adapt_push(&st, r);
     }
     if (ae_finish(&ae) == 0)
         return 0;
@@ -1230,11 +1322,13 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
     size_t best_total = 0, pos;
     int have_best = 0;
     int allow_v2 = allow_level >= 1;
-    /* Payload v3 adaptive trial (allow_level >= 2): the best
-     * finished adaptive payload seen so far. It is emitted
-     * only when strictly smaller than the best v1/v2
-     * payload, so the adaptive mode can never regress a
-     * frame whatever predictor the trial picks. */
+    /* Adaptive trials (allow_level >= 2): the best finished
+     * adaptive payload seen so far. It is emitted only when
+     * strictly smaller than the best v1/v2 payload, so the
+     * adaptive modes can never regress a frame whatever
+     * predictor the trial picks. At allow_level >= 3 both
+     * entropy modes are trialled (mode 3 first), so the
+     * result also never regresses against payload v3. */
     uint8_t *adapt_best = NULL, *adapt_trial = NULL;
     uint8_t *adapt_chan = NULL;
     size_t adapt_total = 0;
@@ -1344,6 +1438,9 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
          * couplings. This only ever forgoes a possible
          * adaptive win; the emitted payload is still the
          * exact best of everything actually encoded. */
+        int trial_mode;
+        for (trial_mode = allow_level >= 3 ? 3 : 2;
+             trial_mode >= 2; trial_mode--)
         if (allow_level >= 2 && adapt_trial != NULL &&
             have_best && coupling_best <= best_total * 2) {
             /* Trial the adaptive mode for this coupling with
@@ -1364,18 +1461,33 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                                     : out_cap;
             if (trial_cap > pcm_len)
                 trial_cap = pcm_len;
+            /* Only a strictly smaller adaptive payload can
+             * replace the best one so far, so cap the trial
+             * near there too: a losing trial aborts on the
+             * cap instead of coding the frame in full. The
+             * +4 per channel is the headroom
+             * encode_channel_adaptive needs for its reserved
+             * length uvarint (the finished substream is up
+             * to 4 bytes shorter than the space it writes
+             * through), so a trial that would finish below
+             * adapt_total still fits; acceptance below
+             * still requires tpos < adapt_total. */
+            if (adapt_total != 0 &&
+                trial_cap > adapt_total + 4 * (size_t)ch_count)
+                trial_cap = adapt_total + 4 * (size_t)ch_count;
             int ok = trial_cap > tpos;
             if (ok) {
                 adapt_trial[0] = (uint8_t)(coupling |
-                                           (2u << 4) | 0xc0u);
+                                           ((unsigned)trial_mode << 4) |
+                                           0xc0u);
                 write_uvarint(adapt_trial + 1, (uint32_t)n);
             }
             for (c = 0; c < ch_count && ok; c++) {
                 int depth = ai->bits_per_sample +
                             (coupling && c == 1 ? 1 : 0);
-                const chan_choice *cand[2];
+                const chan_choice *cand[5];
                 size_t best_w = 0;
-                int ci;
+                int ci, ncand = 2;
                 cand[0] = costs[c].have_ctx ? &costs[c].best_ctx
                                             : NULL;
                 /* Noise-like coupling (best v1/v2 at or
@@ -1386,16 +1498,42 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                            costs[c].have[pmax])
                                ? &costs[c].best[pmax]
                                : NULL;
-                for (ci = 0; ci < 2; ci++) {
+                /* Mode 3 also trials the best predictor of
+                 * each coarser partition order whose Rice
+                 * total is within 1.5x of the context-Rice
+                 * best: the Rice-optimal predictor is not
+                 * always adaptive-optimal (measured v0.51:
+                 * piano -3.2% at 44.1k from a coarser-
+                 * partition predictor, most other signals
+                 * unchanged after deduplication). Mode 2
+                 * keeps the original two candidates, so a
+                 * level-3 encode's mode-2 trial reproduces
+                 * the payload-v3 result exactly. */
+                if (coupling_best < pcm_len && trial_mode == 3) {
+                    int pp;
+                    for (pp = 0; pp < pmax; pp++)
+                        cand[ncand++] =
+                            (costs[c].have[pp] &&
+                             costs[c].have_ctx &&
+                             costs[c].best_total[pp] * 2 <=
+                                 costs[c].best_ctx_total * 3)
+                                ? &costs[c].best[pp]
+                                : NULL;
+                }
+                for (ci = 0; ci < ncand; ci++) {
                     size_t w;
+                    int dup = 0, cj;
                     if (cand[ci] == NULL)
                         continue;
-                    if (ci == 1 && cand[0] != NULL &&
-                        cand[1]->type == cand[0]->type &&
-                        cand[1]->order == cand[0]->order &&
-                        cand[1]->shift == cand[0]->shift &&
-                        memcmp(cand[1]->coef, cand[0]->coef,
-                               sizeof(cand[0]->coef)) == 0)
+                    for (cj = 0; cj < ci; cj++)
+                        if (cand[cj] != NULL &&
+                            cand[ci]->type == cand[cj]->type &&
+                            cand[ci]->order == cand[cj]->order &&
+                            cand[ci]->shift == cand[cj]->shift &&
+                            memcmp(cand[ci]->coef, cand[cj]->coef,
+                                   sizeof(cand[0]->coef)) == 0)
+                            dup = 1;
+                    if (dup)
                         continue;
                     if (tpos >= trial_cap) {
                         ok = 0;
@@ -1403,7 +1541,7 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                     }
                     w = encode_channel_adaptive(
                         work + (size_t)c * n, n, depth, cand[ci],
-                        adapt_chan, trial_cap - tpos);
+                        adapt_chan, trial_cap - tpos, trial_mode);
                     if (w != 0 && (best_w == 0 || w < best_w)) {
                         memcpy(adapt_trial + tpos, adapt_chan, w);
                         best_w = w;
@@ -1511,12 +1649,15 @@ static size_t parse_header(const uint8_t *data, size_t len,
          * order, 4..5 entropy mode, bit 6 reserved zero.
          * Payload v3 sets bit 6 (a v2 decoder rejects it
          * as reserved) and requires entropy mode 2
-         * (adaptive arithmetic) with partition order 0. */
+         * (adaptive arithmetic) with partition order 0;
+         * payload v4 is the same with entropy mode 3
+         * (refined contexts), which a v3 decoder rejects
+         * because it requires mode 2 there. */
         *coupling = data[0] & 3u;
         *p = (data[0] >> 2) & 3u;
         *entropy = (data[0] >> 4) & 3u;
         if (data[0] & 0x40u) {
-            if (*entropy != 2 || *p != 0)
+            if ((*entropy != 2 && *entropy != 3) || *p != 0)
                 return 0;
         } else {
             if (*entropy > 1)
@@ -1758,7 +1899,7 @@ int zvx_audio_decode(const uint8_t *data, size_t len,
             ctx_k[3] = data[pos + 1] & 15u;
             pos += 2;
         }
-        if (entropy == 2) {
+        if (entropy >= 2) {
             /* Adaptive arithmetic substream: uvarint stream
              * length, warmup bits padded to a byte, then
              * the arithmetic stream. All lengths bounded
@@ -1767,10 +1908,8 @@ int zvx_audio_decode(const uint8_t *data, size_t len,
              * Rice paths. */
             uint32_t alen = 0;
             int ush = 0, ucnt = 0;
-            uint16_t prob[ADAPT_NCTX];
+            adapt_state st;
             arith_dec ad;
-            int64_t prev_r = 0;
-            uint64_t prev_zz = 0;
             size_t rn;
             if (k != 0)
                 goto done;
@@ -1828,25 +1967,18 @@ int zvx_audio_decode(const uint8_t *data, size_t len,
                 goto done;
             if (len - pos < alen)
                 goto done;
-            adapt_init(prob);
+            adapt_init(&st, entropy);
             ad_init(&ad, data + pos, alen);
             for (i = 0; i < rn; i++) {
                 size_t idx = (size_t)order + i;
-                int pc = adapt_pc(prev_zz);
                 int64_t r;
-                if (ad_bit(&ad, prob,
-                           pc * 2 + (prev_r == 0))) {
+                if (ad_bit(&ad, &st, ctx_flag(&st))) {
                     r = 0;
                 } else {
-                    int sign = ad_bit(
-                        &ad, prob,
-                        16 + pc * 3 + (prev_r < 0 ? 0 :
-                                       prev_r == 0 ? 1 : 2));
+                    int sign = ad_bit(&ad, &st, ctx_sign(&st));
                     int blm1 = 0, j;
                     uint64_t m;
-                    while (ad_bit(&ad, prob,
-                                  64 + pc * 12 +
-                                      (blm1 > 11 ? 11 : blm1))) {
+                    while (ad_bit(&ad, &st, ctx_class(&st, blm1))) {
                         blm1++;
                         if (blm1 > 33)
                             goto done;
@@ -1856,10 +1988,8 @@ int zvx_audio_decode(const uint8_t *data, size_t len,
                         int dist = blm1 - 1 - j;
                         int hi_bit = (int)((m >> (j + 1)) & 1u);
                         int b = ad_bit(
-                            &ad, prob,
-                            160 + (pc * 7 +
-                                   (dist > 6 ? 6 : dist)) * 2 +
-                                hi_bit);
+                            &ad, &st,
+                            ctx_lower(&st, dist, hi_bit, j));
                         if (b)
                             m |= 1ull << j;
                     }
@@ -1872,8 +2002,7 @@ int zvx_audio_decode(const uint8_t *data, size_t len,
                         goto done;
                     x[idx] = (int32_t)val;
                 }
-                prev_r = r;
-                prev_zz = zigzag64(r);
+                adapt_push(&st, r);
             }
             /* The decoder reads 32 lookahead bits plus one
              * per renormalisation shift; the encoder emits

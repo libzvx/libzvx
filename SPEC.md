@@ -1,6 +1,6 @@
 # ZVX — Zero-loss Video eXtended
 
-## Specification v0.50 (DRAFT)
+## Specification v0.51 (DRAFT)
 
 - **Format name:** ZVX — *Zero-loss Video eXtended*
 - **File extension:** `.zvx`
@@ -8,6 +8,26 @@
 - **Magic bytes:** `ZVX1` (`0x5A 0x56 0x58 0x31`) at offset 0
 - **License:** MIT (see LICENSE)
 - **Status:** DRAFT — open questions marked with [?]. libzvx
+  0.51.0 adds container v28 (written only for streams with
+  audio; video-only files stay byte-identical v25/v3, bench
+  video sizes unchanged): coded audio payload v4 —
+  refined adaptive-arithmetic contexts (zero flag on the
+  previous four residuals' zero pattern, sign on the
+  previous three sign classes, lower bits on bit-position
+  class; 784 contexts, count-based adaptation rates),
+  both adaptive modes actually encoded and the smallest
+  finished payload emitted, so no frame regresses
+  against payload v3/v2/v1 or PCM (section 5). Measured
+  44.1 kHz stereo 16-bit 1 s payload bytes vs v0.50:
+  music-like -5.8%, transient -20.1%, quiet -11.4%,
+  correlated -2.2%; speech-like/silence/noise/DC
+  unchanged. On more realistic generated signals
+  (formant speech, chord/kick music, inharmonic piano)
+  -1.1% to -4.5%, the honest real-audio guide. Audio
+  encode ~1.6-2.3x v0.50 at 4096-sample frames (both
+  adaptive modes trialled), decode comparable to v3.
+  Video codec unchanged (speed ideas measured and
+  rejected this cycle). libzvx
   0.50.0 adds container v27 (written only for streams with
   audio; video-only files stay byte-identical v25/v3, bench
   video sizes unchanged): coded audio payload v3 —
@@ -307,7 +327,7 @@ All integers are little-endian. A `.zvx` file is:
 [ Frame ... ] [ Metadata (only if chapters exist) ] [ Index ] [ Footer ]
 ```
 
-Container v24-v27 pack the header/descriptors/frame headers/
+Container v24-v28 pack the header/descriptors/frame headers/
 index/footer (§3.1-3.5); containers <= v23 use the fixed
 8-byte header, 24-byte video descriptor and 8-byte audio
 descriptor described there.
@@ -317,7 +337,7 @@ and v0.3 files end after the last frame (no trailer).
 
 ### 3.1 File header
 
-Container v24-v27 header (6 bytes): magic (4), version (1),
+Container v24-v28 header (6 bytes): magic (4), version (1),
 flags (1; bit 0 has audio, other bits reserved and
 must be zero). Containers <= v23: 8 bytes (magic, version,
 flags, u16 header size = 8).
@@ -325,19 +345,19 @@ flags, u16 header size = 8).
 | Field | Size | Value |
 |---|---|---|
 | magic | 4 bytes | `ZVX1` |
-| version | 1 byte | `27` (files with audio written by v0.50, any depth/alpha; `26` files with audio written by v0.49; `25` 8-bit RGB files written by v0.47/v0.48 and video-only v0.49; `24` v0.45/v0.46; `23` v0.44, `22` v0.42/v0.43, `21` v0.40/v0.41, `20` v0.38/v0.39, `19` v0.36/v0.37, `18` v0.34/v0.35, `17` v0.31-v0.33, `16` v0.30, `15` v0.29, `14` v0.28, `13` v0.26/v0.27, `12` v0.19-v0.25, `11` v0.18, `10` v0.16/v0.17, `9` v0.15, `8` v0.13/v0.14, `7` v0.12, `6` v0.11, `5` v0.10, `4` v0.8/v0.9, `3` for HDR or alpha, `2` for v0.3 files, `1` for v0.2 files) |
+| version | 1 byte | `28` (files with audio written by v0.51, any depth/alpha; `27` files with audio written by v0.50; `26` files with audio written by v0.49; `25` 8-bit RGB files written by v0.47/v0.48 and video-only v0.49; `24` v0.45/v0.46; `23` v0.44, `22` v0.42/v0.43, `21` v0.40/v0.41, `20` v0.38/v0.39, `19` v0.36/v0.37, `18` v0.34/v0.35, `17` v0.31-v0.33, `16` v0.30, `15` v0.29, `14` v0.28, `13` v0.26/v0.27, `12` v0.19-v0.25, `11` v0.18, `10` v0.16/v0.17, `9` v0.15, `8` v0.13/v0.14, `7` v0.12, `6` v0.11, `5` v0.10, `4` v0.8/v0.9, `3` for HDR or alpha, `2` for v0.3 files, `1` for v0.2 files) |
 | flags | 1 byte | bit 0: has audio; other bits reserved, must be zero (v24). Containers <= v23: bit 1 has alpha, bit 2 has index |
 | header size | 2 bytes | `8` |
 
 ### 3.2 Stream descriptors
 
-Container v24-v27 video descriptor: uvarint width, height,
+Container v24-v28 video descriptor: uvarint width, height,
 fps_num, fps_den, then one packed byte (bits 0..1 colour,
 2..3 depth index 8/10/12/16, 4..5 transfer, 6 alpha,
 7 reserved zero). v24/v25 are defined only for 8-bit RGB
 without alpha (transfer <= 2); other combinations are
-corrupt. v26/v27 carry every depth/alpha combination (colour
-must still be RGB, transfer <= 2). Container v24-v27 audio
+corrupt. v26-v28 carry every depth/alpha combination (colour
+must still be RGB, transfer <= 2). Container v24-v28 audio
 descriptor (audio flag set):
 uvarint sample_rate, then one packed byte (bits 0..5
 channels-1 for 1..63 channels, value 63 = escape followed
@@ -370,7 +390,7 @@ Audio descriptor (8 bytes, containers <= v23, present only when the audio flag i
 
 ### 3.3 Frame data
 
-In container v24-v27 each frame starts with a packed header:
+In container v24-v28 each frame starts with a packed header:
 one uvarint `(payload_len << 2) | tag` (tag bit 0 = audio,
 bit 1 = explicit frame number), followed by a uvarint
 frame_no only when tag bit 1 is set. Frame numbers are
@@ -378,7 +398,7 @@ otherwise implicit per type in file order, as in v23.
 Uvarints are canonical (minimal, at most 5 bytes);
 payload_len keeps the 512 MiB cap. The v24/v25 video payload
 is the v23 payload codec (below); HDR/alpha stay
-container v3 there (v26/v27 below).
+container v3 there (v26-v28 below).
 
 Container v25 is v24 plus lossless coded audio frames:
 an audio frame whose explicit frame_no has bit 31 set
@@ -396,7 +416,9 @@ plus coded audio payload v2 (section 5); it is written
 only for streams with audio, so video-only files keep
 the v25 (8-bit RGB) / v3 (HDR/alpha) form byte-identical.
 Container v27 is the same framing with coded audio
-payload v3 (section 5), likewise audio-only.
+payload v3 (section 5), likewise audio-only. Container
+v28 is the same framing with coded audio payload v4
+(section 5), likewise audio-only.
 
 In container v23 each frame starts with a compact header: a
 1-byte tag (`V`/`A` = video/audio with implicit frame number,
@@ -575,7 +597,7 @@ In containers <= v22 each frame starts with a 12-byte header:
 - Video payload (v2, container version 2): the same, without the
   `bit_depth` / `has_alpha` / `reserved` bytes (9-byte payload
   header instead of 12); always 8-bit RGB.
-- Audio payload: raw PCM bytes, or (container v25-v27) a coded
+- Audio payload: raw PCM bytes, or (container v25-v28) a coded
   payload as in section 5. `zvxenc` writes audio in
   4096-sample-per-channel frames.
 
@@ -589,7 +611,7 @@ layout is:
 [ Frame ... ] [ Metadata (only if chapters exist) ] [ Index ] [ Footer ]
 ```
 
-Packed index + footer (container v24-v27): entries tile the
+Packed index + footer (container v24-v28): entries tile the
 frame region exactly (first entry at the first frame, each
 next entry where the previous frame ended, last frame
 ending at the trailer; no entries only when the frame
@@ -606,7 +628,7 @@ length. The reader validates exact tiling, exact region
 consumption and cross-checks every entry against its frame
 header. Entries that cannot tile (or a write-only stream,
 where the frame-region start cannot be peeked) fall back
-to the legacy `ZVXI` index/footer inside the v24-v27 file;
+to the legacy `ZVXI` index/footer inside the v24-v28 file;
 the reader tells it apart by the magic plus the legacy
 index region ending exactly at EOF-16. A structurally
 plausible packed footer whose index/metadata then fails
@@ -619,7 +641,7 @@ fallback; the last bytes of the file):
 
 | Field | Size | Value |
 |---|---|---|
-| magic | 4 bytes | `ZVXJ` (compact index, container v23) or `ZVXI` (legacy index; also the fallback inside a v23-v27 file when entries cannot be delta-coded / cannot tile) |
+| magic | 4 bytes | `ZVXJ` (compact index, container v23) or `ZVXI` (legacy index; also the fallback inside a v23-v28 file when entries cannot be delta-coded / cannot tile) |
 | index_offset | u32 | absolute file offset of the index |
 | index_count | u32 | number of index entries |
 | metadata_offset | u32 | absolute file offset of the metadata, or 0 when there are no chapters |
@@ -653,7 +675,7 @@ Legacy index (footer magic `ZVXI`): `u32 count`, then
 A player seeks by reading the footer, loading the index, finding
 the last video keyframe at or before the wanted frame, and decoding
 forward from there. A file without an index trailer (no
-`ZVXJ`/`ZVXI` footer, and for v24-v27 no plausible packed
+`ZVXJ`/`ZVXI` footer, and for v24-v28 no plausible packed
 footer) has no index (older files); that is not an error.
 Readers must validate the offsets and counts (index_count
 <= 10,000,000, every entry must point at a frame inside
@@ -1373,6 +1395,23 @@ u32 tile_w, u32 tile_h, u8 tile_flags, then pixel data
   encodes the adaptive form for the best predictor
   candidates of each coupling and emits it only when
   strictly smaller than the best v1/v2 payload.
+- Container v28: payload v4, identical framing to v3
+  except entropy mode 3 (which a v3 decoder rejects,
+  requiring mode 2 when bit 6 is set). The contexts are
+  refined with the recent residual history (normative
+  layout in src/audio.h): zero flag on the previous
+  residual magnitude class and the zero/nonzero pattern
+  of the previous four residuals, sign on that class
+  and the sign classes of the previous three residuals,
+  magnitude class as v3 at a new offset, lower bits
+  additionally on bit-position class; 784 contexts.
+  The adaptation rate depends on how many symbols the
+  context has coded (shift 1, 2, 3, 4, 5 for counts 0,
+  1-2, 3-6, 7-14, 15-62, then 6). The encoder actually
+  encodes both adaptive modes (mode 3 also trials extra
+  predictor candidates from coarser partition orders)
+  and emits the smallest finished payload, so a v28
+  frame never regresses against payload v3 either.
 
 ## 6. Tools
 
@@ -1928,7 +1967,8 @@ u32 tile_w, u32 tile_h, u8 tile_flags, then pixel data
 - Tile size default and maximum.
 - Audio: settled — own coded audio (v0.47 payload v1,
   v0.49 payload v2 with coupling modes + context Rice,
-  v0.50 payload v3 with adaptive arithmetic residuals;
+  v0.50 payload v3 with adaptive arithmetic residuals,
+  v0.51 payload v4 with refined adaptive contexts;
   rANS with transmitted tables measured worse than
   adaptive on nonstationary residuals).
 - Keyframe interval default.
