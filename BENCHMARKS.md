@@ -62,9 +62,14 @@ bit-exact (sha256 of the decoded raw matches the source).
 
 | Codec | File size | % of raw | vs FFV1 | Encode | Decode |
 |-------|----------:|---------:|--------:|-------:|-------:|
-| ZVX | 23.74 MiB | 30.01% | 0.85x | 8.99 s | 3.55 s |
+| ZVX | 23.70 MiB | 29.96% | 0.85x | 8.99 s | 3.55 s |
 | FFV1 | 27.87 MiB | 35.23% | — | 2.08 s | 2.28 s |
 | x264rgb lossless | 44.76 MiB | 56.59% | 1.61x | 10.85 s | 8.47 s |
+
+(ZVX size is v0.55, container v30 adaptive sign stream:
+24,846,938 bytes; encode/decode times are the v0.52 bench
+run -- v0.55 footage CPU measured 1.046x/1.096x of v0.54
+at default threads, interleaved A/B.)
 
 ## Encode speed (multithreaded, v0.6)
 

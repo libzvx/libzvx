@@ -4483,6 +4483,86 @@ static int ac_dec_bit(ac_dec *d, ac_model *m, int ctx)
     return bit;
 }
 
+
+/* ------------------------------------------------------------------ */
+/* Sign-adaptive arithmetic stream (payload codec24, container v30;   */
+/* compiled in only when ZVX_CODEC24=1, i.e. in codec24.c which      */
+/* includes this file with the public symbols renamed -- the codec23  */
+/* build is byte-identical to v0.54).                                 */
+/*                                                                    */
+/* In a new-mode frame the sign sub-stream of every coded tile may    */
+/* be coded with a per-tile-reset adaptive binary arithmetic coder    */
+/* instead of the pooled-table rANS stream, exact-chosen per frame    */
+/* against the rANS sign streams plus the sign table set (which is    */
+/* then omitted), so no frame regresses beyond the ext3 signalling    */
+/* byte (charged in the choice). Contexts are the winning sign       */
+/* scheme's contexts (scheme 8 is 7290: sign3 x WW-sign class);      */
+/* the model is the cheap capped-                                    */
+/* count parent-mixed model measured in v0.54 (tabmix63_3): child     */
+/* and parent (sign3, ctx/3) counts c0/c1, halved when either passes  */
+/* 63, KT alpha=1/2 probabilities mixed 3:1 child:parent. Per-tile    */
+/* reset keeps tile parallelism and keyframe seeking intact.          */
+/* Signalling: ext byte tail-quant bits = 3 (reserved/rejected in    */
+/* codec23) means an ext3 byte follows the ext byte (before ext2):    */
+/* bit 0 = sign-adaptive, bits 1..2 = tail quant index, bits 3..7     */
+/* reserved. The scheme field sign bits must be 3 with ext bit 6      */
+/* (sign scheme 8) or another winning scheme, new-mode frame.        */
+/* ------------------------------------------------------------------ */
+#ifndef ZVX_CODEC24
+#define ZVX_CODEC24 0
+#endif
+#define SAD_NCTX 9720 /* max sign scheme contexts (sign 6) */
+#define SAD_PNCTX 4860 /* max parent contexts (sign 5) */
+/* Parent context = child / div (v0.54 parent schemes:
+ * sign1/3/4 -> sign0, sign2 -> sign0, sign5/7 -> sign4,
+ * sign6 -> sign5, sign8 -> sign3; sign0 parent is itself). */
+/* parent = (ctx * mult) >> 16, exact for ctx < 9720:
+ * avoids two integer divisions per sign event. */
+static const int sad_parent_mult[9] = { 65536, 7282, 10923,
+                                        7282, 7282, 32768,
+                                        32768, 32768, 21846 };
+typedef struct {
+    uint16_t child[SAD_NCTX];  /* packed c0 | c1 << 6, each <= 63 */
+    uint16_t parent[SAD_PNCTX];
+} sad_state;
+static _Thread_local sad_state sad_tls;
+
+/* p1 * 4096 for packed counts, tabled by packed count
+ * pair (c0 | c1 << 6, each <= 63) in tables_init:
+ * ((2*c1+1) / (2*(c0+c1+1))) * 4096 via reciprocal
+ * (error < 2/4096, identical both sides). A direct table
+ * load replaces the reciprocal load + multiply per event. */
+static const uint32_t sad_inv[130] = { 0, 262144, 131072, 87381, 65536, 52428, 43690, 37449, 32768, 29127, 26214, 23831, 21845, 20164, 18724, 17476, 16384, 15420, 14563, 13797, 13107, 12483, 11915, 11397, 10922, 10485, 10082, 9709, 9362, 9039, 8738, 8456, 8192, 7943, 7710, 7489, 7281, 7084, 6898, 6721, 6553, 6393, 6241, 6096, 5957, 5825, 5698, 5577, 5461, 5349, 5242, 5140, 5041, 4946, 4854, 4766, 4681, 4599, 4519, 4443, 4369, 4297, 4228, 4161, 4096, 4032, 3971, 3912, 3855, 3799, 3744, 3692, 3640, 3591, 3542, 3495, 3449, 3404, 3360, 3318, 3276, 3236, 3196, 3158, 3120, 3084, 3048, 3013, 2978, 2945, 2912, 2880, 2849, 2818, 2788, 2759, 2730, 2702, 2674, 2647, 2621, 2595, 2570, 2545, 2520, 2496, 2473, 2449, 2427, 2404, 2383, 2361, 2340, 2319, 2299, 2279, 2259, 2240, 2221, 2202, 2184, 2166, 2148, 2131, 2114, 2097, 2080, 2064, 2048, 2032 };
+static uint16_t sad_prob_tab[64 * 64];
+static inline void sad_state_init(sad_state *st)
+{
+    memset(st, 0, sizeof(*st));
+}
+/* q0 = 4096 - p1 (mixed), pctx precomputed by caller so
+ * prob + update share the parent index computation. */
+static inline uint32_t sad_prob0(const sad_state *st, int ctx,
+                                 int pctx)
+{
+    uint32_t qc = sad_prob_tab[st->child[ctx]];
+    uint32_t qp = sad_prob_tab[st->parent[pctx]];
+    return (3u * qc + qp + 2u) >> 2;
+}
+static inline uint16_t sad_bump(uint32_t pk, int bit)
+{
+    /* Packed c0 | c1 << 6, each capped at 63 (halved past
+     * 62): the packed value indexes sad_prob_tab directly. */
+    pk += bit ? 64u : 1u;
+    if ((pk & 63u) > 62u || (pk >> 6) > 62u)
+        pk = ((pk & 63u) >> 1) | (((pk >> 6) >> 1) << 6);
+    return (uint16_t)pk;
+}
+static inline void sad_update(sad_state *st, int ctx, int pctx,
+                              int bit)
+{
+    st->child[ctx] = sad_bump(st->child[ctx], bit);
+    st->parent[pctx] = sad_bump(st->parent[pctx], bit);
+}
+
 /* MV-difference zigzag value, stage binarisation shared by
  * both sides. Value-bit contexts start at 17, laid out as
  * stage*8 + bit position from the top. */
@@ -7492,6 +7572,9 @@ typedef struct {
     int edge_variant;       /* v19 tile-edge neighbour rule */
     int b01;                /* v22 RGB branch-0/1 term */
     int lanes;              /* v23 rANS lane count (phase B) */
+    int sign_trial;         /* codec24: trial adaptive sign */
+    size_t sign_ad_len;     /* codec24: adaptive sign length
+                             * (bytes in tmp), 0 = none */
 } tile_enc_job;
 
 /* Phase A1: sampled transform gate. The gate samples a
@@ -9123,6 +9206,98 @@ static inline size_t encode_new_fused(tile_enc_job *job, size_t n,
  * first (the packed4 encoder needs a 2*count + 16 buffer
  * regardless of the stream's final size). */
 
+
+#if ZVX_CODEC24
+/* Adaptive sign stream for one coded new-mode tile: forward
+ * pass over the packed symbols (sign context from aux/feat
+ * exactly as the fused rANS encoder derives it), arithmetic
+ * coded into out (cap bytes). Returns the length, 0 on
+ * overflow. State resets per tile. */
+static size_t sign_ad_encode_tile(tile_enc_job *job, size_t n,
+                                  uint8_t *out, size_t cap)
+{
+    ac_enc e;
+    sad_state *st = &sad_tls;
+    const uint32_t *packed = job->packed;
+    const uint32_t *aux = job->aux;
+    const uint16_t *feat = job->feat;
+    int scheme = job->win_scheme[2];
+    int div = sad_parent_mult[scheme];
+    uint32_t tw = job->tw, th = job->th, lx, ly;
+    size_t i = 0;
+    (void)n;
+    memset(&e, 0, sizeof(e));
+    e.range = 0xffffffffu;
+    e.cache_len = 1;
+    e.skip_first = 1;
+    e.out = out;
+    e.cap = cap;
+    sad_state_init(st);
+    for (ly = 0; ly < th; ly++) {
+        for (lx = 0; lx < tw; lx++) {
+            int ch;
+            for (ch = 0; ch < 3; ch++, i++) {
+                uint32_t sym = packed[i] & 0xffffu;
+                int ctx, pctx;
+                uint32_t bound;
+                if (sym == 0)
+                    continue;
+                {
+                    int sr = (int)((aux[i] >> 12) & 0xfffu);
+                    uint32_t ft = feat[i];
+                    int nnsign3 = (int)((ft >> 7) & 3u);
+                    if (scheme == 8) {
+                        int wwsign3 =
+                            lx >= 2 &&
+                                    (packed[i - 6] & 0xffffu) != 0
+                                ? 1 + (int)(packed[i - 6] & 1u)
+                                : 0;
+                        ctx = (sign3_tab[sr] + nnsign3) * 3 +
+                              wwsign3;
+                    } else if (scheme == 3) {
+                        ctx = sign3_tab[sr] + nnsign3;
+                    } else {
+                        int wsign3 = (int)((ft >> 3) & 3u);
+                        int wwsign3 =
+                            lx >= 2 &&
+                                    (packed[i - 6] & 0xffffu) != 0
+                                ? 1 + (int)(packed[i - 6] & 1u)
+                                : 0;
+                        int nmag2 = ly > 0 &&
+                                    (packed[i - (size_t)tw * 3] &
+                                     0xffffu) >= 3;
+                        ctx = sign_scheme_ctx_aux(
+                            sr, wsign3, nnsign3, scheme, nmag2,
+                            wwsign3);
+                    }
+                }
+                pctx = (ctx * div) >> 16;
+                bound = (e.range >> 12) *
+                        sad_prob0(st, ctx, pctx);
+                if (sym & 1u) {
+                    e.low += bound;
+                    e.range -= bound;
+                } else {
+                    e.range = bound;
+                }
+                sad_update(st, ctx, pctx, (int)(sym & 1u));
+                while (e.range < 0x01000000u) {
+                    e.range <<= 8;
+                    ac_enc_shift(&e);
+                }
+            }
+        }
+    }
+    {
+        size_t len = ac_enc_finish(&e);
+        if (getenv("ZVX_SIGN_AD_DEBUG") != NULL)
+            fprintf(stderr, "sad tile n=%zu nz=%zu len=%zu ovf=%d\n",
+                    n, job->nz, len, e.overflow);
+        return e.overflow ? 0 : len;
+    }
+}
+#endif
+
 static void tile_phase_b(void *arg)
 {
     tile_enc_job *job = (tile_enc_job *)arg;
@@ -9175,6 +9350,11 @@ static void tile_phase_b(void *arg)
                 job->len = 1 + fused;
                 job->raw = 0;
                 job->failed = 0;
+#if ZVX_CODEC24
+                if (job->sign_trial)
+                    job->sign_ad_len = sign_ad_encode_tile(
+                        job, n, (uint8_t *)job->tmp, 4 * n);
+#endif
                 return;
             }
         }
@@ -9389,6 +9569,11 @@ static void tile_phase_b(void *arg)
             job->len = 1 + body_pos;
             job->raw = 0;
             job->failed = 0;
+#if ZVX_CODEC24
+            if (job->sign_trial)
+                job->sign_ad_len = sign_ad_encode_tile(
+                    job, n, (uint8_t *)job->tmp, 4 * n);
+#endif
             return;
         }
     }
@@ -9425,6 +9610,7 @@ typedef struct {
     int b01;          /* v22 RGB branch-0/1 term */
     int win_scheme[4]; /* v17: stream schemes */
     int ent_mode; /* 0 old, 1 new (v13) */
+    int sign_adaptive; /* codec24: adaptive sign stream */
     const uint16_t *stab[ZVX_NDOM]; /* old-mode tables (NULL new) */
     const uint32_t *fc[ZVX_NDOM];
     const uint16_t *bin_f0[ZVX_NDOM];   /* flag+sign f0 (new) */
@@ -10037,7 +10223,7 @@ typedef struct {
 static const int8_t pm6_tab[9] = { 0, 1, 2, 3, 3, 3, 4, 4, 5 };
 static const int8_t w7_tab[9] = { 0, 1, 2, 3, 4, 4, 5, 5, 6 };
 
-#define DECODE_NEW_CHANNEL(CH, FXVAR, WZVAR, LANES)                           \
+#define DECODE_NEW_CHANNEL(CH, FXVAR, WZVAR, LANES, SIGNAD)                           \
     do {                                                               \
         int auxbase = auxbase3[CH];                                    \
         int band = auxbase & 3;                                        \
@@ -10378,6 +10564,29 @@ static const int8_t w7_tab[9] = { 0, 1, 2, 3, 4, 4, 5, 5, 6 };
             else if (sign_scheme == 8)                             \
                 /* early_ctx: signctx is the sign3 context */      \
                 signctx = signctx * 3 + wwr_sign3[CH];             \
+            if (SIGNAD) {                                              \
+                /* codec24 adaptive sign: winner-scheme context,       \
+                 * per-tile-reset capped-count parent-mixed model,      \
+                 * serial arithmetic chain. */                 \
+                int sad_pctx = (signctx * sad_div) >> 16;              \
+                uint32_t bound = (sad_range >> 12) *                   \
+                    sad_prob0(sad, signctx, sad_pctx);                 \
+                if (sad_code >= bound) {                               \
+                    sign = 1;                                          \
+                    sad_code -= bound;                                 \
+                    sad_range -= bound;                                \
+                } else {                                               \
+                    sign = 0;                                          \
+                    sad_range = bound;                                 \
+                }                                                      \
+                sad_update(sad, signctx, sad_pctx, sign);               \
+                while (sad_range < 0x01000000u) {                      \
+                    sad_code = (sad_code << 8) |                       \
+                        (srptr < srend ? *srptr++                      \
+                                       : (sad_overrun++, 0));          \
+                    sad_range <<= 8;                                   \
+                }                                                      \
+            } else {                                                   \
             f0 = sign_f0[signctx];                          \
             if (ZVX_UNLIKELY(f0 == 0xffffu))                           \
                 return -1;                                             \
@@ -10397,6 +10606,7 @@ static const int8_t w7_tab[9] = { 0, 1, 2, 3, 4, 4, 5, 5, 6 };
                         return -1;                                          \
                     sst = (sst << 8) | *srptr++;                            \
                 }                                                           \
+            }                                                               \
             }                                                               \
             switch (nzcnt) {                                           \
             case 0: mst0 = mst; sst0 = sst; break;                     \
@@ -10496,7 +10706,7 @@ static const int8_t w7_tab[9] = { 0, 1, 2, 3, 4, 4, 5, 5, 6 };
             mode_shift_update_dec(&ms, msk, px - pred3[CH]);               \
     } while (0)
 
-#define DECODE_NEW_LOOP_IMPL(NAME, MODE, DOM, FS, MS, SS, TS, LANES)          \
+#define DECODE_NEW_LOOP_IMPL2(NAME, MODE, DOM, FS, MS, SS, TS, LANES, SIGNAD)          \
     static int ZVX_DECODE_ATTR NAME(                                   \
         tile_job *job, const uint16_t *bin_f0,                         \
         const uint16_t *mag_stab, const uint32_t *mag_fc,              \
@@ -10527,6 +10737,19 @@ static const int8_t w7_tab[9] = { 0, 1, 2, 3, 4, 4, 5, 5, 6 };
         const uint8_t *srend = streams[2].rend;                        \
         const uint8_t *trptr = streams[3].rptr;                        \
         const uint8_t *trend = streams[3].rend;                        \
+        sad_state *sad = &sad_tls;                                     \
+        uint32_t sad_code = 0, sad_range = 0xffffffffu;                \
+        uint32_t sad_overrun = 0;                                      \
+        (void)sad; (void)sad_code; (void)sad_range;                     \
+        (void)sad_overrun;                                             \
+        if (SIGNAD) {                                                  \
+            int sad_i;                                                 \
+            sad_state_init(sad);                                       \
+            for (sad_i = 0; sad_i < 4; sad_i++)                        \
+                sad_code = (sad_code << 8) |                           \
+                    (srptr < srend ? *srptr++                          \
+                                   : (sad_overrun++, 0));              \
+        }                                                              \
         int nzcnt = 0, tailcnt = 0;                                    \
         uint32_t jw = job->w, jh = job->h;                             \
         uint32_t jtx0 = job->tx0, jty0 = job->ty0;                     \
@@ -10547,6 +10770,8 @@ static const int8_t w7_tab[9] = { 0, 1, 2, 3, 4, 4, 5, 5, 6 };
         int tail_scheme = TS >= 0 ? TS : job->win_scheme[3];       \
         int flag_nctx = flag_scheme_nctx[flag_scheme];             \
         int early_ok = sign_scheme == 3 || sign_scheme == 8;       \
+        int sad_div = sad_parent_mult[sign_scheme];                 \
+        (void)sad_div;                                             \
         const uint16_t *sign_f0 = bin_f0 + flag_nctx;              \
         int phase = 0;                                             \
         int echsign = 0;                                               \
@@ -10713,24 +10938,24 @@ static const int8_t w7_tab[9] = { 0, 1, 2, 3, 4, 4, 5, 5, 6 };
                 nzcnt = 0;                                             \
                 tailcnt = 0;                                           \
                 if (LANES == 4) {                                      \
-                    DECODE_NEW_CHANNEL(0, xst0, wz0, LANES);           \
-                    DECODE_NEW_CHANNEL(1, xst1, wz1, LANES);           \
-                    DECODE_NEW_CHANNEL(2, xst2, wz2, LANES);           \
+                    DECODE_NEW_CHANNEL(0, xst0, wz0, LANES, SIGNAD);           \
+                    DECODE_NEW_CHANNEL(1, xst1, wz1, LANES, SIGNAD);           \
+                    DECODE_NEW_CHANNEL(2, xst2, wz2, LANES, SIGNAD);           \
                 } else if (LANES == 2) {                               \
                     if (lane_parity) {                                 \
-                        DECODE_NEW_CHANNEL(0, xst1, wz0, LANES);       \
-                        DECODE_NEW_CHANNEL(1, xst0, wz1, LANES);       \
-                        DECODE_NEW_CHANNEL(2, xst1, wz2, LANES);       \
+                        DECODE_NEW_CHANNEL(0, xst1, wz0, LANES, SIGNAD);       \
+                        DECODE_NEW_CHANNEL(1, xst0, wz1, LANES, SIGNAD);       \
+                        DECODE_NEW_CHANNEL(2, xst1, wz2, LANES, SIGNAD);       \
                     } else {                                           \
-                        DECODE_NEW_CHANNEL(0, xst0, wz0, LANES);       \
-                        DECODE_NEW_CHANNEL(1, xst1, wz1, LANES);       \
-                        DECODE_NEW_CHANNEL(2, xst0, wz2, LANES);       \
+                        DECODE_NEW_CHANNEL(0, xst0, wz0, LANES, SIGNAD);       \
+                        DECODE_NEW_CHANNEL(1, xst1, wz1, LANES, SIGNAD);       \
+                        DECODE_NEW_CHANNEL(2, xst0, wz2, LANES, SIGNAD);       \
                     }                                                  \
                     lane_parity ^= 1;                                  \
                 } else {                                               \
-                    DECODE_NEW_CHANNEL(0, xst0, wz0, LANES);           \
-                    DECODE_NEW_CHANNEL(1, xst0, wz1, LANES);           \
-                    DECODE_NEW_CHANNEL(2, xst0, wz2, LANES);           \
+                    DECODE_NEW_CHANNEL(0, xst0, wz0, LANES, SIGNAD);           \
+                    DECODE_NEW_CHANNEL(1, xst0, wz1, LANES, SIGNAD);           \
+                    DECODE_NEW_CHANNEL(2, xst0, wz2, LANES, SIGNAD);           \
                 }                                                      \
                 /* Toggle only for flag4 (the only reader): the \
                  * unconditional toggle cost the generic loops   \
@@ -10845,11 +11070,15 @@ static const int8_t w7_tab[9] = { 0, 1, 2, 3, 4, 4, 5, 5, 6 };
             streams[0].rptr = frptr;                                   \
             streams[1].rptr = mrptr;                                   \
             streams[2].rptr = srptr;                                   \
+            if (SIGNAD)                                                \
+                streams[2].st[0] = sad_overrun;                        \
             streams[3].rptr = trptr;                                   \
         }                                                              \
         return 0;                                                      \
     }
 
+#define DECODE_NEW_LOOP_IMPL(NAME, MODE, DOM, FS, MS, SS, TS, LANES) \
+    DECODE_NEW_LOOP_IMPL2(NAME, MODE, DOM, FS, MS, SS, TS, LANES, 0)
 #define DECODE_NEW_LOOP(NAME, MODE, DOM) \
     DECODE_NEW_LOOP_IMPL(NAME, MODE, DOM, -1, -1, -1, -1, 4)
 DECODE_NEW_LOOP(decode_new_mixed_rgb, 0, 0)
@@ -11079,6 +11308,103 @@ static const decode_new_fn decode_new_table[ZVX_NDOM][4] = {
     { decode_new_mixed_ylift, decode_new_intra_ylift,
       decode_new_inter_ylift, decode_new_sparse_ylift },
 };
+
+#if ZVX_CODEC24
+/* codec24 adaptive-sign variants (winning sign scheme,
+ * 4 lanes): generic per dom/mode plus the Ylift sign8
+ * scheme-specialised combinations footage picks. */
+DECODE_NEW_LOOP_IMPL2(decode_new_mixed_rgb_sad, 0, 0, -1, -1, -1, -1, 4, 1)
+DECODE_NEW_LOOP_IMPL2(decode_new_intra_rgb_sad, 1, 0, -1, -1, -1, -1, 4, 1)
+DECODE_NEW_LOOP_IMPL2(decode_new_inter_rgb_sad, 2, 0, -1, -1, -1, -1, 4, 1)
+DECODE_NEW_LOOP_IMPL2(decode_new_sparse_rgb_sad, 3, 0, -1, -1, -1, -1, 4, 1)
+DECODE_NEW_LOOP_IMPL2(decode_new_mixed_ycocg_sad, 0, 1, -1, -1, -1, -1, 4, 1)
+DECODE_NEW_LOOP_IMPL2(decode_new_intra_ycocg_sad, 1, 1, -1, -1, -1, -1, 4, 1)
+DECODE_NEW_LOOP_IMPL2(decode_new_inter_ycocg_sad, 2, 1, -1, -1, -1, -1, 4, 1)
+DECODE_NEW_LOOP_IMPL2(decode_new_sparse_ycocg_sad, 3, 1, -1, -1, -1, -1, 4, 1)
+DECODE_NEW_LOOP_IMPL2(decode_new_mixed_gdiff_sad, 0, 2, -1, -1, -1, -1, 4, 1)
+DECODE_NEW_LOOP_IMPL2(decode_new_intra_gdiff_sad, 1, 2, -1, -1, -1, -1, 4, 1)
+DECODE_NEW_LOOP_IMPL2(decode_new_inter_gdiff_sad, 2, 2, -1, -1, -1, -1, 4, 1)
+DECODE_NEW_LOOP_IMPL2(decode_new_sparse_gdiff_sad, 3, 2, -1, -1, -1, -1, 4, 1)
+DECODE_NEW_LOOP_IMPL2(decode_new_mixed_rdiff_sad, 0, 3, -1, -1, -1, -1, 4, 1)
+DECODE_NEW_LOOP_IMPL2(decode_new_intra_rdiff_sad, 1, 3, -1, -1, -1, -1, 4, 1)
+DECODE_NEW_LOOP_IMPL2(decode_new_inter_rdiff_sad, 2, 3, -1, -1, -1, -1, 4, 1)
+DECODE_NEW_LOOP_IMPL2(decode_new_sparse_rdiff_sad, 3, 3, -1, -1, -1, -1, 4, 1)
+DECODE_NEW_LOOP_IMPL2(decode_new_mixed_ylift_sad, 0, 4, -1, -1, -1, -1, 4, 1)
+DECODE_NEW_LOOP_IMPL2(decode_new_intra_ylift_sad, 1, 4, -1, -1, -1, -1, 4, 1)
+DECODE_NEW_LOOP_IMPL2(decode_new_inter_ylift_sad, 2, 4, -1, -1, -1, -1, 4, 1)
+DECODE_NEW_LOOP_IMPL2(decode_new_sparse_ylift_sad, 3, 4, -1, -1, -1, -1, 4, 1)
+DECODE_NEW_LOOP_IMPL2(decode_new_intra_ylift_f4m7s8t0_sad, 1, 4, 4, 7, 8, 0, 4, 1)
+DECODE_NEW_LOOP_IMPL2(decode_new_sparse_ylift_f4m7s8t0_sad, 3, 4, 4, 7, 8, 0, 4, 1)
+DECODE_NEW_LOOP_IMPL2(decode_new_mixed_ylift_f4m7s8t0_sad, 0, 4, 4, 7, 8, 0, 4, 1)
+DECODE_NEW_LOOP_IMPL2(decode_new_intra_ylift_f4m1s8t0_sad, 1, 4, 4, 1, 8, 0, 4, 1)
+DECODE_NEW_LOOP_IMPL2(decode_new_sparse_ylift_f4m1s8t0_sad, 3, 4, 4, 1, 8, 0, 4, 1)
+DECODE_NEW_LOOP_IMPL2(decode_new_mixed_ylift_f4m1s8t0_sad, 0, 4, 4, 1, 8, 0, 4, 1)
+DECODE_NEW_LOOP_IMPL2(decode_new_intra_ylift_f3m1s8t0_sad, 1, 4, 3, 1, 8, 0, 4, 1)
+DECODE_NEW_LOOP_IMPL2(decode_new_sparse_ylift_f3m1s8t0_sad, 3, 4, 3, 1, 8, 0, 4, 1)
+DECODE_NEW_LOOP_IMPL2(decode_new_mixed_ylift_f3m1s8t0_sad, 0, 4, 3, 1, 8, 0, 4, 1)
+DECODE_NEW_LOOP_IMPL2(decode_new_intra_ylift_f4m7s3t0_sad, 1, 4, 4, 7, 3, 0, 4, 1)
+DECODE_NEW_LOOP_IMPL2(decode_new_intra_ylift_f4m1s3t0_sad, 1, 4, 4, 1, 3, 0, 4, 1)
+DECODE_NEW_LOOP_IMPL2(decode_new_intra_ylift_f3m1s3t0_sad, 1, 4, 3, 1, 3, 0, 4, 1)
+DECODE_NEW_LOOP_IMPL2(decode_new_sparse_ylift_f4m7s3t0_sad, 3, 4, 4, 7, 3, 0, 4, 1)
+DECODE_NEW_LOOP_IMPL2(decode_new_sparse_ylift_f4m1s3t0_sad, 3, 4, 4, 1, 3, 0, 4, 1)
+DECODE_NEW_LOOP_IMPL2(decode_new_sparse_ylift_f3m1s3t0_sad, 3, 4, 3, 1, 3, 0, 4, 1)
+DECODE_NEW_LOOP_IMPL2(decode_new_mixed_ylift_f4m7s3t0_sad, 0, 4, 4, 7, 3, 0, 4, 1)
+DECODE_NEW_LOOP_IMPL2(decode_new_mixed_ylift_f4m1s3t0_sad, 0, 4, 4, 1, 3, 0, 4, 1)
+DECODE_NEW_LOOP_IMPL2(decode_new_mixed_ylift_f3m1s3t0_sad, 0, 4, 3, 1, 3, 0, 4, 1)
+static const decode_new_fn decode_new_table_sad[ZVX_NDOM][4] = {
+    { decode_new_mixed_rgb_sad, decode_new_intra_rgb_sad, decode_new_inter_rgb_sad, decode_new_sparse_rgb_sad },
+    { decode_new_mixed_ycocg_sad, decode_new_intra_ycocg_sad, decode_new_inter_ycocg_sad, decode_new_sparse_ycocg_sad },
+    { decode_new_mixed_gdiff_sad, decode_new_intra_gdiff_sad, decode_new_inter_gdiff_sad, decode_new_sparse_gdiff_sad },
+    { decode_new_mixed_rdiff_sad, decode_new_intra_rdiff_sad, decode_new_inter_rdiff_sad, decode_new_sparse_rdiff_sad },
+    { decode_new_mixed_ylift_sad, decode_new_intra_ylift_sad, decode_new_inter_ylift_sad, decode_new_sparse_ylift_sad },
+};
+/* Ylift spec combos x intra/sparse/mixed:
+ * f4m7s8, f4m1s8, f3m1s8, f4m7s3, f4m1s3, f3m1s3. */
+static const decode_new_fn decode_spec_ylift_sad[6][3] = {
+    { decode_new_intra_ylift_f4m7s8t0_sad, decode_new_sparse_ylift_f4m7s8t0_sad, decode_new_mixed_ylift_f4m7s8t0_sad },
+    { decode_new_intra_ylift_f4m1s8t0_sad, decode_new_sparse_ylift_f4m1s8t0_sad, decode_new_mixed_ylift_f4m1s8t0_sad },
+    { decode_new_intra_ylift_f3m1s8t0_sad, decode_new_sparse_ylift_f3m1s8t0_sad, decode_new_mixed_ylift_f3m1s8t0_sad },
+    { decode_new_intra_ylift_f4m7s3t0_sad, decode_new_sparse_ylift_f4m7s3t0_sad, decode_new_mixed_ylift_f4m7s3t0_sad },
+    { decode_new_intra_ylift_f4m1s3t0_sad, decode_new_sparse_ylift_f4m1s3t0_sad, decode_new_mixed_ylift_f4m1s3t0_sad },
+    { decode_new_intra_ylift_f3m1s3t0_sad, decode_new_sparse_ylift_f3m1s3t0_sad, decode_new_mixed_ylift_f3m1s3t0_sad },
+};
+#if ZVX_HAVE_AVX2_RT
+#undef ZVX_DECODE_ATTR
+#define ZVX_DECODE_ATTR __attribute__((aligned(64), hot, target("avx2,bmi,bmi2")))
+#define intra_pred3_i16_dec_new intra_pred3_i16_dec_new_avx2
+#define intra_pred3_u8_dec_new intra_pred3_u8_dec_new_avx2
+DECODE_NEW_LOOP_IMPL2(decode_new_intra_ylift_f4m7s8t0_sad_avx2, 1, 4, 4, 7, 8, 0, 4, 1)
+DECODE_NEW_LOOP_IMPL2(decode_new_sparse_ylift_f4m7s8t0_sad_avx2, 3, 4, 4, 7, 8, 0, 4, 1)
+DECODE_NEW_LOOP_IMPL2(decode_new_mixed_ylift_f4m7s8t0_sad_avx2, 0, 4, 4, 7, 8, 0, 4, 1)
+DECODE_NEW_LOOP_IMPL2(decode_new_intra_ylift_f4m1s8t0_sad_avx2, 1, 4, 4, 1, 8, 0, 4, 1)
+DECODE_NEW_LOOP_IMPL2(decode_new_sparse_ylift_f4m1s8t0_sad_avx2, 3, 4, 4, 1, 8, 0, 4, 1)
+DECODE_NEW_LOOP_IMPL2(decode_new_mixed_ylift_f4m1s8t0_sad_avx2, 0, 4, 4, 1, 8, 0, 4, 1)
+DECODE_NEW_LOOP_IMPL2(decode_new_intra_ylift_f3m1s8t0_sad_avx2, 1, 4, 3, 1, 8, 0, 4, 1)
+DECODE_NEW_LOOP_IMPL2(decode_new_sparse_ylift_f3m1s8t0_sad_avx2, 3, 4, 3, 1, 8, 0, 4, 1)
+DECODE_NEW_LOOP_IMPL2(decode_new_mixed_ylift_f3m1s8t0_sad_avx2, 0, 4, 3, 1, 8, 0, 4, 1)
+DECODE_NEW_LOOP_IMPL2(decode_new_intra_ylift_f4m7s3t0_sad_avx2, 1, 4, 4, 7, 3, 0, 4, 1)
+DECODE_NEW_LOOP_IMPL2(decode_new_sparse_ylift_f4m7s3t0_sad_avx2, 3, 4, 4, 7, 3, 0, 4, 1)
+DECODE_NEW_LOOP_IMPL2(decode_new_mixed_ylift_f4m7s3t0_sad_avx2, 0, 4, 4, 7, 3, 0, 4, 1)
+DECODE_NEW_LOOP_IMPL2(decode_new_intra_ylift_f4m1s3t0_sad_avx2, 1, 4, 4, 1, 3, 0, 4, 1)
+DECODE_NEW_LOOP_IMPL2(decode_new_sparse_ylift_f4m1s3t0_sad_avx2, 3, 4, 4, 1, 3, 0, 4, 1)
+DECODE_NEW_LOOP_IMPL2(decode_new_mixed_ylift_f4m1s3t0_sad_avx2, 0, 4, 4, 1, 3, 0, 4, 1)
+DECODE_NEW_LOOP_IMPL2(decode_new_intra_ylift_f3m1s3t0_sad_avx2, 1, 4, 3, 1, 3, 0, 4, 1)
+DECODE_NEW_LOOP_IMPL2(decode_new_sparse_ylift_f3m1s3t0_sad_avx2, 3, 4, 3, 1, 3, 0, 4, 1)
+DECODE_NEW_LOOP_IMPL2(decode_new_mixed_ylift_f3m1s3t0_sad_avx2, 0, 4, 3, 1, 3, 0, 4, 1)
+#undef intra_pred3_i16_dec_new
+#undef intra_pred3_u8_dec_new
+#undef ZVX_DECODE_ATTR
+#define ZVX_DECODE_ATTR __attribute__((aligned(64)))
+static const decode_new_fn decode_spec_ylift_sad_avx2[6][3] = {
+    { decode_new_intra_ylift_f4m7s8t0_sad_avx2, decode_new_sparse_ylift_f4m7s8t0_sad_avx2, decode_new_mixed_ylift_f4m7s8t0_sad_avx2 },
+    { decode_new_intra_ylift_f4m1s8t0_sad_avx2, decode_new_sparse_ylift_f4m1s8t0_sad_avx2, decode_new_mixed_ylift_f4m1s8t0_sad_avx2 },
+    { decode_new_intra_ylift_f3m1s8t0_sad_avx2, decode_new_sparse_ylift_f3m1s8t0_sad_avx2, decode_new_mixed_ylift_f3m1s8t0_sad_avx2 },
+    { decode_new_intra_ylift_f4m7s3t0_sad_avx2, decode_new_sparse_ylift_f4m7s3t0_sad_avx2, decode_new_mixed_ylift_f4m7s3t0_sad_avx2 },
+    { decode_new_intra_ylift_f4m1s3t0_sad_avx2, decode_new_sparse_ylift_f4m1s3t0_sad_avx2, decode_new_mixed_ylift_f4m1s3t0_sad_avx2 },
+    { decode_new_intra_ylift_f3m1s3t0_sad_avx2, decode_new_sparse_ylift_f3m1s3t0_sad_avx2, decode_new_mixed_ylift_f3m1s3t0_sad_avx2 },
+};
+#endif
+#endif /* ZVX_CODEC24 */
 
 /* v23 lane-gated variants (1/2 lanes), all tile modes. */
 DECODE_NEW_LOOP_IMPL(decode_new_mixed_rgb_l1, 0, 0, -1, -1, -1, -1, 1)
@@ -12048,8 +12374,22 @@ static void ZVX_DECODE_ATTR decode_tile_job(void *arg)
                         return;
                     slen = (uint32_t)(len - pos2);
                 }
-                if (slen < (uint32_t)lanes * 4 ||
-                    slen > len - pos2)
+                if (slen > len - pos2)
+                    return;
+                if (si == 2 && job->sign_adaptive) {
+                    /* codec24: arithmetic sign stream, no
+                     * rANS lane-state header; 4-lane tiles
+                     * only (encoder gate, rejected here). */
+                    if (lanes != 4)
+                        return;
+                    for (li = 0; li < 4; li++)
+                        streams[si].st[li] = ZVX_RANS_L;
+                    streams[si].rptr = data + pos2;
+                    streams[si].rend = data + pos2 + slen;
+                    pos2 += slen;
+                    continue;
+                }
+                if (slen < (uint32_t)lanes * 4)
                     return;
                 for (li = 0; li < lanes; li++) {
                     streams[si].st[li] =
@@ -12134,6 +12474,48 @@ static void ZVX_DECODE_ATTR decode_tile_job(void *arg)
                     trec_owned = trec;
                 }
             }
+#if ZVX_CODEC24
+            if (job->sign_adaptive) {
+                if (!job->ent_mode || lanes != 4)
+                    return;
+                if (dom == DOM_YLIFT &&
+                    (job->win_scheme[2] == 3 ||
+                     job->win_scheme[2] == 8) &&
+                    job->win_scheme[3] == 0 && tile_mode != 2 &&
+                    ((job->win_scheme[0] == 4 &&
+                      (job->win_scheme[1] == 1 ||
+                       job->win_scheme[1] == 7)) ||
+                     (job->win_scheme[0] == 3 &&
+                      job->win_scheme[1] == 1))) {
+                    int combo = (job->win_scheme[2] == 3 ? 3 : 0) +
+                                (job->win_scheme[0] == 3 ? 2
+                                 : job->win_scheme[1] == 7 ? 0
+                                                           : 1);
+                    int mi = tile_mode == 1 ? 0
+                             : tile_mode == 3 ? 1
+                                              : 2;
+                    decode_new_fn spec =
+#if ZVX_HAVE_AVX2_RT
+                        zvx_cpu_avx2_bmi2()
+                            ? decode_spec_ylift_sad_avx2[combo][mi]
+                            :
+#endif
+                        decode_spec_ylift_sad[combo][mi];
+                    rc = spec(job, job->bin_f0[dom], stab,
+                              job->mag_fc_c[dom],
+                              job->tail_stab[dom],
+                              job->tail_fc[dom],
+                              job->mag_coarse[dom],
+                              job->tail_coarse[dom], trec, streams);
+                } else {
+                    rc = decode_new_table_sad[dom][tile_mode](
+                        job, job->bin_f0[dom], stab,
+                        job->mag_fc_c[dom], job->tail_stab[dom],
+                        job->tail_fc[dom], job->mag_coarse[dom],
+                        job->tail_coarse[dom], trec, streams);
+                }
+            } else
+#endif
             if (lanes == 4 && job->ent_mode && dom == DOM_YLIFT &&
                 job->win_scheme[3] == 0 && tile_mode != 2 &&
                 ((job->win_scheme[0] == 1 &&
@@ -12238,6 +12620,17 @@ static void ZVX_DECODE_ATTR decode_tile_job(void *arg)
          * consumed; anything else is corrupt. */
         if (job->ent_mode) {
             for (si = 0; si < 4; si++) {
+                if (si == 2 && job->sign_adaptive) {
+                    /* Arithmetic stream: the decoder reads
+                     * the 5 flush bytes as needed (unread
+                     * flush bytes are normal when the last
+                     * symbols are predictable); overrun past
+                     * the end is corrupt. st[0] carries the
+                     * overrun count from the decode loop. */
+                    if (streams[si].st[0] > 5)
+                        goto coded_fail;
+                    continue;
+                }
                 if (streams[si].rptr != streams[si].rend)
                     goto coded_fail;
                 for (li = 0; li < lanes; li++)
@@ -14354,6 +14747,14 @@ static pthread_once_t tables_once = PTHREAD_ONCE_INIT;
 static void tables_init(void)
 {
     int f;
+    {
+        int c0, c1;
+        for (c1 = 0; c1 <= 63; c1++)
+            for (c0 = 0; c0 <= 63; c0++)
+                sad_prob_tab[c0 | (c1 << 6)] = (uint16_t)(
+                    4096u - (((2u * (uint32_t)c1 + 1u) *
+                              sad_inv[c0 + c1 + 1]) >> 7));
+    }
     /* bits[f] = round((12 - log2 f) * 65536). */
     cost_bits[0] = 0;
     for (f = 1; f <= 4096; f++)
@@ -14606,6 +15007,7 @@ size_t zvx_codec23_encode_frame_hint(const uint8_t *rgb,
     int tpolicy = TPOL_GATE, tpolicy_decided = 0;
     uint8_t *mode_scratch = NULL, *mode_same_of = NULL;
     int edge_variant = 1;
+    int sign_adaptive = 0; /* codec24 adaptive sign frame */
     int b01_on = 0; /* v22 RGB branch-0/1 term (ext bit 5) */
     size_t mode_coded_len = 0, mode_raw_len = 0;
     int mode_variant = 0;
@@ -16754,12 +17156,125 @@ size_t zvx_codec23_encode_frame_hint(const uint8_t *rgb,
                                               16384
                                       ? 1
                                 : est < 4096 ? 2 : 4;
+#if ZVX_CODEC24
+            /* Adaptive-sign trial (codec24): new-mode frames
+             * of at least 64K pixels (below that the sign
+             * table is small and old mode usually wins; the
+             * trial pass would cost more than it saves).
+             * ZVX_SIGN_AD=0 disables, =force trials any size
+             * and picks adaptive whenever representable
+             * (measurement). Exact choice below keeps every
+             * non-forced frame no larger than rANS sign. */
+            {
+                const char *sa = getenv("ZVX_SIGN_AD");
+                jobs[t].sign_trial =
+                    ent_mode && jobs[t].lanes == 4 &&
+                    (sa == NULL
+                         ? (size_t)w * h >= 65536
+                         : strcmp(sa, "0") != 0);
+                jobs[t].sign_ad_len = 0;
+            }
+#endif
         }
     }
     parallel_jobs(jobs, sizeof(tile_enc_job), ntiles, tile_phase_b);
     for (t = 0; t < ntiles; t++)
         if (jobs[t].failed)
             goto done;
+
+#if ZVX_CODEC24
+    /* Adaptive-sign exact choice (codec24): compare the
+     * actual adaptive sign streams (plus ext3 signalling and
+     * any scheme/ext bytes they force) against the actual
+     * rANS sign streams plus the sign table set(s) they
+     * replace. Only when every coded tile trialled (4 lanes,
+     * coded, stream produced); raw tiles are unchanged
+     * either way. */
+    if (ent_mode) {
+        const char *sa = getenv("ZVX_SIGN_AD");
+        int force_ad = sa != NULL && strcmp(sa, "force") == 0;
+        size_t ad_total = 0, rans_total = 0;
+        int any_coded_ad = 0, all_trialled = 1;
+        int coded_dom_ad[ZVX_NDOM] = { 0, 0, 0, 0, 0 };
+        for (t = 0; t < ntiles; t++) {
+            size_t p2 = 1;
+            uint32_t slen = 0;
+            int si2;
+            if (jobs[t].raw)
+                continue;
+            any_coded_ad = 1;
+            coded_dom_ad[jobs[t].dom] = 1;
+            if (!jobs[t].sign_trial || jobs[t].sign_ad_len == 0)
+                all_trialled = 0;
+            for (si2 = 0; si2 < 3; si2++) {
+                if (read_uvarint(jobs[t].scratch, jobs[t].len,
+                                 &p2, &slen) != 0)
+                    all_trialled = 0;
+                else if (si2 < 2)
+                    p2 += slen;
+            }
+            /* p2 is just past the sign length field */
+            {
+                size_t v = slen, lb = 1;
+                while (v >= 128) { lb++; v >>= 7; }
+                rans_total += lb + slen;
+                v = jobs[t].sign_ad_len; lb = 1;
+                while (v >= 128) { lb++; v >>= 7; }
+                ad_total += lb + jobs[t].sign_ad_len;
+            }
+        }
+        if (any_coded_ad && all_trialled) {
+            int scheme_base =
+                (win_scheme[0] | win_scheme[1] | win_scheme[2] |
+                 win_scheme[3] | win_quant[0] | win_quant[1] |
+                 win_quant[2] | win_quant[3] | eg_delta[0] |
+                 eg_delta[1] | eg_delta[2] | eg_delta[3]) != 0;
+            int ext_base =
+                b01_on ||
+                (scheme_base &&
+                 (win_quant[3] != 0 || win_quant[2] >= 2 ||
+                  win_scheme[3] == 4 || win_scheme[2] == 8)) ||
+                (scheme_base &&
+                 (win_scheme[3] == 5 ||
+                  (eg_delta[0] | eg_delta[1] | eg_delta[2] |
+                   eg_delta[3]) != 0));
+            /* ext3 byte + forced scheme field / ext byte.
+             * A coded mode section may also force ext via a
+             * variant, which only lowers the true charge. */
+            ad_total += 1 + (scheme_base ? 0 : 2) +
+                        (ext_base ? 0 : 1);
+            for (dom = 0; dom < ZVX_NDOM; dom++) {
+                int qshift, eg_order, c;
+                size_t set_bits = 0;
+                if (!coded_dom_ad[dom])
+                    continue;
+                qshift = stream_quant_shift[2][win_quant[2]];
+                eg_order = new_streams[2].eg_order +
+                           eg_delta[2] - qshift;
+                if (eg_order < 0)
+                    eg_order = 0;
+                for (c = 0; c < sign_scheme_nctx[win_scheme[2]];
+                     c++)
+                    set_bits += table_bits(
+                        freq_new[dom] + new_streams[2].nf_off +
+                            (size_t)c * 2,
+                        2, TSET_BINARY, eg_order, 0, qshift);
+                rans_total += (set_bits + 7) / 8;
+            }
+            if (force_ad || ad_total < rans_total)
+                sign_adaptive = 1;
+            if (getenv("ZVX_SIGN_AD_LOG") != NULL)
+                fprintf(stderr,
+                        "sign_ad ad=%llu rans=%llu pick=%d "
+                        "scheme=%d,%d,%d,%d\n",
+                        (unsigned long long)ad_total,
+                        (unsigned long long)rans_total,
+                        sign_adaptive, win_scheme[0],
+                        win_scheme[1], win_scheme[2],
+                        win_scheme[3]);
+        }
+    }
+#endif
 
     /* Assembly: header, mode/MV section, transform mask,
      * pooled tables (only transforms with a coded tile),
@@ -16877,7 +17392,8 @@ size_t zvx_codec23_encode_frame_hint(const uint8_t *rgb,
     {
         int scheme_field =
             ent_mode &&
-            (win_scheme[0] | win_scheme[1] | win_scheme[2] |
+            (sign_adaptive ||
+             win_scheme[0] | win_scheme[1] | win_scheme[2] |
              win_scheme[3] | win_quant[0] | win_quant[1] |
              win_quant[2] | win_quant[3] |
              eg_delta[0] | eg_delta[1] | eg_delta[2] |
@@ -16893,7 +17409,8 @@ size_t zvx_codec23_encode_frame_hint(const uint8_t *rgb,
                           win_quant[2] >= 2 ||
                           win_scheme[3] == 4 ||
                           win_scheme[2] == 8)) ||
-                        mode_variant || b01_on || ext2_field;
+                        mode_variant || b01_on || ext2_field ||
+                        sign_adaptive;
         int old_field =
             !ent_mode && (old_quant != 0 || old_eg != 0);
         int any_coded = 0;
@@ -16964,7 +17481,10 @@ size_t zvx_codec23_encode_frame_hint(const uint8_t *rgb,
             if (pos + 1 > out_cap)
                 goto done;
             out[pos++] = (uint8_t)(
-                (scheme_field
+                (sign_adaptive
+                     ? 3u |
+                           ((unsigned)(win_quant[2] >> 1) << 2)
+                     : scheme_field
                      ? (unsigned)win_quant[3] |
                            ((unsigned)(win_quant[2] >> 1) << 2)
                      : 0u) |
@@ -16977,6 +17497,14 @@ size_t zvx_codec23_encode_frame_hint(const uint8_t *rgb,
                      ? 0x40u
                      : 0u) |
                 (ext2_field ? 0x80u : 0u));
+        }
+        if (sign_adaptive) {
+            /* codec24 ext3 byte (ext tail-quant bits = 3):
+             * bit 0 sign-adaptive, bits 1..2 tail quant. */
+            if (pos + 1 > out_cap)
+                goto done;
+            out[pos++] = (uint8_t)(1u |
+                                   ((unsigned)win_quant[3] << 1));
         }
         if (ext2_field) {
             /* v22 ext2 byte: tail EG choice bits 0..1
@@ -17086,6 +17614,8 @@ size_t zvx_codec23_encode_frame_hint(const uint8_t *rgb,
                 continue;
             mask |= (uint8_t)(1u << dom);
             for (si = 0; si < nsets; si++) {
+                if (sign_adaptive && si == 2)
+                    continue; /* codec24: no sign table */
                 int nctx = ent_mode
                                ? new_streams[si]
                                      .scheme_nctx[win_scheme[si]]
@@ -17128,6 +17658,8 @@ size_t zvx_codec23_encode_frame_hint(const uint8_t *rgb,
             if (!coded_dom[dom])
                 continue;
             for (si = 0; si < nsets; si++) {
+                if (sign_adaptive && si == 2)
+                    continue; /* codec24: no sign table */
                 int nctx = ent_mode
                                ? new_streams[si]
                                      .scheme_nctx[win_scheme[si]]
@@ -17234,6 +17766,47 @@ size_t zvx_codec23_encode_frame_hint(const uint8_t *rgb,
     }
 
     for (t = 0; t < ntiles; t++) {
+        if (sign_adaptive && !jobs[t].raw) {
+            /* codec24: splice the adaptive sign stream in
+             * place of the rANS sign stream; flag/mag/tail
+             * bytes are copied verbatim. */
+            size_t p2 = 1, sign_field_off = 1, tail_off, new_len;
+            uint32_t slen = 0;
+            int si2;
+            for (si2 = 0; si2 < 3; si2++) {
+                if (si2 == 2)
+                    sign_field_off = p2;
+                if (read_uvarint(jobs[t].scratch, jobs[t].len,
+                                 &p2, &slen) != 0)
+                    goto done;
+                if (si2 < 2)
+                    p2 += slen;
+            }
+            tail_off = p2 + slen;
+            {
+                size_t v = jobs[t].sign_ad_len, lb = 1;
+                while (v >= 128) { lb++; v >>= 7; }
+                new_len = sign_field_off + lb +
+                          jobs[t].sign_ad_len +
+                          (jobs[t].len - tail_off);
+            }
+            if (write_uvarint(out, out_cap, &pos,
+                              (uint32_t)new_len) != 0 ||
+                pos + new_len > out_cap)
+                goto done;
+            memcpy(out + pos, jobs[t].scratch, sign_field_off);
+            pos += sign_field_off;
+            if (write_uvarint(out, out_cap, &pos,
+                              (uint32_t)jobs[t].sign_ad_len) != 0)
+                goto done;
+            memcpy(out + pos, (uint8_t *)jobs[t].tmp,
+                   jobs[t].sign_ad_len);
+            pos += jobs[t].sign_ad_len;
+            memcpy(out + pos, jobs[t].scratch + tail_off,
+                   jobs[t].len - tail_off);
+            pos += jobs[t].len - tail_off;
+            continue;
+        }
         /* v20: uvarint tile length (was u32). */
         if (write_uvarint(out, out_cap, &pos,
                           (uint32_t)jobs[t].len) != 0 ||
@@ -17267,7 +17840,11 @@ int zvx_codec23_decode_frame(const uint8_t *data, size_t len,
                             uint32_t w, uint32_t h)
 {
     int predicted, scheme, dom, ent_mode, mode_coded = 0;
+    int sign_adaptive = 0; /* codec24 adaptive sign frame */
     int mode_variant = 0;
+#if ZVX_CODEC24
+    pthread_once(&tables_once, tables_init); /* sad_prob_tab */
+#endif
     int b01_on = 0;
     int edge_variant = 1;
     int win_scheme[4] = { 0, 0, 0, 0 };
@@ -17361,8 +17938,8 @@ int zvx_codec23_decode_frame(const uint8_t *data, size_t len,
         if (pos >= len)
             return -1;
         ext = data[pos];
-        if ((ext & 0x03u) > 2)
-            return -1;
+        if ((ext & 0x03u) > 2 && !ZVX_CODEC24)
+            return -1; /* ext3 marker is codec24-only */
         b01_on = (ext & 0x20u) != 0;
         if (!scheme_field && (ext & 0x57u) != 0)
             return -1;
@@ -17385,6 +17962,23 @@ int zvx_codec23_decode_frame(const uint8_t *data, size_t len,
         if (mode_variant && !mode_coded)
             return -1;
         pos++;
+        if ((ext & 0x03u) == 3u) {
+            /* codec24 ext3 byte: bit 0 sign-adaptive,
+             * bits 1..2 tail quant index, rest reserved.
+             * Requires new mode + scheme field + sign
+             * scheme 8 (ext bit 6, checked above). */
+            unsigned ext3;
+            if (!scheme_field)
+                return -1;
+            if (pos >= len)
+                return -1;
+            ext3 = data[pos++];
+            if ((ext3 & 0xf8u) != 0 || (ext3 & 0x01u) == 0 ||
+                ((ext3 >> 1) & 0x03u) > 2)
+                return -1;
+            win_quant[3] = (int)((ext3 >> 1) & 0x03u);
+            sign_adaptive = 1;
+        }
         if ((ext & 0x80u) != 0) {
             /* v22 ext2 byte: tail EG bits 0..1 (3
              * reserved), sign EG+1 bit 2, mag EG-1 bit
@@ -17622,6 +18216,8 @@ int zvx_codec23_decode_frame(const uint8_t *data, size_t len,
             }
             for (si = 0; si < nsets; si++) {
                 int nctx, nsyms, fc_stride;
+                if (sign_adaptive && si == 2)
+                    continue; /* codec24: no sign table */
                 int kind, eg_order, count_order;
                 int qshift = ent_mode
                                  ? stream_quant_shift
@@ -18010,6 +18606,7 @@ int zvx_codec23_decode_frame(const uint8_t *data, size_t len,
                             win_scheme[si2];
                 }
                 jobs[t].ent_mode = ent_mode;
+                jobs[t].sign_adaptive = sign_adaptive;
                 jobs[t].trec =
                     trec_all != NULL ? trec_all + toff : NULL;
                 toff += (size_t)jobs[t].tw * jobs[t].th * 3;

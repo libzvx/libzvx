@@ -11,27 +11,25 @@ extern "C" {
 #endif
 
 #define ZVX_VERSION_MAJOR 0
-#define ZVX_VERSION_MINOR 54
+#define ZVX_VERSION_MINOR 55
 #define ZVX_VERSION_PATCH 0
 
 /* Magic bytes at the start of every .zvx file: "ZVX1" */
 #define ZVX_MAGIC "ZVX1"
 #define ZVX_MAGIC_LEN 4
 
-/* Newest container version (v29). v29 is the packed v24
+/* Newest container version (v30). v30 is the packed v24
  * framing (header/descriptors, frame headers, index/footer,
- * SPEC.md section 3) for every video type -- HDR/alpha
- * included, their payload stays the v3 codec; 8-bit RGB
- * keeps the v23 payload codec -- plus coded audio payload
- * v5 (parent-mixed adaptive-arithmetic contexts, rounded
- * LPC, long-LPC predictor candidates on top of the v4
- * form), exact-choice against payload v4/v3/v2/v1 and PCM
- * per frame. It is written only
- * for streams with audio (zvx_write_header_ex; zvxenc does
- * this automatically), so video-only files stay
- * byte-identical v25 (8-bit RGB) / v3 (HDR/alpha), and
- * zvx_write_header keeps its v0.48 behaviour. */
-#define ZVX_CONTAINER_VERSION 29
+ * SPEC.md section 3) with the v24 payload codec for 8-bit
+ * RGB: new-mode frames exact-choose per frame between the
+ * pooled rANS sign streams and an adaptive-arithmetic sign
+ * stream (per-tile-reset capped-count parent-mixed model
+ * over the winning sign scheme's contexts), so no frame
+ * regresses vs the v23 payload; coded audio payload v5 is
+ * carried as in v29. v30 is written for every 8-bit RGB
+ * stream; HDR/alpha keep v29 with audio / v3 video-only.
+ * Older containers (v1-v29) still decode bit-exact. */
+#define ZVX_CONTAINER_VERSION 30
 
 /* Error codes (0 = ok, negative = error). */
 #define ZVX_OK 0
@@ -89,10 +87,15 @@ typedef struct {
 typedef struct zvx_encoder zvx_encoder;
 typedef struct zvx_decoder zvx_decoder;
 
-/* Library version as "0.54.0". */
+/* Library version as "0.55.0". */
 const char *zvx_version_string(void);
 
-/* --- Encoder (v0.54: audio encode/decode speed recovery,
+/* --- Encoder (v0.55: container v30 adaptive-arithmetic
+ * sign stream exact-chosen per frame (footage -0.19%,
+ * encode/decode CPU +5-9% on footage, disclosed) + audio
+ * speed recovery byte-identical to v0.54 (encode ~4%
+ * faster level 4, decode ~4% faster). v0.54: audio
+ * encode/decode speed recovery,
  * bitstream unchanged from v0.53 (byte-identical output
  * at every encode level); container stays v29 with
  * audio, v25/v3 video-only. v0.53: container v29 coded audio payload
@@ -221,24 +224,25 @@ int zvx_check_magic(const uint8_t *data, size_t len);
 
 /* --- Container I/O (see SPEC.md section 3) --- */
 /* Container version zvx_write_header writes for this stream:
- * 25 for 8-bit RGB without alpha, 3 for HDR or alpha. v25 is
- * v24 plus lossless coded audio frames (see
- * zvx_write_audio_frame); video payloads are unchanged. */
+ * 30 for 8-bit RGB without alpha (v24 payload codec with the
+ * exact-chosen adaptive-arithmetic sign stream), 3 for HDR
+ * or alpha. */
 int zvx_container_version_for(const zvx_video_info *video);
 /* Container version for a stream with this audio (NULL for
- * none): 29 when audio is present (coded audio payload v5;
- * HDR/alpha get packed framing and coded audio), else
- * zvx_container_version_for(video), so video-only files are
- * byte-identical to v0.52. Pair with zvx_write_header_ex and
- * a container state of the same version. */
+ * none): 30 for 8-bit RGB with or without audio (coded
+ * audio payload v5 as in v29), 29 for HDR/alpha with audio
+ * (packed framing + coded audio), 3 for HDR/alpha
+ * video-only. Pair with zvx_write_header_ex and a container
+ * state of the same version. */
 int zvx_container_version_for_stream(const zvx_video_info *video,
                                      const zvx_audio_info *audio);
 /* Write the file header + stream descriptors. audio may be NULL. */
 int zvx_write_header(FILE *f, const zvx_video_info *video,
                      const zvx_audio_info *audio);
 /* Like zvx_write_header, with an explicit container version:
- * either zvx_container_version_for(video) (25/3, the
- * zvx_write_header behaviour), 26, 27, 28 or 29. */
+ * either zvx_container_version_for(video) (30/3, the
+ * zvx_write_header behaviour), 25, 26, 27, 28, 29 or 30
+ * (25 and 30 are 8-bit RGB without alpha only). */
 int zvx_write_header_ex(FILE *f, const zvx_video_info *video,
                         const zvx_audio_info *audio, int version);
 

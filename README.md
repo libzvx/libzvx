@@ -11,7 +11,7 @@ decodes faster.
 
 | | |
 |---|---|
-| **Version** | v0.54 (container v29 with audio; v25/v3 video-only) |
+| **Version** | v0.55 (container v30 for 8-bit RGB; v29/v3 HDR/alpha) |
 | **Extension / magic** | `.zvx` / `ZVX1` |
 | **Implementation** | C11, no dependencies |
 | **License** | MIT |
@@ -255,6 +255,31 @@ ERR_BUFFER. Intra residuals are now wrapped modulo the
 alphabet size and unwrapped on decode (a no-op for every
 previously valid pixel, so bench output is unchanged);
 a correlated-noise regression test covers it.
+v0.55 adds container v30: new-mode frames exact-choose
+per frame between the pooled rANS sign streams and an
+adaptive-arithmetic sign stream (per-tile-reset
+capped-count parent-mixed model over the winning sign
+scheme's contexts, signalling charged in the choice), so
+no frame regresses vs the v0.54 payload. Footage
+24,895,050 -> 24,846,938 bytes (-0.19%, 29.96% of raw,
+0.85x FFV1, 0.53x x264rgb), synthetic texture -0.54%;
+pan/ball/demo/noise unchanged. Trade-off disclosed:
+footage encode CPU 1.083x single-thread / 1.046x
+default, decode 1.063x / 1.096x (interleaved A/B). This
+ships the sign-only variant of the adaptive flag/sign
+idea measured in v0.54 (flag+sign estimated decode
++10-30% for -0.30..-0.33%; sign-only keeps most of the
+gain per event at roughly a third of that cost). v30 is
+written for every 8-bit RGB stream (coded audio payload
+v5 as in v29); HDR/alpha keep v29 with audio / v3
+video-only; v1-v29 files still decode bit-exact. Audio
+is a byte-identical speed recovery over v0.54
+(48,632-check differential, levels 0-4): mode-4
+rounded-residual reuse, Hann autocorrelation reuse,
+batched pending-bit emit, specialised decode and PCM
+deinterleave fast paths -- audio encode total CPU
+0.956x v0.54 at level 4 / 0.966x at level 3, decode
+0.962x (interleaved A/B, 44.1 kHz stereo 16-bit).
 v0.54 is an audio speed-recovery release, bitstream
 unchanged: output is byte-identical to v0.53 at every
 encode level (48,632-check differential over signals x
@@ -742,9 +767,13 @@ ideas that were measured and rejected, is in [SPEC.md](SPEC.md).
 
 ZVX is developed in small, measured, incremental releases
 (v0.2, v0.3, …), each one benchmarked against FFV1 and lossless
-x264rgb before it ships. Current state: **v0.54** — smaller than
+x264rgb before it ships. Current state: **v0.55** — smaller than
 FFV1 on real footage (0.85×), still slower; closing the speed
-gap is the active work. (v0.54 is an audio speed-recovery
+gap is the active work. (v0.55, container v30, adds the
+exact-chosen adaptive-arithmetic sign stream (footage
+-0.19% at +5-9% footage CPU, disclosed) plus
+byte-identical audio speed recovery (~4% faster).
+v0.54 is an audio speed-recovery
 release, byte-identical output to v0.53, container v29
 with audio: audio encode ~25% faster at levels 3/4,
 decode ~15% faster; video unchanged. v0.53, container v29 with audio,
