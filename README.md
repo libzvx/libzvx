@@ -11,7 +11,7 @@ decodes faster.
 
 | | |
 |---|---|
-| **Version** | v0.56 (container v31 with audio; v30/v3 video-only) |
+| **Version** | v0.57 (container v31 with audio; v30/v3 video-only) |
 | **Extension / magic** | `.zvx` / `ZVX1` |
 | **Implementation** | C11, no dependencies |
 | **License** | MIT |
@@ -255,6 +255,33 @@ ERR_BUFFER. Intra residuals are now wrapped modulo the
 alphabet size and unwrapped on decode (a no-op for every
 previously valid pixel, so bench output is unchanged);
 a correlated-noise regression test covers it.
+v0.57 is a speed-recovery release, bitstream unchanged
+and byte-identical to v0.56 everywhere (container stays
+v31 with audio / v30/v3 video-only; bench sizes
+unchanged: footage 24,846,938 bytes, 29.96% of raw,
+0.85x FFV1, 0.53x x264rgb; pan/ball/noise/demo
+unchanged). Video encode skips the fused rANS sign
+step on frames where a provable lower bound on the
+rANS sign stream (state-potential argument over the
+pooled sign counts/frequencies, plus prefix and exact
+table-set bytes) shows the adaptive sign stream wins,
+so the exact choice -- and every emitted byte -- is
+unchanged; a previous-frame hint with backoff gates
+the speculation, and any frame the bound cannot prove
+is redone unskipped with the ordinary exact
+comparison. Interleaved A/B vs v0.56: footage encode
+0.962x single-thread / 0.951x default threads, texture
+encode 0.968x; pan/ball (never speculate) within
+layout noise; decode untouched. Audio: mode-5 parent
+lookup tabulated (was division/modulo per coded bit),
+constant-divisor mixing, rounded-residual cache
+extended to mode-4/5 extra candidates incl. long LPC,
+mono extra candidates cached across mode-4/5 trials --
+byte-identical at levels 0-5; level-5 mono encode
+0.910x, stereo decode 0.935x, stereo encode ~0.97x
+(17 interleaved pairs; small effect at the shared-VM
+measurability edge, disclosed); level 5 remains ~1.4x
+level-4 encode on stereo.
 v0.56 adds container v31, written only for streams with
 audio (every video type; video-only files stay v30 for
 8-bit RGB / v3 for HDR/alpha, byte-identical to v0.55):
@@ -797,9 +824,13 @@ ideas that were measured and rejected, is in [SPEC.md](SPEC.md).
 
 ZVX is developed in small, measured, incremental releases
 (v0.2, v0.3, …), each one benchmarked against FFV1 and lossless
-x264rgb before it ships. Current state: **v0.56** — smaller than
+x264rgb before it ships. Current state: **v0.57** — smaller than
 FFV1 on real footage (0.85×), still slower; closing the speed
-gap is the active work. (v0.56, container v31 with audio,
+gap is the active work. (v0.57 is a byte-identical speed
+recovery: footage encode 0.962x/0.951x single/default
+threads via the provable sign-skip, audio level-5 mono
+encode 0.910x / stereo decode 0.935x; sizes unchanged.
+v0.56, container v31 with audio,
 adds coded audio payload v6 (realistic stereo 16-bit
 -0.55% vs v0.55 at 1.42x audio encode / 1.08x decode,
 disclosed) plus a byte-identical adaptive-sign video

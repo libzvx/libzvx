@@ -11,7 +11,7 @@ extern "C" {
 #endif
 
 #define ZVX_VERSION_MAJOR 0
-#define ZVX_VERSION_MINOR 56
+#define ZVX_VERSION_MINOR 57
 #define ZVX_VERSION_PATCH 0
 
 /* Magic bytes at the start of every .zvx file: "ZVX1" */
@@ -89,14 +89,21 @@ typedef struct {
 typedef struct zvx_encoder zvx_encoder;
 typedef struct zvx_decoder zvx_decoder;
 
-/* Library version as "0.56.0". */
+/* Library version as "0.57.0". */
 const char *zvx_version_string(void);
 
-/* --- Encoder (v0.56: container v31 for streams with
- * audio (coded audio payload v6, exact-choice; video
- * payload unchanged) + byte-identical adaptive-sign
- * speed recovery; video-only files byte-identical to
- * v0.55. v0.55: container v30 adaptive-arithmetic
+/* --- Encoder (v0.57: speed recovery only, bitstream
+ * unchanged, byte-identical output to v0.56 at every
+ * level -- video encode skips the fused rANS sign step
+ * when a provable bound shows the adaptive sign stream
+ * wins (footage encode 0.962x 1-thread / 0.951x default,
+ * interleaved A/B); audio mode-5 parent lookup tabulated
+ * + residual/mono candidate caches (level-5 mono encode
+ * 0.910x, stereo decode 0.935x, stereo encode ~0.97x).
+ * Container stays v31 with audio / v30/v3 video-only.
+ * v0.56: container v31 for streams with audio (coded
+ * audio payload v6, exact-choice) + byte-identical
+ * adaptive-sign speed recovery. v0.55: container v30 adaptive-arithmetic
  * sign stream exact-chosen per frame (footage -0.19%,
  * encode/decode CPU +5-9% on footage, disclosed) + audio
  * speed recovery byte-identical to v0.54 (encode ~4%

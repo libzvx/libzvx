@@ -336,6 +336,7 @@ zvx_encoder *zvx_encoder_create(const zvx_video_info *video,
         return NULL;
     enc->video = *video;
     enc->ent_state.mode = -1;
+    enc->ent_state.sign_ad_hint = 0;
     if (audio != NULL) {
         if (audio->sample_rate == 0 || audio->channels == 0 ||
             (audio->bits_per_sample != 16 &&

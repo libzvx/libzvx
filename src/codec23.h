@@ -71,6 +71,15 @@ size_t zvx_codec23_encode_frame(const uint8_t *rgb, const uint8_t *ref,
 typedef struct {
     int mode;
     int since_exact;
+    /* codec24 adaptive-sign speculation hint (v0.57):
+     * 0 = do not skip the fused rANS sign step, 1 = skip
+     * it (previous frame's adaptive stream provably won),
+     * 2 = skip-retry, >2 = adaptive wins but the provable
+     * bound was too weak; count down one per adaptive
+     * frame, retrying the skip at 2. Zero-initialised
+     * (the encoder context is calloc'd); the hint only
+     * ever affects speed, never the emitted bytes. */
+    int sign_ad_hint;
 } zvx_codec23_ent_state;
 
 size_t zvx_codec23_encode_frame_hint(const uint8_t *rgb,
