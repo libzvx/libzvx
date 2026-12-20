@@ -11,7 +11,7 @@ decodes faster.
 
 | | |
 |---|---|
-| **Version** | v0.55 (container v30 for 8-bit RGB; v29/v3 HDR/alpha) |
+| **Version** | v0.56 (container v31 with audio; v30/v3 video-only) |
 | **Extension / magic** | `.zvx` / `ZVX1` |
 | **Implementation** | C11, no dependencies |
 | **License** | MIT |
@@ -91,7 +91,7 @@ shot on 65 mm film). Full method and numbers in
 
 | Clip | ZVX | FFV1 | x264rgb lossless | ZVX enc / dec | FFV1 enc / dec |
 |------|-----|------|------------------|---------------|----------------|
-| footage 1280×720×30 | **30.01%** | 35.23% | 56.59% | 9.07 / 3.67 | 2.20 / 2.21 |
+| footage 1280×720×30 | **29.96%** | 35.23% | 56.59% | 9.07 / 3.67 | 2.20 / 2.21 |
 | pan 1280×720×30 | **0.03%** | 7.60% | 4.57% | 2.33 / 0.88 | — |
 | ball 320×240×60 | **0.22%** | 15.13% | 1.04% | 1.15 / 0.21 | — |
 | noise 320×240×30 | **100.01%** | 110.96% | 100.29% | 2.53 / 0.05 | — |
@@ -255,6 +255,36 @@ ERR_BUFFER. Intra residuals are now wrapped modulo the
 alphabet size and unwrapped on decode (a no-op for every
 previously valid pixel, so bench output is unchanged);
 a correlated-noise regression test covers it.
+v0.56 adds container v31, written only for streams with
+audio (every video type; video-only files stay v30 for
+8-bit RGB / v3 for HDR/alpha, byte-identical to v0.55):
+coded audio payload v6 (entropy mode 5) refines the
+mode-4 adaptive contexts with the magnitude class of the
+residual before the previous one (pc2: flag split at
+pc2 >= 3, sign split at pc2 >= 2, magnitude-class split
+by the pc2-vs-pc trend) and count-dependent parent
+mixing (k = 2/4/12 by context count); 1650 contexts.
+Mode 5 is trialled after mode 4 at the new encode level
+5 and the smallest finished payload wins, so no audio
+frame regresses vs v0.55; levels 0-4 are byte-identical
+to v0.55. Measured 44.1 kHz 1 s payloads vs level 4:
+realistic generated suite stereo 16-bit -0.55%, mono
+16-bit -0.65%, stereo 24-bit -0.16% (full 24-signal
+suite -0.40% / -0.47% / -0.29%). Disclosed cost: audio
+encode 1.42x level 4 (the extra full trial), decode of
+mode-5 payloads 1.08x (interleaved A/B, realistic stereo
+16-bit). Video is a byte-identical speed recovery of
+the v0.55 adaptive sign stream (scheme-specialised
+encode trial with coder state in locals, grouped
+child+parent state, sized state reset, single-if
+renorm): bench sizes unchanged (footage 24,846,938
+bytes, 29.96% of raw, 0.85x FFV1, 0.53x x264rgb;
+pan/ball/noise/demo unchanged); interleaved A/B vs
+v0.55: synthetic texture encode/decode -2.4%/-2.5%,
+footage default-thread encode 0.990x, decode ~0.999x;
+footage single-thread neutral (encode 1.003x, decode
+1.004x) and ball encode +1.0% (code-layout) disclosed.
+v1-v30 files still decode bit-exact.
 v0.55 adds container v30: new-mode frames exact-choose
 per frame between the pooled rANS sign streams and an
 adaptive-arithmetic sign stream (per-tile-reset
@@ -767,9 +797,15 @@ ideas that were measured and rejected, is in [SPEC.md](SPEC.md).
 
 ZVX is developed in small, measured, incremental releases
 (v0.2, v0.3, …), each one benchmarked against FFV1 and lossless
-x264rgb before it ships. Current state: **v0.55** — smaller than
+x264rgb before it ships. Current state: **v0.56** — smaller than
 FFV1 on real footage (0.85×), still slower; closing the speed
-gap is the active work. (v0.55, container v30, adds the
+gap is the active work. (v0.56, container v31 with audio,
+adds coded audio payload v6 (realistic stereo 16-bit
+-0.55% vs v0.55 at 1.42x audio encode / 1.08x decode,
+disclosed) plus a byte-identical adaptive-sign video
+speed recovery (texture -2.4%/-2.5% encode/decode,
+footage ~neutral); video-only files byte-identical to
+v0.55. v0.55, container v30, adds the
 exact-chosen adaptive-arithmetic sign stream (footage
 -0.19% at +5-9% footage CPU, disclosed) plus
 byte-identical audio speed recovery (~4% faster).

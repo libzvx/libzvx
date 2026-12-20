@@ -66,10 +66,21 @@ bit-exact (sha256 of the decoded raw matches the source).
 | FFV1 | 27.87 MiB | 35.23% | — | 2.08 s | 2.28 s |
 | x264rgb lossless | 44.76 MiB | 56.59% | 1.61x | 10.85 s | 8.47 s |
 
-(ZVX size is v0.55, container v30 adaptive sign stream:
-24,846,938 bytes; encode/decode times are the v0.52 bench
-run -- v0.55 footage CPU measured 1.046x/1.096x of v0.54
-at default threads, interleaved A/B.)
+(ZVX size is v0.55/v0.56, container v30 adaptive sign
+stream: 24,846,938 bytes, 29.96% of raw, 0.85x FFV1,
+0.53x x264rgb; pan/ball/noise/demo sizes also unchanged
+in v0.56, whose video work is a byte-identical speed
+recovery -- texture encode/decode -2.4%/-2.5%, footage
+default-thread encode 0.990x / decode ~0.999x, footage
+single-thread neutral 1.003x/1.004x and ball encode
++1.0% disclosed, interleaved A/B vs v0.55. Encode/decode
+times above are the v0.52 bench run -- v0.55 footage CPU
+measured 1.046x/1.096x of v0.54 at default threads,
+interleaved A/B. v0.56 audio: container v31 payload v6,
+realistic stereo 16-bit -0.55% vs v0.55 level 4 (mono
+-0.65%, stereo 24-bit realistic -0.16%), audio encode
+1.42x level 4 / decode 1.08x disclosed; no new bench
+times were measured for v0.56.)
 
 ## Encode speed (multithreaded, v0.6)
 

@@ -11,25 +11,27 @@ extern "C" {
 #endif
 
 #define ZVX_VERSION_MAJOR 0
-#define ZVX_VERSION_MINOR 55
+#define ZVX_VERSION_MINOR 56
 #define ZVX_VERSION_PATCH 0
 
 /* Magic bytes at the start of every .zvx file: "ZVX1" */
 #define ZVX_MAGIC "ZVX1"
 #define ZVX_MAGIC_LEN 4
 
-/* Newest container version (v30). v30 is the packed v24
+/* Newest container version (v31). v31 is the packed v24
  * framing (header/descriptors, frame headers, index/footer,
- * SPEC.md section 3) with the v24 payload codec for 8-bit
- * RGB: new-mode frames exact-choose per frame between the
- * pooled rANS sign streams and an adaptive-arithmetic sign
- * stream (per-tile-reset capped-count parent-mixed model
- * over the winning sign scheme's contexts), so no frame
- * regresses vs the v23 payload; coded audio payload v5 is
- * carried as in v29. v30 is written for every 8-bit RGB
- * stream; HDR/alpha keep v29 with audio / v3 video-only.
- * Older containers (v1-v29) still decode bit-exact. */
-#define ZVX_CONTAINER_VERSION 30
+ * SPEC.md section 3) written only for streams with audio,
+ * for every video type: the v24 payload codec for 8-bit RGB
+ * (as v30) or the v3 payload codec for HDR/alpha (as v29),
+ * plus coded audio payload v6 (entropy mode 5: mode 4
+ * contexts refined with the magnitude class of the residual
+ * before the previous one and count-dependent parent
+ * mixing), exact-chosen per frame against payload
+ * v5/v4/v3/v2/v1 and PCM, so no audio frame regresses vs
+ * v30/v29. Video-only streams stay v30 (8-bit RGB) / v3
+ * (HDR/alpha), byte-identical to v0.55. Older containers
+ * (v1-v30) still decode bit-exact. */
+#define ZVX_CONTAINER_VERSION 31
 
 /* Error codes (0 = ok, negative = error). */
 #define ZVX_OK 0
@@ -87,10 +89,14 @@ typedef struct {
 typedef struct zvx_encoder zvx_encoder;
 typedef struct zvx_decoder zvx_decoder;
 
-/* Library version as "0.55.0". */
+/* Library version as "0.56.0". */
 const char *zvx_version_string(void);
 
-/* --- Encoder (v0.55: container v30 adaptive-arithmetic
+/* --- Encoder (v0.56: container v31 for streams with
+ * audio (coded audio payload v6, exact-choice; video
+ * payload unchanged) + byte-identical adaptive-sign
+ * speed recovery; video-only files byte-identical to
+ * v0.55. v0.55: container v30 adaptive-arithmetic
  * sign stream exact-chosen per frame (footage -0.19%,
  * encode/decode CPU +5-9% on footage, disclosed) + audio
  * speed recovery byte-identical to v0.54 (encode ~4%
@@ -176,7 +182,9 @@ size_t zvx_encode_frame_max_size(const zvx_video_info *video);
  * per-frame entropy-mode choice, entropy-based
  * intra/inter mode decision, bit-packed mode/MV section,
  * mode-shift intra bias); HDR or
- * alpha still use the v3 codec. */
+ * alpha still use the v3 codec. (The coded frame payload
+ * does not depend on the container version; the container
+ * only frames it -- v31 with audio, v30/v3 video-only.) */
 int zvx_encode_frame(zvx_encoder *enc, const zvx_frame *frame,
                      uint8_t *out, size_t out_cap, size_t *out_len);
 /* Encode one frame as a keyframe (intra-only, no reference). */
@@ -186,9 +194,15 @@ int zvx_encode_keyframe(zvx_encoder *enc, const zvx_frame *frame,
 /* --- Decoder --- */
 zvx_decoder *zvx_decoder_create(void);
 void zvx_decoder_destroy(zvx_decoder *dec);
-/* Container version of the files this decoder reads: 29
- * (current; v23 payload codec for 8-bit RGB -- for v26-v29
- * HDR/alpha files, whose payload is the v3 codec, set 3),
+/* Container version of the files this decoder reads: 31
+ * (current with audio; v24 payload codec for 8-bit RGB,
+ * v3 payload codec for HDR/alpha -- set the stream's video
+ * info with zvx_decoder_set_video_info so HDR/alpha v31
+ * payloads dispatch to the v3 codec, or set version 3),
+ * 30 (v0.55 8-bit RGB, v24 payload codec),
+ * 29 (v23 payload codec for 8-bit RGB -- for v26-v29
+ * HDR/alpha files, whose payload is the v3 codec, set 3
+ * or the video info),
  * 28 (v0.51/v0.52, coded audio payload v4),
  * 27 (v0.50, coded audio payload v3),
  * 26 (v0.49, coded audio payload v2),
@@ -210,8 +224,18 @@ void zvx_decoder_destroy(zvx_decoder *dec);
  * (v0.15 files), 8 (v0.13/v0.14 files), 7 (v0.12 files), 6
  * (v0.11 files), 5 (v0.10 files), 4 (v0.8/v0.9 files), 3
  * (v0.4+ HDR/alpha files), 2 (v0.3 files) or 1 (v0.2 files,
- * single-tile Rice format). Defaults to 29. */
+ * single-tile Rice format). Defaults to 31 (8-bit RGB
+ * dispatch until video info is set). */
 void zvx_decoder_set_container_version(zvx_decoder *dec, int version);
+/* Stream descriptors for payload dispatch: containers
+ * v26-v31 carry the v24/v23 payload codec for 8-bit RGB
+ * and the v3 payload codec for HDR/alpha, which the frame
+ * payload alone does not distinguish. Call this with the
+ * video info from zvx_read_header_ex (zvxdec does); without
+ * it, v31 dispatches as 8-bit RGB except that an alpha
+ * plane pointer selects the v3 codec. */
+void zvx_decoder_set_video_info(zvx_decoder *dec,
+                                const zvx_video_info *video);
 /* Decode one coded frame payload into frame. frame must have width,
  * height and planes[0..2] allocated (stride = width samples);
  * planes[3] must be allocated too when the payload carries alpha.
@@ -223,16 +247,17 @@ int zvx_decode_frame(zvx_decoder *dec, const uint8_t *data, size_t len,
 int zvx_check_magic(const uint8_t *data, size_t len);
 
 /* --- Container I/O (see SPEC.md section 3) --- */
-/* Container version zvx_write_header writes for this stream:
- * 30 for 8-bit RGB without alpha (v24 payload codec with the
+/* Container version for a video-only stream: 30 for 8-bit
+ * RGB without alpha (v24 payload codec with the
  * exact-chosen adaptive-arithmetic sign stream), 3 for HDR
  * or alpha. */
 int zvx_container_version_for(const zvx_video_info *video);
 /* Container version for a stream with this audio (NULL for
- * none): 30 for 8-bit RGB with or without audio (coded
- * audio payload v5 as in v29), 29 for HDR/alpha with audio
- * (packed framing + coded audio), 3 for HDR/alpha
- * video-only. Pair with zvx_write_header_ex and a container
+ * none): 31 whenever audio is present, for every video
+ * type (coded audio payload v6; v24 video payload for
+ * 8-bit RGB, v3 video payload for HDR/alpha); video-only
+ * 30 for 8-bit RGB, 3 for HDR/alpha. Pair with
+ * zvx_write_header / zvx_write_header_ex and a container
  * state of the same version. */
 int zvx_container_version_for_stream(const zvx_video_info *video,
                                      const zvx_audio_info *audio);
@@ -240,9 +265,13 @@ int zvx_container_version_for_stream(const zvx_video_info *video,
 int zvx_write_header(FILE *f, const zvx_video_info *video,
                      const zvx_audio_info *audio);
 /* Like zvx_write_header, with an explicit container version:
- * either zvx_container_version_for(video) (30/3, the
- * zvx_write_header behaviour), 25, 26, 27, 28, 29 or 30
- * (25 and 30 are 8-bit RGB without alpha only). */
+ * either zvx_container_version_for_stream(video, audio)
+ * (31 with audio, 30/3 video-only; the zvx_write_header
+ * behaviour), or 25, 26, 27, 28, 29, 30 or 31 for
+ * compatibility writing (25 and 30 are 8-bit RGB without
+ * alpha only; 31 carries every video type). Old-version
+ * output is byte-identical to the release that introduced
+ * it. */
 int zvx_write_header_ex(FILE *f, const zvx_video_info *video,
                         const zvx_audio_info *audio, int version);
 
@@ -264,12 +293,12 @@ int zvx_write_header_ex(FILE *f, const zvx_video_info *video,
  * versions <= 22 the _ex functions read/write the legacy
  * 12-byte frame header and keep the counters in sync. */
 typedef struct {
-    int version;                 /* container version, 1..29 */
+    int version;                 /* container version, 1..31 */
     uint32_t next_video_frame_no;
     uint32_t next_audio_frame_no;
     int last_audio_coded;        /* set by zvx_read_frame_ex:
                                     the frame just read was a
-                                    coded audio frame (v25-v29) */
+                                    coded audio frame (v25-v31) */
 } zvx_container_state;
 
 void zvx_container_state_init(zvx_container_state *state, int version);
@@ -287,7 +316,7 @@ int zvx_write_frame_header(FILE *f, uint8_t type, uint32_t frame_no,
                            uint32_t payload_len);
 /* Read the file header + stream descriptors. audio is filled only
  * when *has_audio comes back 1. *version reports the container
- * version (1..29). */
+ * version (1..31). */
 int zvx_read_header_ex(FILE *f, zvx_video_info *video,
                        zvx_audio_info *audio, int *has_audio,
                        int *version);
@@ -307,15 +336,16 @@ int zvx_read_frame_ex(FILE *f, zvx_container_state *state,
  * zvx_read_frame_ex with the version from zvx_read_header_ex. */
 int zvx_read_frame(FILE *f, uint8_t *type, uint32_t *frame_no,
                    uint8_t **payload, size_t *payload_len);
-/* Write one audio frame (container v25, v26, v27, v28 or
- * v29):
+/* Write one audio frame (container v25, v26, v27, v28,
+ * v29, v30 or v31):
  * interleaved PCM (16/24-bit LE per the audio descriptor)
  * is lossless-coded (fixed/LPC prediction + Rice
  * residuals, exact-costed per frame; v26 also exact-costs
  * left/side and right/side coupling and context Rice; v27
  * also exact-costs adaptive binary arithmetic residual
  * coding, payload v3; v28 also exact-costs the refined-
- * context payload v4; v29 also exact-costs payload v5)
+ * context payload v4; v29/v30 also exact-cost payload
+ * v5; v31 also exact-costs payload v6, entropy mode 5)
  * and written
  * coded only when strictly smaller than the PCM form
  * including header signalling, so a frame never regresses.
@@ -324,8 +354,9 @@ int zvx_read_frame(FILE *f, uint8_t *type, uint32_t *frame_no,
  * which must be < 2^31); PCM frames are byte-identical to
  * v24. A v25 state emits exactly the v0.48 payload, a
  * v26 state exactly the v0.49 payload, a v27 state
- * exactly the v0.50 payload and a v28 state exactly the
- * v0.51/v0.52 payload.
+ * exactly the v0.50 payload, a v28 state exactly the
+ * v0.51/v0.52 payload and a v29/v30 state exactly the
+ * v0.53-v0.55 payload.
  * *coded_out (when non-NULL) reports the form written and
  * *payload_len_out its payload length, for index entries.
  * Recommended frame size is ~4096 samples per channel. */

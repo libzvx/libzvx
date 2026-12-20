@@ -4512,7 +4512,7 @@ static int ac_dec_bit(ac_dec *d, ac_model *m, int ctx)
 #define ZVX_CODEC24 0
 #endif
 #define SAD_NCTX 9720 /* max sign scheme contexts (sign 6) */
-#define SAD_PNCTX 4860 /* max parent contexts (sign 5) */
+#define SAD_PNCTX 4860 /* max parent contexts (sign scheme 6) */
 /* Parent context = child / div (v0.54 parent schemes:
  * sign1/3/4 -> sign0, sign2 -> sign0, sign5/7 -> sign4,
  * sign6 -> sign5, sign8 -> sign3; sign0 parent is itself). */
@@ -4522,9 +4522,31 @@ static const int sad_parent_mult[9] = { 65536, 7282, 10923,
                                         7282, 7282, 32768,
                                         32768, 32768, 21846 };
 typedef struct {
-    uint16_t child[SAD_NCTX];  /* packed c0 | c1 << 6, each <= 63 */
+    uint16_t child[SAD_NCTX];  /* packed c0 | c1 << 6, each <= 62 */
     uint16_t parent[SAD_PNCTX];
 } sad_state;
+/* v0.56 encode-trial state: child and parent counts
+ * grouped by parent (the div children of parent pctx
+ * occupy slots pctx*(div+1) .. +div-1, slot = ctx + pctx,
+ * parent count in the next slot), so one sign event
+ * touches one cache line of state instead of two arrays.
+ * Measured: encode -1.1% footage 1-thread; the same
+ * layout in the decoder cost +10.7% (index arithmetic
+ * spills in the register-starved decode loop), so decode
+ * keeps the separate arrays above. The layouts are
+ * independent -- counts and probabilities are identical. */
+typedef struct {
+    uint16_t slot[SAD_NCTX + SAD_PNCTX];
+} sad_state_enc;
+static _Thread_local sad_state_enc sad_tls_enc
+    __attribute__((unused)); /* codec24 only */
+/* Parent context counts per sign scheme (parent = ctx / div
+ * exactly for every ctx, div = 1,9,6,9,9,2,2,2,3). */
+static const int sad_parent_nctx[9] = { 270, 270, 270, 270,
+                                        270, 2430, 4860, 2430,
+                                        2430 };
+static const int sad_parent_div[9]
+    __attribute__((unused)) = { 1, 9, 6, 9, 9, 2, 2, 2, 3 };
 static _Thread_local sad_state sad_tls;
 
 /* p1 * 4096 for packed counts, tabled by packed count
@@ -4534,9 +4556,25 @@ static _Thread_local sad_state sad_tls;
  * load replaces the reciprocal load + multiply per event. */
 static const uint32_t sad_inv[130] = { 0, 262144, 131072, 87381, 65536, 52428, 43690, 37449, 32768, 29127, 26214, 23831, 21845, 20164, 18724, 17476, 16384, 15420, 14563, 13797, 13107, 12483, 11915, 11397, 10922, 10485, 10082, 9709, 9362, 9039, 8738, 8456, 8192, 7943, 7710, 7489, 7281, 7084, 6898, 6721, 6553, 6393, 6241, 6096, 5957, 5825, 5698, 5577, 5461, 5349, 5242, 5140, 5041, 4946, 4854, 4766, 4681, 4599, 4519, 4443, 4369, 4297, 4228, 4161, 4096, 4032, 3971, 3912, 3855, 3799, 3744, 3692, 3640, 3591, 3542, 3495, 3449, 3404, 3360, 3318, 3276, 3236, 3196, 3158, 3120, 3084, 3048, 3013, 2978, 2945, 2912, 2880, 2849, 2818, 2788, 2759, 2730, 2702, 2674, 2647, 2621, 2595, 2570, 2545, 2520, 2496, 2473, 2449, 2427, 2404, 2383, 2361, 2340, 2319, 2299, 2279, 2259, 2240, 2221, 2202, 2184, 2166, 2148, 2131, 2114, 2097, 2080, 2064, 2048, 2032 };
 static uint16_t sad_prob_tab[64 * 64];
-static inline void sad_state_init(sad_state *st)
+static inline void sad_state_init(sad_state *st, int scheme)
 {
-    memset(st, 0, sizeof(*st));
+    /* Only the winning scheme's contexts are ever read
+     * (ctx < sign_scheme_nctx[scheme], pctx below the
+     * parent count, both by construction on encode and
+     * decode), so reset only those instead of the full
+     * 29 KB state per tile. Same model, same bytes. */
+    memset(st->child, 0,
+           (size_t)sign_scheme_nctx[scheme] * sizeof(uint16_t));
+    memset(st->parent, 0,
+           (size_t)sad_parent_nctx[scheme] * sizeof(uint16_t));
+}
+static inline void sad_state_enc_init(sad_state_enc *st,
+                                      int scheme)
+{
+    memset(st->slot, 0,
+           (size_t)(sign_scheme_nctx[scheme] +
+                    sad_parent_nctx[scheme]) *
+               sizeof(uint16_t));
 }
 /* q0 = 4096 - p1 (mixed), pctx precomputed by caller so
  * prob + update share the parent index computation. */
@@ -4547,13 +4585,26 @@ static inline uint32_t sad_prob0(const sad_state *st, int ctx,
     uint32_t qp = sad_prob_tab[st->parent[pctx]];
     return (3u * qc + qp + 2u) >> 2;
 }
+static inline __attribute__((always_inline)) uint32_t sad_prob0_enc(const sad_state_enc *st,
+                                     int ctx, int pctx, int div)
+{
+    uint32_t qc = sad_prob_tab[st->slot[ctx + pctx]];
+    uint32_t qp =
+        sad_prob_tab[st->slot[pctx * (div + 1) + div]];
+    return (3u * qc + qp + 2u) >> 2;
+}
 static inline uint16_t sad_bump(uint32_t pk, int bit)
 {
     /* Packed c0 | c1 << 6, each capped at 63 (halved past
      * 62): the packed value indexes sad_prob_tab directly. */
+    uint32_t half;
     pk += bit ? 64u : 1u;
-    if ((pk & 63u) > 62u || (pk >> 6) > 62u)
-        pk = ((pk & 63u) >> 1) | (((pk >> 6) >> 1) << 6);
+    /* Only the incremented field can pass 62 (the stored
+     * invariant is both fields <= 62), so testing that
+     * field alone is the same condition. */
+    half = ((pk & 63u) >> 1) | (((pk >> 6) >> 1) << 6);
+    if ((bit ? (pk >> 6) : (pk & 63u)) > 62u)
+        pk = half;
     return (uint16_t)pk;
 }
 static inline void sad_update(sad_state *st, int ctx, int pctx,
@@ -4561,6 +4612,14 @@ static inline void sad_update(sad_state *st, int ctx, int pctx,
 {
     st->child[ctx] = sad_bump(st->child[ctx], bit);
     st->parent[pctx] = sad_bump(st->parent[pctx], bit);
+}
+static inline __attribute__((always_inline)) void sad_update_enc(sad_state_enc *st, int ctx,
+                                  int pctx, int div, int bit)
+{
+    int cs = ctx + pctx;
+    int ps = pctx * (div + 1) + div;
+    st->slot[cs] = sad_bump(st->slot[cs], bit);
+    st->slot[ps] = sad_bump(st->slot[ps], bit);
 }
 
 /* MV-difference zigzag value, stage binarisation shared by
@@ -9212,27 +9271,81 @@ static inline size_t encode_new_fused(tile_enc_job *job, size_t n,
  * pass over the packed symbols (sign context from aux/feat
  * exactly as the fused rANS encoder derives it), arithmetic
  * coded into out (cap bytes). Returns the length, 0 on
- * overflow. State resets per tile. */
-static size_t sign_ad_encode_tile(tile_enc_job *job, size_t n,
-                                  uint8_t *out, size_t cap)
+ * overflow. State resets per tile.
+ *
+ * v0.56 speed (byte-identical): scheme-specialised clones
+ * (the per-event scheme branch chain and the generic
+ * context call fold away), coder state in locals instead
+ * of through the ac_enc struct, and the pending-0xff run
+ * emitted as one clipped memset instead of a call per
+ * byte. The emitted bytes, the returned length and the
+ * overflow condition (any emitted byte at index >= cap,
+ * i.e. final pos > cap) are exactly ac_enc's. Renorm is a
+ * single if: q0 in [32, 4064] (counts <= 62) makes the
+ * new range >= 2^17, so one shift restores range >= 2^24,
+ * as in the decoder. */
+static inline __attribute__((always_inline)) size_t
+sign_ad_encode_tile_impl(tile_enc_job *job, size_t n,
+                         uint8_t *out, size_t cap,
+                         const int SCHEME)
 {
-    ac_enc e;
-    sad_state *st = &sad_tls;
+    sad_state_enc *st = &sad_tls_enc;
     const uint32_t *packed = job->packed;
     const uint32_t *aux = job->aux;
     const uint16_t *feat = job->feat;
-    int scheme = job->win_scheme[2];
-    int div = sad_parent_mult[scheme];
+    const int mult = sad_parent_mult[SCHEME];
+    const int div = sad_parent_div[SCHEME];
     uint32_t tw = job->tw, th = job->th, lx, ly;
-    size_t i = 0;
+    size_t i = 0, pos = 0;
+    uint64_t low = 0, cache_len = 1;
+    uint32_t range = 0xffffffffu;
+    uint8_t cache = 0;
+    int skip_first = 1, overflow = 0;
     (void)n;
-    memset(&e, 0, sizeof(e));
-    e.range = 0xffffffffu;
-    e.cache_len = 1;
-    e.skip_first = 1;
-    e.out = out;
-    e.cap = cap;
-    sad_state_init(st);
+    sad_state_enc_init(st, SCHEME);
+#define SAD_SHIFT()                                                \
+    do {                                                           \
+        if (low < 0xff000000ull || (uint32_t)(low >> 32) != 0) {  \
+            uint8_t carry = (uint8_t)(low >> 32);                 \
+            uint64_t cnt = cache_len; cache_len = 0;                              \
+            if (skip_first) {                                      \
+                /* First emitted byte (always 0) is dropped;     \
+                 * the rest of the run is 0xff + carry. */        \
+                skip_first = 0;                                    \
+                cnt--;                                             \
+                if (cnt != 0) {                                    \
+                    if (pos < cap) {                               \
+                        size_t room = cap - pos;                   \
+                        memset(out + pos, 0xff + carry,            \
+                               cnt < room ? (size_t)cnt : room);   \
+                    }                                              \
+                    if (cnt > cap - (pos < cap ? pos : cap))       \
+                        overflow = 1;                              \
+                    pos += (size_t)cnt;                            \
+                }                                                  \
+            } else {                                               \
+                if (pos < cap)                                     \
+                    out[pos] = (uint8_t)(cache + carry);           \
+                else                                               \
+                    overflow = 1;                                  \
+                pos++;                                             \
+                cnt--;                                             \
+                if (cnt != 0) {                                    \
+                    if (pos < cap) {                               \
+                        size_t room = cap - pos;                   \
+                        memset(out + pos, 0xff + carry,            \
+                               cnt < room ? (size_t)cnt : room);   \
+                    }                                              \
+                    if (cnt > cap - (pos < cap ? pos : cap))       \
+                        overflow = 1;                              \
+                    pos += (size_t)cnt;                            \
+                }                                                  \
+            }                                                      \
+            cache = (uint8_t)(low >> 24);                          \
+        }                                                          \
+        cache_len++;                                               \
+        low = (uint32_t)(low << 8);                                \
+    } while (0)
     for (ly = 0; ly < th; ly++) {
         for (lx = 0; lx < tw; lx++) {
             int ch;
@@ -9246,7 +9359,7 @@ static size_t sign_ad_encode_tile(tile_enc_job *job, size_t n,
                     int sr = (int)((aux[i] >> 12) & 0xfffu);
                     uint32_t ft = feat[i];
                     int nnsign3 = (int)((ft >> 7) & 3u);
-                    if (scheme == 8) {
+                    if (SCHEME == 8) {
                         int wwsign3 =
                             lx >= 2 &&
                                     (packed[i - 6] & 0xffffu) != 0
@@ -9254,7 +9367,7 @@ static size_t sign_ad_encode_tile(tile_enc_job *job, size_t n,
                                 : 0;
                         ctx = (sign3_tab[sr] + nnsign3) * 3 +
                               wwsign3;
-                    } else if (scheme == 3) {
+                    } else if (SCHEME == 3) {
                         ctx = sign3_tab[sr] + nnsign3;
                     } else {
                         int wsign3 = (int)((ft >> 3) & 3u);
@@ -9267,33 +9380,53 @@ static size_t sign_ad_encode_tile(tile_enc_job *job, size_t n,
                                     (packed[i - (size_t)tw * 3] &
                                      0xffffu) >= 3;
                         ctx = sign_scheme_ctx_aux(
-                            sr, wsign3, nnsign3, scheme, nmag2,
+                            sr, wsign3, nnsign3, SCHEME, nmag2,
                             wwsign3);
                     }
                 }
-                pctx = (ctx * div) >> 16;
-                bound = (e.range >> 12) *
-                        sad_prob0(st, ctx, pctx);
+                pctx = (ctx * mult) >> 16;
+                bound = (range >> 12) *
+                        sad_prob0_enc(st, ctx, pctx, div);
                 if (sym & 1u) {
-                    e.low += bound;
-                    e.range -= bound;
+                    low += bound;
+                    range -= bound;
                 } else {
-                    e.range = bound;
+                    range = bound;
                 }
-                sad_update(st, ctx, pctx, (int)(sym & 1u));
-                while (e.range < 0x01000000u) {
-                    e.range <<= 8;
-                    ac_enc_shift(&e);
+                sad_update_enc(st, ctx, pctx, div,
+                               (int)(sym & 1u));
+                if (range < 0x01000000u) {
+                    range <<= 8;
+                    SAD_SHIFT();
                 }
             }
         }
     }
     {
-        size_t len = ac_enc_finish(&e);
-        if (getenv("ZVX_SIGN_AD_DEBUG") != NULL)
-            fprintf(stderr, "sad tile n=%zu nz=%zu len=%zu ovf=%d\n",
-                    n, job->nz, len, e.overflow);
-        return e.overflow ? 0 : len;
+        int k;
+        for (k = 0; k < 5; k++)
+            SAD_SHIFT();
+    }
+#undef SAD_SHIFT
+    if (getenv("ZVX_SIGN_AD_DEBUG") != NULL)
+        fprintf(stderr, "sad tile n=%zu nz=%zu len=%zu ovf=%d\n",
+                n, job->nz, pos, overflow);
+    return overflow ? 0 : pos;
+}
+
+static size_t sign_ad_encode_tile(tile_enc_job *job, size_t n,
+                                  uint8_t *out, size_t cap)
+{
+    switch (job->win_scheme[2]) {
+    case 0: return sign_ad_encode_tile_impl(job, n, out, cap, 0);
+    case 1: return sign_ad_encode_tile_impl(job, n, out, cap, 1);
+    case 2: return sign_ad_encode_tile_impl(job, n, out, cap, 2);
+    case 3: return sign_ad_encode_tile_impl(job, n, out, cap, 3);
+    case 4: return sign_ad_encode_tile_impl(job, n, out, cap, 4);
+    case 5: return sign_ad_encode_tile_impl(job, n, out, cap, 5);
+    case 6: return sign_ad_encode_tile_impl(job, n, out, cap, 6);
+    case 7: return sign_ad_encode_tile_impl(job, n, out, cap, 7);
+    default: return sign_ad_encode_tile_impl(job, n, out, cap, 8);
     }
 }
 #endif
@@ -10580,7 +10713,12 @@ static const int8_t w7_tab[9] = { 0, 1, 2, 3, 4, 4, 5, 5, 6 };
                     sad_range = bound;                                 \
                 }                                                      \
                 sad_update(sad, signctx, sad_pctx, sign);               \
-                while (sad_range < 0x01000000u) {                      \
+                /* One renorm byte always suffices: q0 is in          \
+                 * [32, 4064] (counts <= 62), so the new range is      \
+                 * >= 2^17 (bound >= (range>>12)*32, or                 \
+                 * range-bound >= range/128) and one shift restores     \
+                 * range >= 2^24. Same bytes consumed, same overrun. */ \
+                if (sad_range < 0x01000000u) {                         \
                     sad_code = (sad_code << 8) |                       \
                         (srptr < srend ? *srptr++                      \
                                        : (sad_overrun++, 0));          \
@@ -10744,7 +10882,8 @@ static const int8_t w7_tab[9] = { 0, 1, 2, 3, 4, 4, 5, 5, 6 };
         (void)sad_overrun;                                             \
         if (SIGNAD) {                                                  \
             int sad_i;                                                 \
-            sad_state_init(sad);                                       \
+            sad_state_init(sad, SS >= 0 ? SS                           \
+                                        : job->win_scheme[2]);         \
             for (sad_i = 0; sad_i < 4; sad_i++)                        \
                 sad_code = (sad_code << 8) |                           \
                     (srptr < srend ? *srptr++                          \

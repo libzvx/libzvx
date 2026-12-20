@@ -165,14 +165,14 @@ int main(int argc, char **argv)
     }
 
     dec = zvx_decoder_create();
-    if (dec != NULL)
-        /* v26-v29 HDR/alpha payloads are the v3 codec; their
-         * 8-bit RGB payloads are the v23 codec. */
-        zvx_decoder_set_container_version(
-            dec, version >= 26 &&
-                         (vi.bit_depth > 8 || vi.has_alpha)
-                     ? 3
-                     : version);
+    if (dec != NULL) {
+        /* v26-v31 HDR/alpha payloads are the v3 codec;
+         * their 8-bit RGB payloads are the v23 (v26-v29)
+         * or v24 (v30/v31) codec, dispatched from the
+         * header descriptors. */
+        zvx_decoder_set_container_version(dec, version);
+        zvx_decoder_set_video_info(dec, &vi);
+    }
     planes[0] = (uint16_t *)malloc((size_t)vi.width * vi.height *
                                    sizeof(uint16_t));
     planes[1] = (uint16_t *)malloc((size_t)vi.width * vi.height *

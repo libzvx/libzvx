@@ -248,9 +248,9 @@ int main(int argc, char **argv)
         fprintf(stderr, "zvxenc: cannot write %s\n", out_path);
         goto done;
     }
-    /* Container v29 when the stream has audio (coded audio
-     * payload v5; HDR/alpha get packed framing + coded
-     * audio); video-only stays byte-identical v25/v3. */
+    /* Container v31 when the stream has audio (coded audio
+     * payload v6, every video type); video-only stays
+     * byte-identical v30 (8-bit RGB) / v3 (HDR/alpha). */
     zvx_container_state_init(
         &cstate, zvx_container_version_for_stream(
                      &vi, audio_path != NULL ? &ai : NULL));
@@ -372,7 +372,7 @@ int main(int argc, char **argv)
     }
 
     if (pcm != NULL && cstate.version >= 26) {
-        /* Coded audio (v29): 4096 samples per channel per
+        /* Coded audio (v31): 4096 samples per channel per
          * frame, exact-choice coded vs PCM per frame. */
         size_t chunk = 4096u * (size_t)ai.channels * 2u;
         size_t done_pcm = 0;
