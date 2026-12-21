@@ -102,8 +102,9 @@ with open(sys.argv[2], "rb") as f:
 assert got == frame7, "seek frame 7 mismatch"
 PYEOF
 echo "cli chapters/seek ok: chapters listed, --seek 7 bit-exact"
-# Container v32 (packed frame headers + index + coded audio):
-# 8-bit files are v32, seek works at both ends, and audio + chapters together
+# Container v33 (packed frame headers + index + coded audio):
+# video-only 8-bit files are v32, with audio v33, seek works
+# at both ends, and audio + chapters together
 # round-trip (audio frame numbering is implicit and separate).
 "$ZVXINFO" "$TMP/chap.zvx" | grep -q "container v32"
 "$ZVXDEC" --seek 0 -o "$TMP/seek0.raw" "$TMP/chap.zvx"
@@ -119,15 +120,15 @@ PYEOF2
 "$ZVXENC" -w 64 -h 48 -r 30 -a "$TMP/test.pcm" --rate 8000 \
     --channels 1 --chapter 0:Intro --chapter 6:Chase \
     -o "$TMP/full.zvx" "$TMP/move.raw"
-"$ZVXINFO" "$TMP/full.zvx" | grep -q "container v32"
+"$ZVXINFO" "$TMP/full.zvx" | grep -q "container v33"
 "$ZVXINFO" "$TMP/full.zvx" | grep -q "chapter 6: Chase"
-"$ZVXINFO" "$TMP/full.zvx" | grep -q "index: 14 entries"
+"$ZVXINFO" "$TMP/full.zvx" | grep -q "index: 13 entries"
 "$ZVXDEC" -o "$TMP/full-out.raw" -a "$TMP/full-out.pcm" "$TMP/full.zvx"
 cmp "$TMP/move.raw" "$TMP/full-out.raw"
 cmp "$TMP/test.pcm" "$TMP/full-out.pcm"
 "$ZVXDEC" --seek 7 -o "$TMP/full-seek7.raw" "$TMP/full.zvx"
 cmp "$TMP/seek7.raw" "$TMP/full-seek7.raw"
-echo "cli container v32 ok: v32 video-only and with audio, seek ends, audio+chapters"
+echo "cli container v33 ok: v32 video-only, v33 with audio, seek ends, audio+chapters"
 
 # HDR + alpha (v0.4): 10-bit RGBA clip, encode and decode bit-exact.
 python3 - "$TMP/hdr.raw" <<'PYEOF'
@@ -152,17 +153,17 @@ PYEOF
 cmp "$TMP/hdr.raw" "$TMP/hdr-out.raw"
 echo "cli HDR+alpha ok: 10-bit RGBA round-trip bit-exact"
 
-# HDR + alpha + audio: container v31 packed framing and
+# HDR + alpha + audio: container v33 packed framing and
 # coded audio; video-only HDR above stays container v3.
 "$ZVXENC" -w 64 -h 48 -r 30 --depth 10 --alpha -a "$TMP/test.pcm" --rate 8000 --channels 1 -o "$TMP/hdra.zvx" "$TMP/hdr.raw"
-"$ZVXINFO" "$TMP/hdra.zvx" | grep -q "container v31"
+"$ZVXINFO" "$TMP/hdra.zvx" | grep -q "container v33"
 "$ZVXINFO" "$TMP/hdra.zvx" | grep -q "10-bit"
 "$ZVXDEC" -o "$TMP/hdra-out.raw" -a "$TMP/hdra-out.pcm" "$TMP/hdra.zvx"
 cmp "$TMP/hdr.raw" "$TMP/hdra-out.raw"
 cmp "$TMP/test.pcm" "$TMP/hdra-out.pcm"
-echo "cli HDR+alpha+audio ok: container v31 round-trip bit-exact"
+echo "cli HDR+alpha+audio ok: container v33 round-trip bit-exact"
 
-# 8-bit alpha + audio: container v31 (v3 video payload).
+# 8-bit alpha + audio: container v33 (v3 video payload).
 python3 - "$TMP/alpha.raw" <<'PYEOF'
 import sys
 w, h, frames = 64, 48, 4
@@ -174,8 +175,8 @@ with open(sys.argv[1], "wb") as f:
                                128, 255 if x > n * 8 else 0)))
 PYEOF
 "$ZVXENC" -w 64 -h 48 -r 30 --alpha -a "$TMP/test.pcm" --rate 8000 --channels 1 -o "$TMP/alphaa.zvx" "$TMP/alpha.raw"
-"$ZVXINFO" "$TMP/alphaa.zvx" | grep -q "container v31"
+"$ZVXINFO" "$TMP/alphaa.zvx" | grep -q "container v33"
 "$ZVXDEC" -o "$TMP/alphaa-out.raw" -a "$TMP/alphaa-out.pcm" "$TMP/alphaa.zvx"
 cmp "$TMP/alpha.raw" "$TMP/alphaa-out.raw"
 cmp "$TMP/test.pcm" "$TMP/alphaa-out.pcm"
-echo "cli alpha+audio ok: container v31 round-trip bit-exact"
+echo "cli alpha+audio ok: container v33 round-trip bit-exact"

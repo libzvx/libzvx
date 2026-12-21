@@ -4522,8 +4522,12 @@ static const int sad_parent_mult[9] = { 65536, 7282, 10923,
                                         7282, 7282, 32768,
                                         32768, 32768, 21846 };
 typedef struct {
-    uint16_t child[SAD_NCTX];  /* packed c0 | c1 << 6, each <= 62 */
-    uint16_t parent[SAD_PNCTX];
+    /* packed (c0 | c1 << 6) | q0 << 12, each count <= 62;
+     * q0 = sad_prob_tab[pk] maintained by init/update
+     * (v0.59: the prob path is one load + extract instead
+     * of count load -> prob-table load; identical q0). */
+    uint32_t child[SAD_NCTX];
+    uint32_t parent[SAD_PNCTX];
 } sad_state;
 /* v0.56 encode-trial state: child and parent counts
  * grouped by parent (the div children of parent pctx
@@ -4536,7 +4540,7 @@ typedef struct {
  * keeps the separate arrays above. The layouts are
  * independent -- counts and probabilities are identical. */
 typedef struct {
-    uint16_t slot[SAD_NCTX + SAD_PNCTX];
+    uint16_t slot[SAD_NCTX + SAD_PNCTX]; /* packed counts */
 } sad_state_enc;
 static _Thread_local sad_state_enc sad_tls_enc
     __attribute__((unused)); /* codec24 only */
@@ -4577,10 +4581,20 @@ static _Thread_local sad_state sad_tls;
 #endif
 #define FAD_NCTX 6768 /* max flag scheme contexts (flag 7) */
 typedef struct {
-    uint32_t cnt[FAD_NCTX]; /* packed c0 | c1 << 13, each <= 4096 */
+    /* packed (c0 | c1 << 13) | (uint64)q0 << 32, each
+     * count <= 4096; q0 maintained by init/update (v0.59:
+     * prob path is one load + shift instead of extract +
+     * fad_inv load + multiply + clamp; identical q0). */
+    uint64_t cnt[FAD_NCTX];
 } fad_state;
 static _Thread_local fad_state fad_tls;
-static _Thread_local fad_state fad_tls_enc
+/* Encode-trial flag state keeps the v0.58 uint32 counts
+ * (prob computed on the fly): the decode q-cache layout
+ * measured slower on the encode trial (v0.59). */
+typedef struct {
+    uint32_t cnt[FAD_NCTX];
+} fad_state_enc;
+static _Thread_local fad_state_enc fad_tls_enc
     __attribute__((unused)); /* codec25 encode trial only */
 /* ceil(262144 / n) for n = c0+c1+2 in [2, 4098], built in
  * tables_init: q0 = clamp(((c0+1) * fad_inv[sum+2]) >> 6,
@@ -4589,17 +4603,45 @@ static _Thread_local fad_state fad_tls_enc
 static uint32_t fad_inv[4099];
 static inline void fad_state_init(fad_state *st, int scheme)
 {
+    /* q0(c0=c1=0) = ((1 * ceil(262144/2)) >> 6) = 2048. */
+    int i, n = flag_scheme_nctx[scheme];
+    for (i = 0; i < n; i++)
+        st->cnt[i] = 2048ull << 32;
+}
+static inline uint32_t fad_prob0(const fad_state *st, int ctx)
+{
+    return (uint32_t)(st->cnt[ctx] >> 32);
+}
+static inline void fad_update(fad_state *st, int ctx, int bit)
+{
+    uint32_t pk = (uint32_t)st->cnt[ctx] + (bit ? 8192u : 1u);
+    uint32_t c0 = pk & 0x1fffu, c1 = pk >> 13;
+    uint32_t q;
+    if (c0 + c1 >= 4096u) {
+        pk = ((c0 + 1u) >> 1) | (((c1 + 1u) >> 1) << 13);
+        c0 = pk & 0x1fffu;
+        c1 = pk >> 13;
+    }
+    q = ((c0 + 1u) * fad_inv[c0 + c1 + 2u]) >> 6;
+    q = q < 1u ? 1u : q > 4095u ? 4095u : q;
+    st->cnt[ctx] = pk | ((uint64_t)q << 32);
+}
+static inline void fad_state_enc_init(fad_state_enc *st,
+                                      int scheme)
+{
     memset(st->cnt, 0,
            (size_t)flag_scheme_nctx[scheme] * sizeof(uint32_t));
 }
-static inline uint32_t fad_prob0(const fad_state *st, int ctx)
+static inline uint32_t fad_prob0_enc(const fad_state_enc *st,
+                                     int ctx)
 {
     uint32_t pk = st->cnt[ctx];
     uint32_t c0 = pk & 0x1fffu, c1 = pk >> 13;
     uint32_t q = ((c0 + 1u) * fad_inv[c0 + c1 + 2u]) >> 6;
     return q < 1u ? 1u : q > 4095u ? 4095u : q;
 }
-static inline void fad_update(fad_state *st, int ctx, int bit)
+static inline void fad_update_enc(fad_state_enc *st, int ctx,
+                                  int bit)
 {
     uint32_t pk = st->cnt[ctx] + (bit ? 8192u : 1u);
     uint32_t c0 = pk & 0x1fffu, c1 = pk >> 13;
@@ -4622,10 +4664,12 @@ static inline void sad_state_init(sad_state *st, int scheme)
      * parent count, both by construction on encode and
      * decode), so reset only those instead of the full
      * 29 KB state per tile. Same model, same bytes. */
-    memset(st->child, 0,
-           (size_t)sign_scheme_nctx[scheme] * sizeof(uint16_t));
-    memset(st->parent, 0,
-           (size_t)sad_parent_nctx[scheme] * sizeof(uint16_t));
+    /* q0(c0=c1=0) = sad_prob_tab[0] = 2048. */
+    int i;
+    for (i = 0; i < sign_scheme_nctx[scheme]; i++)
+        st->child[i] = 2048u << 12;
+    for (i = 0; i < sad_parent_nctx[scheme]; i++)
+        st->parent[i] = 2048u << 12;
 }
 static inline void sad_state_enc_init(sad_state_enc *st,
                                       int scheme)
@@ -4640,8 +4684,8 @@ static inline void sad_state_enc_init(sad_state_enc *st,
 static inline uint32_t sad_prob0(const sad_state *st, int ctx,
                                  int pctx)
 {
-    uint32_t qc = sad_prob_tab[st->child[ctx]];
-    uint32_t qp = sad_prob_tab[st->parent[pctx]];
+    uint32_t qc = st->child[ctx] >> 12;
+    uint32_t qp = st->parent[pctx] >> 12;
     return (3u * qc + qp + 2u) >> 2;
 }
 static inline __attribute__((always_inline)) uint32_t sad_prob0_enc(const sad_state_enc *st,
@@ -4666,11 +4710,16 @@ static inline uint16_t sad_bump(uint32_t pk, int bit)
         pk = half;
     return (uint16_t)pk;
 }
+static inline uint32_t sad_bump_q(uint32_t slot, int bit)
+{
+    uint32_t pk = sad_bump(slot & 0xfffu, bit);
+    return pk | ((uint32_t)sad_prob_tab[pk] << 12);
+}
 static inline void sad_update(sad_state *st, int ctx, int pctx,
                               int bit)
 {
-    st->child[ctx] = sad_bump(st->child[ctx], bit);
-    st->parent[pctx] = sad_bump(st->parent[pctx], bit);
+    st->child[ctx] = sad_bump_q(st->child[ctx], bit);
+    st->parent[pctx] = sad_bump_q(st->parent[pctx], bit);
 }
 static inline __attribute__((always_inline)) void sad_update_enc(sad_state_enc *st, int ctx,
                                   int pctx, int div, int bit)
@@ -7682,6 +7731,9 @@ typedef struct {
     uint64_t qent_sign;     /* v0.57: sign-stream part of
                              * qent_new (1/65536-bit units),
                              * for the sign-skip raw guard */
+    uint64_t qent_flag;     /* v0.59: flag-stream part of
+                             * qent_new, for the flag-skip
+                             * raw guard */
     int raw_old;            /* raw fallback under old mode */
     int raw_new;            /* raw fallback under new mode */
     int want;               /* v0.27: -1 both, 0 old, 1 new */
@@ -7711,6 +7763,13 @@ typedef struct {
                              * zero-length sign placeholder and
                              * the adaptive stream is staged in
                              * scratch + 48 + 2*n */
+    int flag_skip;          /* codec25 v0.59: speculate that
+                             * adaptive flag wins; skip the
+                             * fused rANS flag step */
+    int flag_skipped;       /* codec25 v0.59: body holds a
+                             * zero-length flag placeholder;
+                             * the adaptive stream is staged
+                             * in the counts slot as usual */
 } tile_enc_job;
 
 /* Phase A1: sampled transform gate. The gate samples a
@@ -8078,7 +8137,7 @@ static void tile_qent(void *arg)
 {
     tile_enc_job *job = (tile_enc_job *)arg;
     size_t n = (size_t)job->tw * job->th * 3;
-    uint64_t qo = 0, qn = 0, qsign = 0;
+    uint64_t qo = 0, qn = 0, qsign = 0, qflag = 0;
     size_t i, nz = 0, tailn = 0;
     /* v0.43: the union-row qent below now covers every
      * winner scheme (mag 6 / sign 6 / tail 4/5 / flag 6
@@ -8109,6 +8168,7 @@ static void tile_qent(void *arg)
         /* New mode: sum the union counts through the chosen
          * scheme's context map (v17). */
         if (job->want != 0) {
+            uint64_t qn_flag0 = qn; /* v0.59 flag CE part */
             if (job->win_scheme[0] == 2 && job->uni) {
                 /* Flag 2 rows are summations of the flag45
                  * lo wmag7 split and the hi union (v0.46);
@@ -8381,6 +8441,7 @@ static void tile_qent(void *arg)
                                                  0x1fffu];
                                 }
             }
+            qflag = qn - qn_flag0;
             if (job->win_scheme[1] == 7) {
                 for (u = 0; u < 756; u++) {
                     const uint32_t *row =
@@ -8786,7 +8847,7 @@ static void tile_qent(void *arg)
                 nmag3 = (int)((ft >> 5) & 3u);
                 nnsign3 = (int)((ft >> 7) & 3u);
                 (void)lx; (void)ly;
-                qn += job->bits[pf[PFC_FLAG_OFF +
+                qflag += job->bits[pf[PFC_FLAG_OFF +
                                    (size_t)flag_scheme_ctx_aux(
                                        (int)(aux & 0xfffu), wmag7,
                                        nmag3, (int)((ft >> 12) & 1u),
@@ -8891,9 +8952,10 @@ static void tile_qent(void *arg)
     job->nz = nz;
     job->tailn = tailn;
     job->qent_old = qo;
-    qn += qsign;
+    qn += qsign + (large_qent ? 0 : qflag);
     job->qent_new = qn;
     job->qent_sign = qsign;
+    job->qent_flag = qflag;
     job->raw_old =
         (qo + 8 * COST_SCALE - 1) / (8 * COST_SCALE) +
                 TILE_STREAM_OLD >=
@@ -8960,7 +9022,7 @@ static inline __attribute__((always_inline)) size_t
 encode_new_fused_impl(tile_enc_job *job, size_t n,
                       uint8_t *body, const int FS,
                       const int MS, const int SS,
-                      const int TS, const int SKIP_SIGN)
+                      const int TS, const int SKIP)
 {
     const uint32_t *nc = job->newcounts;
     const uint32_t *pf = job->pfc_new;
@@ -9063,7 +9125,7 @@ encode_new_fused_impl(tile_enc_job *job, size_t n,
         int nmag3 = (int)((ft >> 5) & 3u);
         int nnsign3 = (int)((ft >> 7) & 3u);
         (void)lx; (void)ly; (void)fscheme; (void)sscheme;
-        FUSED_STEP(fst0, fbuf, fwpos,
+        if (!(SKIP & 2)) FUSED_STEP(fst0, fbuf, fwpos,
                    pf_flag[(fscheme == 3
                                 ? (fr < 2304
                                        ? fr
@@ -9167,7 +9229,7 @@ encode_new_fused_impl(tile_enc_job *job, size_t n,
                                   16 +
                               (mag < ZVX_MAG_CAP ? mag
                                                  : ZVX_MAG_CAP)]);
-            if (!SKIP_SIGN) FUSED_STEP(st[2][nz_idx & 3], buf[2], wpos[2],
+            if (!(SKIP & 1)) FUSED_STEP(st[2][nz_idx & 3], buf[2], wpos[2],
                        pf_sign[(sscheme == 3
                                     ? sign3_tab[sr] + nnsign3
                                 : sscheme == 4
@@ -9257,8 +9319,9 @@ encode_new_fused_impl(tile_enc_job *job, size_t n,
     }
     for (t = 0; t < 4; t++) {
         size_t renorm;
-        if (SKIP_SIGN && t == 2) {
-            /* v0.57 sign skip: a zero-length sign section
+        if (((SKIP & 1) && t == 2) || ((SKIP & 2) && t == 0)) {
+            /* v0.57 sign skip / v0.59 flag skip: a zero-length
+             * section
              * placeholder; the frame assembly splices the
              * staged adaptive stream over it, or the tile
              * is redone with the rANS sign step when the
@@ -9295,11 +9358,20 @@ encode_new_fused_impl(tile_enc_job *job, size_t n,
         memcpy(body + body_pos + 16, wpos[t], renorm);
         body_pos += stream_len;
     }
-    if (SKIP_SIGN &&
-        ((job->qent_sign == 0 && nz != 0) ||
-         body_pos - 1 + 24 +
-                 (size_t)(job->qent_sign / (8 * 65536u)) +
-                 nz / 4096 >=
+    if (SKIP &&
+        (((SKIP & 1) && job->qent_sign == 0 && nz != 0) ||
+         ((SKIP & 2) && job->qent_flag == 0) ||
+         body_pos - (size_t)((SKIP & 1) + ((SKIP >> 1) & 1)) +
+                 ((SKIP & 1)
+                      ? 24 + (size_t)(job->qent_sign /
+                                      (8 * 65536u)) +
+                            nz / 4096
+                      : 0) +
+                 ((SKIP & 2)
+                      ? 24 + (size_t)(job->qent_flag /
+                                      (8 * 65536u)) +
+                            n / 4096
+                      : 0) >=
              n))
         /* The unskipped body might reach the raw size,
          * where the pristine encoder stores the tile raw
@@ -9355,50 +9427,92 @@ static size_t encode_new_fused_scalar(tile_enc_job *job,
 }
 
 #if ZVX_CODEC24
-/* v0.57 sign-skip clones of the fused encoder: identical
- * streams for flag/mag/tail, a zero-length sign placeholder
- * instead of the rANS sign stream (see the SKIP_SIGN
- * branches in encode_new_fused_impl). Separate dispatchers
- * so the unskipped path's code layout is untouched. */
-static size_t encode_new_fused_scalar_skip(tile_enc_job *job,
-                                           size_t n,
-                                           uint8_t *body)
+/* v0.57 sign-skip / v0.59 flag-skip clones of the fused
+ * encoder: identical streams for the non-skipped
+ * sub-streams, a zero-length placeholder instead of the
+ * rANS stream for each skipped one (mask bit 0 = sign,
+ * bit 1 = flag; see the SKIP branches in
+ * encode_new_fused_impl). Separate dispatchers so the
+ * unskipped path's code layout is untouched. */
+static size_t encode_new_fused_scalar_skipm(tile_enc_job *job, size_t n,
+                                  uint8_t *body, int mask)
 {
     int fs = job->win_scheme[0], ms = job->win_scheme[1];
     int ss = job->win_scheme[2], ts = job->win_scheme[3];
-    if (fs == 4 && ms == 7 && ss == 3 && ts == 0)
-        return encode_new_fused_impl(job, n, body, 4, 7, 3,
+    switch (mask) {
+    case 1:
+        if (fs == 4 && ms == 7 && ss == 3 && ts == 0)
+            return encode_new_fused_impl(job, n, body, 4, 7, 3,
                                      0, 1);
-    if (fs == 4 && ms == 1 && ss == 3 && ts == 0)
-        return encode_new_fused_impl(job, n, body, 4, 1, 3,
+        if (fs == 4 && ms == 1 && ss == 3 && ts == 0)
+            return encode_new_fused_impl(job, n, body, 4, 1, 3,
                                      0, 1);
-    if (fs == 4 && ms == 7 && ss == 8 && ts == 0)
-        return encode_new_fused_impl(job, n, body, 4, 7, 8,
+        if (fs == 4 && ms == 7 && ss == 8 && ts == 0)
+            return encode_new_fused_impl(job, n, body, 4, 7, 8,
                                      0, 1);
-    if (fs == 4 && ms == 1 && ss == 8 && ts == 0)
-        return encode_new_fused_impl(job, n, body, 4, 1, 8,
+        if (fs == 4 && ms == 1 && ss == 8 && ts == 0)
+            return encode_new_fused_impl(job, n, body, 4, 1, 8,
                                      0, 1);
-    if (fs == 6 && ms == 6 && ss == 7 && ts == 4)
-        return encode_new_fused_impl(job, n, body, 6, 6, 7,
+        if (fs == 6 && ms == 6 && ss == 7 && ts == 4)
+            return encode_new_fused_impl(job, n, body, 6, 6, 7,
                                      4, 1);
-    return encode_new_fused_impl(job, n, body, fs, ms, ss,
+        return encode_new_fused_impl(job, n, body, fs, ms, ss,
                                  ts, 1);
+    case 2:
+        if (fs == 4 && ms == 7 && ss == 3 && ts == 0)
+            return encode_new_fused_impl(job, n, body, 4, 7, 3,
+                                     0, 2);
+        if (fs == 4 && ms == 1 && ss == 3 && ts == 0)
+            return encode_new_fused_impl(job, n, body, 4, 1, 3,
+                                     0, 2);
+        if (fs == 4 && ms == 7 && ss == 8 && ts == 0)
+            return encode_new_fused_impl(job, n, body, 4, 7, 8,
+                                     0, 2);
+        if (fs == 4 && ms == 1 && ss == 8 && ts == 0)
+            return encode_new_fused_impl(job, n, body, 4, 1, 8,
+                                     0, 2);
+        if (fs == 6 && ms == 6 && ss == 7 && ts == 4)
+            return encode_new_fused_impl(job, n, body, 6, 6, 7,
+                                     4, 2);
+        return encode_new_fused_impl(job, n, body, fs, ms, ss,
+                                 ts, 2);
+    case 3:
+        if (fs == 4 && ms == 7 && ss == 3 && ts == 0)
+            return encode_new_fused_impl(job, n, body, 4, 7, 3,
+                                     0, 3);
+        if (fs == 4 && ms == 1 && ss == 3 && ts == 0)
+            return encode_new_fused_impl(job, n, body, 4, 1, 3,
+                                     0, 3);
+        if (fs == 4 && ms == 7 && ss == 8 && ts == 0)
+            return encode_new_fused_impl(job, n, body, 4, 7, 8,
+                                     0, 3);
+        if (fs == 4 && ms == 1 && ss == 8 && ts == 0)
+            return encode_new_fused_impl(job, n, body, 4, 1, 8,
+                                     0, 3);
+        if (fs == 6 && ms == 6 && ss == 7 && ts == 4)
+            return encode_new_fused_impl(job, n, body, 6, 6, 7,
+                                     4, 3);
+        return encode_new_fused_impl(job, n, body, fs, ms, ss,
+                                 ts, 3);
+    }
+    return (size_t)-1; /* mask is 1..3 by construction */
 }
 #if ZVX_HAVE_AVX2_RT
-static size_t encode_new_fused_avx2_skip(tile_enc_job *,
-                                         size_t, uint8_t *);
+static size_t encode_new_fused_avx2_skipm(tile_enc_job *, size_t,
+                                          uint8_t *, int);
 #endif
 static inline size_t encode_new_fused_skip(tile_enc_job *job,
                                            size_t n,
-                                           uint8_t *body)
+                                           uint8_t *body, int mask)
 {
 #if ZVX_HAVE_AVX2_RT
     if (zvx_cpu_avx2_bmi2_enc())
-        return encode_new_fused_avx2_skip(job, n, body);
+        return encode_new_fused_avx2_skipm(job, n, body, mask);
 #endif
-    return encode_new_fused_scalar_skip(job, n, body);
+    return encode_new_fused_scalar_skipm(job, n, body, mask);
 }
 #endif
+
 
 /* v0.47 encode speed: AVX2+BMI2 clone of the fused phase-B
  * encoder at EOF (same source, byte-identical streams). */
@@ -9605,7 +9719,7 @@ flag_ad_encode_tile_impl(tile_enc_job *job, size_t n,
                          uint8_t *out, size_t cap,
                          const int SCHEME)
 {
-    fad_state *st = &fad_tls_enc;
+    fad_state_enc *st = &fad_tls_enc;
     const uint32_t *packed = job->packed;
     const uint32_t *aux = job->aux;
     const uint16_t *feat = job->feat;
@@ -9616,7 +9730,7 @@ flag_ad_encode_tile_impl(tile_enc_job *job, size_t n,
     uint8_t cache = 0;
     int skip_first = 1, overflow = 0;
     (void)n;
-    fad_state_init(st, SCHEME);
+    fad_state_enc_init(st, SCHEME);
 #define FAD_SHIFT()                                                \
     do {                                                           \
         if (low < 0xff000000ull || (uint32_t)(low >> 32) != 0) {  \
@@ -9683,14 +9797,14 @@ flag_ad_encode_tile_impl(tile_enc_job *job, size_t n,
                             (packed[i - 6] & 0xffffu) != 0,
                         ((ft >> 13) & 7u) != 0);
                 }
-                bound = (range >> 12) * fad_prob0(st, ctx);
+                bound = (range >> 12) * fad_prob0_enc(st, ctx);
                 if (bit) {
                     low += bound;
                     range -= bound;
                 } else {
                     range = bound;
                 }
-                fad_update(st, ctx, bit);
+                fad_update_enc(st, ctx, bit);
                 if (range < 0x01000000u) {
                     range <<= 8;
                     FAD_SHIFT();
@@ -9739,6 +9853,7 @@ static void tile_phase_b(void *arg)
     job->failed = 1;
     job->len = 0;
     job->sign_skipped = 0;
+    job->flag_skipped = 0;
     job->flag_ad_len = 0;
     if (!raw && job->ent_mode == 0) {
         size_t rans_len = job->lanes == 4
@@ -9768,25 +9883,42 @@ static void tile_phase_b(void *arg)
     }
     if (!raw && job->ent_mode == 1) {
 #if ZVX_CODEC24
-        if (job->sign_skip && job->sign_trial &&
-            job->lanes == 4) {
-            /* v0.57 sign skip: trial the adaptive stream
-             * first, staged in the scratch area the staged
-             * fallback would use (cap 48 + 2*n; the trial
-             * needs at most ~7 bits per sign symbol, so
-             * this cap cannot bind when nz <= n, and a
-             * failure simply falls through to the pristine
-             * path below), then encode flag/mag/tail with
-             * a zero-length sign placeholder. Any failure
-             * (trial overflow, renorm-region overflow, the
-             * raw-size guard) falls through to the pristine
-             * fused/staged path + trial, byte-identical. */
+        if (job->lanes == 4 &&
+            ((job->sign_skip && job->sign_trial)
+#if ZVX_CODEC25
+             || (job->flag_skip && job->flag_trial)
+#endif
+             )) {
+            /* v0.57 sign skip / v0.59 flag skip: trial the
+             * adaptive stream(s) first (sign staged in the
+             * scratch area the staged fallback would use,
+             * cap 48 + 2*n; flag in the counts slot as
+             * usual), then encode the remaining sub-streams
+             * with zero-length placeholders for the skipped
+             * ones. Any failure (trial overflow, renorm-
+             * region overflow, the raw-size guard) falls
+             * through to the pristine fused/staged path +
+             * trials, byte-identical. */
+            int skip_sign = job->sign_skip && job->sign_trial;
+            int skip_flag = 0;
             uint8_t *staging_ad = job->scratch + 48 + 2 * n;
-            size_t ad_len = sign_ad_encode_tile(
-                job, n, staging_ad, 48 + 2 * n);
-            if (ad_len != 0) {
+            size_t ad_len = skip_sign
+                ? sign_ad_encode_tile(job, n, staging_ad,
+                                      48 + 2 * n)
+                : 1;
+            size_t fad_len = 1;
+#if ZVX_CODEC25
+            skip_flag = job->flag_skip && job->flag_trial;
+            if (skip_flag)
+                fad_len = flag_ad_encode_tile(
+                    job, n, (uint8_t *)job->counts,
+                    (size_t)ZVX_NCTX234 * 1024 *
+                        sizeof(uint32_t));
+#endif
+            if (ad_len != 0 && fad_len != 0) {
                 size_t fused_skip = encode_new_fused_skip(
-                    job, n, job->scratch + 1);
+                    job, n, job->scratch + 1,
+                    (skip_sign ? 1 : 0) | (skip_flag ? 2 : 0));
                 if (fused_skip != 0 &&
                     fused_skip != (size_t)-1 &&
                     fused_skip != (size_t)-2) {
@@ -9795,14 +9927,27 @@ static void tile_phase_b(void *arg)
                     job->len = 1 + fused_skip;
                     job->raw = 0;
                     job->failed = 0;
-                    job->sign_ad_len = ad_len;
-                    job->sign_skipped = 1;
+                    if (skip_sign) {
+                        job->sign_ad_len = ad_len;
+                        job->sign_skipped = 1;
+                    } else if (job->sign_trial) {
+                        job->sign_ad_len =
+                            sign_ad_encode_tile(
+                                job, n, (uint8_t *)job->tmp,
+                                4 * n);
+                    }
 #if ZVX_CODEC25
-                    if (job->flag_trial)
-                        job->flag_ad_len = flag_ad_encode_tile(
-                            job, n, (uint8_t *)job->counts,
-                            (size_t)ZVX_NCTX234 * 1024 *
-                                sizeof(uint32_t));
+                    if (skip_flag) {
+                        job->flag_ad_len = fad_len;
+                        job->flag_skipped = 1;
+                    } else if (job->flag_trial) {
+                        job->flag_ad_len =
+                            flag_ad_encode_tile(
+                                job, n,
+                                (uint8_t *)job->counts,
+                                (size_t)ZVX_NCTX234 * 1024 *
+                                    sizeof(uint32_t));
+                    }
 #endif
                     return;
                 }
@@ -14958,11 +15103,12 @@ static uint16_t *build_cost_order(const uint32_t *counts,
  * tile, stream bytes >= 16 + (CE - 4*8.01 - 0.0015 nz)/8
  * where CE = sum_i (12 - log2 f_i) is the sign
  * cross-entropy in bits and nz the tile's nonzero count.
- * The code uses the integer form below with slack to
- * spare (40 bits per tile for the lane potentials,
- * nz/500 bits for the per-symbol eps and the cost_bits
- * rounding, which is at most nz * 0.5/65536 bits):
- *   LB_tile = 12 + (CE_q - 131 nz - 40*65536) / (8*65536)
+ * The code uses the integer form below (33 bits per tile
+ * for the lane potentials, 96/65536 bits per symbol for
+ * the 2*eps term (0.00141 bits = 92.4/65536) and the
+ * cost_bits rounding (at most 0.5/65536 bits per symbol);
+ * v0.59 tightened both from 40/131 to the proof's slack):
+ *   LB_tile = 12 + (CE_q - 96 nz - 33*65536) / (8*65536)
  * with CE_q = sum counts * cost_bits[f] in 1/65536-bit
  * units, floored, and never below the 16-byte empty
  * stream. CE_q is summed over the pooled per-transform
@@ -14975,12 +15121,16 @@ static uint16_t *build_cost_order(const uint32_t *counts,
  * Length prefixes contribute at least 1 byte per tile,
  * and at least uvarint_bytes(ceil(LB/ntiles)) for the
  * largest tile. */
-static size_t sign_rans_lb(const uint32_t *pool_new_dom[ZVX_NDOM],
-                           uint16_t *freq_new_dom[ZVX_NDOM],
-                           uint8_t *scheme_scratch_dom[ZVX_NDOM],
-                           const int coded_dom[ZVX_NDOM],
-                           int win_sign_scheme, int uni,
-                           size_t ntiles_coded, uint64_t nz_total)
+/* si: 0 = flag (events = symbols), 2 = sign (events =
+ * nonzeros); the proof above is stream-generic. */
+static size_t ad_rans_lb(int si,
+                         const uint32_t *pool_new_dom[ZVX_NDOM],
+                         uint16_t *freq_new_dom[ZVX_NDOM],
+                         uint8_t *scheme_scratch_dom[ZVX_NDOM],
+                         const int coded_dom[ZVX_NDOM],
+                         int win_scheme_si, int uni,
+                         size_t ntiles_coded,
+                         uint64_t events_total)
 {
     uint64_t ce_q = 0, lb;
     int dom, c;
@@ -14995,14 +15145,17 @@ static size_t sign_rans_lb(const uint32_t *pool_new_dom[ZVX_NDOM],
             freq_new_dom[dom] == NULL ||
             scheme_scratch_dom[dom] == NULL)
             return 0;
-        derive_all_schemes(2, pool_new_dom[dom],
+        derive_all_schemes(si, pool_new_dom[dom],
                            (uint32_t *)scheme_scratch_dom[dom],
-                           win_sign_scheme, counts, uni);
-        frow = freq_new_dom[dom] + NF_SIGN_OFF;
-        for (c = 0; c < sign_scheme_nctx[win_sign_scheme];
+                           win_scheme_si, counts, uni);
+        frow = freq_new_dom[dom] +
+               (si == 0 ? NF_FLAG_OFF : NF_SIGN_OFF);
+        for (c = 0; c < (si == 0
+                             ? flag_scheme_nctx[win_scheme_si]
+                             : sign_scheme_nctx[win_scheme_si]);
              c++) {
-            uint32_t c0 = counts[win_sign_scheme][c * 2];
-            uint32_t c1 = counts[win_sign_scheme][c * 2 + 1];
+            uint32_t c0 = counts[win_scheme_si][c * 2];
+            uint32_t c1 = counts[win_scheme_si][c * 2 + 1];
             if (c0 != 0) {
                 if (frow[c * 2] == 0)
                     return 0;
@@ -15017,8 +15170,8 @@ static size_t sign_rans_lb(const uint32_t *pool_new_dom[ZVX_NDOM],
         }
     }
     {
-        uint64_t sub = nz_total * 131u +
-                       (uint64_t)ntiles_coded * 40u * 65536u;
+        uint64_t sub = events_total * 96u +
+                       (uint64_t)ntiles_coded * 33u * 65536u;
         uint64_t streams;
         size_t v, lb_prefix;
         if (ce_q <= sub)
@@ -18092,7 +18245,10 @@ size_t zvx_codec23_encode_frame_hint(const uint8_t *rgb,
          * the speculation for measurement (=0 disables it).
          * A wrong speculation costs one unskipped redo of
          * the skipped tiles; it can never change the bytes
-         * (see sign_rans_lb). */
+         * (see ad_rans_lb). v0.59: flag skip speculation is
+         * the same with its own hint/env (ZVX_FLAG_AD_SKIP,
+         * ZVX_FLAG_AD=force); the two speculate
+         * independently and combine into one fused mask. */
         const char *sk = getenv("ZVX_SIGN_AD_SKIP");
         const char *sa = getenv("ZVX_SIGN_AD");
         int speculate = ent_mode && ntiles > 0 &&
@@ -18103,15 +18259,38 @@ size_t zvx_codec23_encode_frame_hint(const uint8_t *rgb,
                          (state != NULL &&
                           (state->sign_ad_hint == 1 ||
                            state->sign_ad_hint == 2)));
+        int speculate_flag = 0;
+#if ZVX_CODEC25
+        {
+            const char *fk = getenv("ZVX_FLAG_AD_SKIP");
+            const char *fa = getenv("ZVX_FLAG_AD");
+            speculate_flag =
+                ent_mode && ntiles > 0 &&
+                (fk == NULL || strcmp(fk, "0") != 0) &&
+                ((fk != NULL && strcmp(fk, "1") == 0) ||
+                 (fa != NULL && strcmp(fa, "force") == 0) ||
+                 (state != NULL &&
+                  (state->flag_ad_hint == 1 ||
+                   state->flag_ad_hint == 2)));
+        }
+#endif
         if (speculate) {
             for (t = 0; t < ntiles; t++)
                 if (!jobs[t].sign_trial ||
                     jobs[t].lanes != 4 || jobs[t].raw_new)
                     speculate = 0;
         }
+        if (speculate_flag) {
+            for (t = 0; t < ntiles; t++)
+                if (!jobs[t].flag_trial ||
+                    jobs[t].lanes != 4 || jobs[t].raw_new)
+                    speculate_flag = 0;
+        }
         for (t = 0; t < ntiles; t++) {
             jobs[t].sign_skip = speculate;
             jobs[t].sign_skipped = 0;
+            jobs[t].flag_skip = speculate_flag;
+            jobs[t].flag_skipped = 0;
         }
     }
 #endif
@@ -18153,22 +18332,31 @@ size_t zvx_codec23_encode_frame_hint(const uint8_t *rgb,
          * belongs in the exact choice. */
         size_t tile_prefix[4] = { 0, 0, 0, 0 };
         int sign_bound_proved = 0;
+        int flag_bound_proved = 0;
         int sign_redid = 0;
+        int flag_redid = 0;
         {
-            /* v0.57: tiles that skipped the rANS sign step
-             * hold a placeholder instead of a sign stream,
-             * so the exact comparison below cannot run on
-             * them. Keep the skip only when the provable
-             * bound (sign_rans_lb + the exact sign table
-             * sets, charged exactly as below) proves the
-             * adaptive total strictly smaller; otherwise
-             * redo the skipped tiles unskipped first. The
-             * adaptive total and signalling charge here
-             * must match the exact block below. */
-            size_t n_skipped = 0, n_coded = 0, n_raw = 0;
-            uint64_t nz_total = 0;
-            int all_trialled2 = 1;
+            /* v0.57/v0.59: tiles that skipped an rANS stream
+             * hold a placeholder instead of that stream, so
+             * the exact comparison below cannot run on them.
+             * Keep a skip only when the provable bound
+             * (ad_rans_lb + the exact table set, charged
+             * exactly as below, full signalling charged to
+             * the one stream) proves the adaptive total
+             * strictly smaller; that proves the stream
+             * belongs in the joint optimum whatever the
+             * other stream does. Otherwise redo the tiles
+             * with the unproved skip(s) cleared (a proved
+             * skip stays) and run the ordinary exact
+             * comparison. */
+            size_t n_coded = 0, n_raw = 0;
+            size_t n_skip[2] = { 0, 0 }; /* flag, sign */
+            uint64_t nz_total = 0, sym_total = 0;
+            int all_trialled2[2] = { 1, 1 };
             int coded_dom2[ZVX_NDOM] = { 0, 0, 0, 0, 0 };
+            int *proved[2] = { &flag_bound_proved,
+                               &sign_bound_proved };
+            int force_si[2] = { force_flag, force_ad };
             for (t = 0; t < ntiles; t++) {
                 if (jobs[t].raw) {
                     n_raw++;
@@ -18176,57 +18364,72 @@ size_t zvx_codec23_encode_frame_hint(const uint8_t *rgb,
                 }
                 n_coded++;
                 nz_total += jobs[t].nz;
+                sym_total += (uint64_t)jobs[t].tw *
+                             jobs[t].th * 3;
                 coded_dom2[jobs[t].dom] = 1;
+                if (jobs[t].flag_skipped)
+                    n_skip[0]++;
                 if (jobs[t].sign_skipped)
-                    n_skipped++;
+                    n_skip[1]++;
+                if (!jobs[t].flag_trial ||
+                    jobs[t].flag_ad_len == 0)
+                    all_trialled2[0] = 0;
                 if (!jobs[t].sign_trial ||
                     jobs[t].sign_ad_len == 0)
-                    all_trialled2 = 0;
+                    all_trialled2[1] = 0;
             }
-            if (n_skipped != 0) {
-                size_t lb_total = 0;
-                if (all_trialled2 && n_raw == 0 &&
-                    n_skipped == n_coded) {
-                    if (force_ad) {
-                        sign_bound_proved = 1;
-                    } else {
-                        size_t ad2 = 0;
-                        int scheme_base =
-                            (win_scheme[0] | win_scheme[1] |
-                             win_scheme[2] | win_scheme[3] |
-                             win_quant[0] | win_quant[1] |
-                             win_quant[2] | win_quant[3] |
-                             eg_delta[0] | eg_delta[1] |
-                             eg_delta[2] | eg_delta[3]) != 0;
-                        int ext_base =
-                            b01_on ||
-                            (scheme_base &&
-                             (win_quant[3] != 0 ||
-                              win_quant[2] >= 2 ||
-                              win_scheme[3] == 4 ||
-                              win_scheme[2] == 8)) ||
-                            (scheme_base &&
-                             (win_scheme[3] == 5 ||
-                              (eg_delta[0] | eg_delta[1] |
-                               eg_delta[2] | eg_delta[3]) !=
-                                  0));
+            if (n_skip[0] != 0 || n_skip[1] != 0) {
+                int scheme_base =
+                    (win_scheme[0] | win_scheme[1] |
+                     win_scheme[2] | win_scheme[3] |
+                     win_quant[0] | win_quant[1] |
+                     win_quant[2] | win_quant[3] |
+                     eg_delta[0] | eg_delta[1] |
+                     eg_delta[2] | eg_delta[3]) != 0;
+                int ext_base =
+                    b01_on ||
+                    (scheme_base &&
+                     (win_quant[3] != 0 ||
+                      win_quant[2] >= 2 ||
+                      win_scheme[3] == 4 ||
+                      win_scheme[2] == 8)) ||
+                    (scheme_base &&
+                     (win_scheme[3] == 5 ||
+                      (eg_delta[0] | eg_delta[1] |
+                       eg_delta[2] | eg_delta[3]) != 0));
+                int k;
+                for (k = 0; k < 2; k++) {
+                    int si = k == 0 ? 0 : 2;
+                    size_t lb_total = 0, ad2 = 0;
+                    if (n_skip[k] == 0)
+                        continue;
+                    if (all_trialled2[k] && n_raw == 0 &&
+                        n_skip[k] == n_coded) {
+                        if (force_si[k]) {
+                            *proved[k] = 1;
+                            continue;
+                        }
                         for (t = 0; t < ntiles; t++) {
-                            size_t v = jobs[t].sign_ad_len;
+                            size_t v = k == 0
+                                ? jobs[t].flag_ad_len
+                                : jobs[t].sign_ad_len;
                             size_t lb = 1;
                             while (v >= 128) {
                                 lb++;
                                 v >>= 7;
                             }
-                            ad2 += lb + jobs[t].sign_ad_len;
+                            ad2 += lb + (k == 0
+                                ? jobs[t].flag_ad_len
+                                : jobs[t].sign_ad_len);
                         }
                         ad2 += 1 + (scheme_base ? 0 : 2) +
                                (ext_base ? 0 : 1);
-                        lb_total = sign_rans_lb(
-                            (const uint32_t **)pool_new,
+                        lb_total = ad_rans_lb(
+                            si, (const uint32_t **)pool_new,
                             freq_new, scheme_scratch,
-                            coded_dom2, win_scheme[2],
+                            coded_dom2, win_scheme[si],
                             (size_t)w * h >= 262144, n_coded,
-                            nz_total);
+                            k == 0 ? sym_total : nz_total);
                         if (lb_total != 0) {
                             for (dom = 0; dom < ZVX_NDOM;
                                  dom++) {
@@ -18235,52 +18438,60 @@ size_t zvx_codec23_encode_frame_hint(const uint8_t *rgb,
                                 if (!coded_dom2[dom])
                                     continue;
                                 qshift =
-                                    stream_quant_shift[2]
-                                                      [win_quant[2]];
+                                    stream_quant_shift[si]
+                                        [win_quant[si]];
                                 eg_order =
-                                    new_streams[2].eg_order +
-                                    eg_delta[2] - qshift;
+                                    new_streams[si].eg_order +
+                                    eg_delta[si] - qshift;
                                 if (eg_order < 0)
                                     eg_order = 0;
                                 for (c = 0;
-                                     c < sign_scheme_nctx
-                                             [win_scheme[2]];
+                                     c < new_streams[si]
+                                             .scheme_nctx
+                                                 [win_scheme[si]];
                                      c++)
                                     set_bits += table_bits(
                                         freq_new[dom] +
-                                            new_streams[2]
+                                            new_streams[si]
                                                 .nf_off +
                                             (size_t)c * 2,
-                                        2, TSET_BINARY, eg_order,
-                                        0, qshift);
+                                        2, TSET_BINARY,
+                                        eg_order, 0, qshift);
                                 lb_total += (set_bits + 7) / 8;
                             }
-                            sign_bound_proved =
-                                ad2 < lb_total;
+                            *proved[k] = ad2 < lb_total;
                         }
-                        if (getenv("ZVX_SIGN_AD_LOG") !=
-                            NULL)
-                            fprintf(stderr,
-                                    "sign_skip ad=%llu "
-                                    "lb=%llu proved=%d\n",
-                                    (unsigned long long)ad2,
-                                    (unsigned long long)
-                                        lb_total,
-                                    sign_bound_proved);
                     }
+                    if (getenv(k == 0 ? "ZVX_FLAG_AD_LOG"
+                                      : "ZVX_SIGN_AD_LOG") !=
+                        NULL)
+                        fprintf(stderr,
+                                "%s_skip ad=%llu lb=%llu "
+                                "proved=%d\n",
+                                k == 0 ? "flag" : "sign",
+                                (unsigned long long)ad2,
+                                (unsigned long long)lb_total,
+                                *proved[k]);
                 }
-                if (!sign_bound_proved) {
-                    sign_redid = 1;
+                if ((n_skip[0] != 0 && !flag_bound_proved) ||
+                    (n_skip[1] != 0 && !sign_bound_proved)) {
+                    sign_redid = n_skip[1] != 0 &&
+                                 !sign_bound_proved;
+                    flag_redid = n_skip[0] != 0 &&
+                                 !flag_bound_proved;
                     for (t = 0; t < ntiles; t++)
-                        if (jobs[t].sign_skipped) {
-                            jobs[t].sign_skip = 0;
+                        if (jobs[t].sign_skipped ||
+                            jobs[t].flag_skipped) {
+                            if (!sign_bound_proved)
+                                jobs[t].sign_skip = 0;
+                            if (!flag_bound_proved)
+                                jobs[t].flag_skip = 0;
                             tile_phase_b(&jobs[t]);
                             if (jobs[t].failed)
                                 goto done;
                         }
                 }
             }
-            (void)sign_redid;
         }
         int any_coded_ad = 0, sign_trialled = 1;
         int flag_trialled = 1;
@@ -18424,8 +18635,9 @@ size_t zvx_codec23_encode_frame_hint(const uint8_t *rgb,
                         ((force_ad && sign_trialled) ||
                          sign_bound_proved))
                         continue;
-                    if (!pick_flag && force_flag &&
-                        flag_trialled)
+                    if (!pick_flag &&
+                        ((force_flag && flag_trialled) ||
+                         flag_bound_proved))
                         continue;
                     cost = (pick_sign || pick_flag)
                                ? signalling
@@ -18463,6 +18675,34 @@ size_t zvx_codec23_encode_frame_hint(const uint8_t *rgb,
                 else
                     state->sign_ad_hint = 1;
             }
+            if (state != NULL && !force_flag) {
+                /* v0.59: same machine for the flag skip,
+                 * except arming is margin-gated: the flag
+                 * bound's slack is ~96/65536 bits per symbol
+                 * plus per-tile constants (~720 B on 720p
+                 * footage, where the adaptive flag margin is
+                 * only ~260-500 B and the bound cannot
+                 * prove, so speculating would just pay a
+                 * redo). Arm only when the last win margin
+                 * exceeds the slack estimate. */
+                if (!flag_adaptive)
+                    state->flag_ad_hint = 0;
+                else if (flag_bound_proved)
+                    state->flag_ad_hint = 1;
+                else if (flag_redid)
+                    state->flag_ad_hint = 34;
+                else if (state->flag_ad_hint > 2)
+                    state->flag_ad_hint--;
+                else if (flag_rans_total > flag_ad_total &&
+                         flag_rans_total - flag_ad_total >
+                             (size_t)((uint64_t)w * h * 3 *
+                                          96u /
+                                          (65536u * 8u)) +
+                                 ntiles * 8 + 64)
+                    state->flag_ad_hint = 1;
+                else
+                    state->flag_ad_hint = 0;
+            }
             if (getenv("ZVX_SIGN_AD_LOG") != NULL ||
                 getenv("ZVX_FLAG_AD_LOG") != NULL)
                 fprintf(stderr,
@@ -18477,12 +18717,16 @@ size_t zvx_codec23_encode_frame_hint(const uint8_t *rgb,
                         flag_adaptive, win_scheme[0],
                         win_scheme[1], win_scheme[2],
                         win_scheme[3]);
-        } else if (state != NULL && sign_redid &&
-                   !sign_adaptive) {
+        } else if (state != NULL &&
+                   ((sign_redid && !sign_adaptive) ||
+                    (flag_redid && !flag_adaptive))) {
             /* Redo happened but no exact comparison could
              * run (a trial failed): do not speculate again
              * next frame. */
-            state->sign_ad_hint = 0;
+            if (sign_redid && !sign_adaptive)
+                state->sign_ad_hint = 0;
+            if (flag_redid && !flag_adaptive)
+                state->flag_ad_hint = 0;
         }
     }
 #endif
@@ -20748,7 +20992,7 @@ static inline __attribute__((always_inline)) size_t
 encode_new_fused_impl_avx2(tile_enc_job *job, size_t n,
                       uint8_t *body, const int FS,
                       const int MS, const int SS,
-                      const int TS, const int SKIP_SIGN)
+                      const int TS, const int SKIP)
 {
     const uint32_t *nc = job->newcounts;
     const uint32_t *pf = job->pfc_new;
@@ -20851,7 +21095,7 @@ encode_new_fused_impl_avx2(tile_enc_job *job, size_t n,
         int nmag3 = (int)((ft >> 5) & 3u);
         int nnsign3 = (int)((ft >> 7) & 3u);
         (void)lx; (void)ly; (void)fscheme; (void)sscheme;
-        FUSED_STEP(fst0, fbuf, fwpos,
+        if (!(SKIP & 2)) FUSED_STEP(fst0, fbuf, fwpos,
                    pf_flag[(fscheme == 3
                                 ? (fr < 2304
                                        ? fr
@@ -20955,7 +21199,7 @@ encode_new_fused_impl_avx2(tile_enc_job *job, size_t n,
                                   16 +
                               (mag < ZVX_MAG_CAP ? mag
                                                  : ZVX_MAG_CAP)]);
-            if (!SKIP_SIGN) FUSED_STEP(st[2][nz_idx & 3], buf[2], wpos[2],
+            if (!(SKIP & 1)) FUSED_STEP(st[2][nz_idx & 3], buf[2], wpos[2],
                        pf_sign[(sscheme == 3
                                     ? sign3_tab[sr] + nnsign3
                                 : sscheme == 4
@@ -21045,8 +21289,9 @@ encode_new_fused_impl_avx2(tile_enc_job *job, size_t n,
     }
     for (t = 0; t < 4; t++) {
         size_t renorm;
-        if (SKIP_SIGN && t == 2) {
-            /* v0.57 sign skip: a zero-length sign section
+        if (((SKIP & 1) && t == 2) || ((SKIP & 2) && t == 0)) {
+            /* v0.57 sign skip / v0.59 flag skip: a zero-length
+             * section
              * placeholder; the frame assembly splices the
              * staged adaptive stream over it, or the tile
              * is redone with the rANS sign step when the
@@ -21083,11 +21328,20 @@ encode_new_fused_impl_avx2(tile_enc_job *job, size_t n,
         memcpy(body + body_pos + 16, wpos[t], renorm);
         body_pos += stream_len;
     }
-    if (SKIP_SIGN &&
-        ((job->qent_sign == 0 && nz != 0) ||
-         body_pos - 1 + 24 +
-                 (size_t)(job->qent_sign / (8 * 65536u)) +
-                 nz / 4096 >=
+    if (SKIP &&
+        (((SKIP & 1) && job->qent_sign == 0 && nz != 0) ||
+         ((SKIP & 2) && job->qent_flag == 0) ||
+         body_pos - (size_t)((SKIP & 1) + ((SKIP >> 1) & 1)) +
+                 ((SKIP & 1)
+                      ? 24 + (size_t)(job->qent_sign /
+                                      (8 * 65536u)) +
+                            nz / 4096
+                      : 0) +
+                 ((SKIP & 2)
+                      ? 24 + (size_t)(job->qent_flag /
+                                      (8 * 65536u)) +
+                            n / 4096
+                      : 0) >=
              n))
         /* The unskipped body might reach the raw size,
          * where the pristine encoder stores the tile raw
@@ -21143,31 +21397,71 @@ static size_t __attribute__((aligned(64), hot,
 }
 
 #if ZVX_CODEC24
-/* v0.57: AVX2 sign-skip dispatcher (see
- * encode_new_fused_scalar_skip). */
+/* v0.57/v0.59: AVX2 skip dispatcher (see
+ * encode_new_fused_scalar_skipm). */
 static size_t __attribute__((aligned(64), hot,
-    target("avx2,bmi,bmi2"))) encode_new_fused_avx2_skip(
-    tile_enc_job *job, size_t n, uint8_t *body)
+    target("avx2,bmi,bmi2"))) encode_new_fused_avx2_skipm(
+    tile_enc_job *job, size_t n, uint8_t *body, int mask)
 {
     int fs = job->win_scheme[0], ms = job->win_scheme[1];
     int ss = job->win_scheme[2], ts = job->win_scheme[3];
-    if (fs == 4 && ms == 7 && ss == 3 && ts == 0)
-        return encode_new_fused_impl_avx2(job, n, body, 4, 7,
-                                          3, 0, 1);
-    if (fs == 4 && ms == 1 && ss == 3 && ts == 0)
-        return encode_new_fused_impl_avx2(job, n, body, 4, 1,
-                                          3, 0, 1);
-    if (fs == 4 && ms == 7 && ss == 8 && ts == 0)
-        return encode_new_fused_impl_avx2(job, n, body, 4, 7,
-                                          8, 0, 1);
-    if (fs == 4 && ms == 1 && ss == 8 && ts == 0)
-        return encode_new_fused_impl_avx2(job, n, body, 4, 1,
-                                          8, 0, 1);
-    if (fs == 6 && ms == 6 && ss == 7 && ts == 4)
-        return encode_new_fused_impl_avx2(job, n, body, 6, 6,
-                                          7, 4, 1);
-    return encode_new_fused_impl_avx2(job, n, body, fs, ms,
-                                      ss, ts, 1);
+    switch (mask) {
+    case 1:
+        if (fs == 4 && ms == 7 && ss == 3 && ts == 0)
+            return encode_new_fused_impl_avx2(job, n, body, 4, 7, 3,
+                                     0, 1);
+        if (fs == 4 && ms == 1 && ss == 3 && ts == 0)
+            return encode_new_fused_impl_avx2(job, n, body, 4, 1, 3,
+                                     0, 1);
+        if (fs == 4 && ms == 7 && ss == 8 && ts == 0)
+            return encode_new_fused_impl_avx2(job, n, body, 4, 7, 8,
+                                     0, 1);
+        if (fs == 4 && ms == 1 && ss == 8 && ts == 0)
+            return encode_new_fused_impl_avx2(job, n, body, 4, 1, 8,
+                                     0, 1);
+        if (fs == 6 && ms == 6 && ss == 7 && ts == 4)
+            return encode_new_fused_impl_avx2(job, n, body, 6, 6, 7,
+                                     4, 1);
+        return encode_new_fused_impl_avx2(job, n, body, fs, ms, ss,
+                                 ts, 1);
+    case 2:
+        if (fs == 4 && ms == 7 && ss == 3 && ts == 0)
+            return encode_new_fused_impl_avx2(job, n, body, 4, 7, 3,
+                                     0, 2);
+        if (fs == 4 && ms == 1 && ss == 3 && ts == 0)
+            return encode_new_fused_impl_avx2(job, n, body, 4, 1, 3,
+                                     0, 2);
+        if (fs == 4 && ms == 7 && ss == 8 && ts == 0)
+            return encode_new_fused_impl_avx2(job, n, body, 4, 7, 8,
+                                     0, 2);
+        if (fs == 4 && ms == 1 && ss == 8 && ts == 0)
+            return encode_new_fused_impl_avx2(job, n, body, 4, 1, 8,
+                                     0, 2);
+        if (fs == 6 && ms == 6 && ss == 7 && ts == 4)
+            return encode_new_fused_impl_avx2(job, n, body, 6, 6, 7,
+                                     4, 2);
+        return encode_new_fused_impl_avx2(job, n, body, fs, ms, ss,
+                                 ts, 2);
+    case 3:
+        if (fs == 4 && ms == 7 && ss == 3 && ts == 0)
+            return encode_new_fused_impl_avx2(job, n, body, 4, 7, 3,
+                                     0, 3);
+        if (fs == 4 && ms == 1 && ss == 3 && ts == 0)
+            return encode_new_fused_impl_avx2(job, n, body, 4, 1, 3,
+                                     0, 3);
+        if (fs == 4 && ms == 7 && ss == 8 && ts == 0)
+            return encode_new_fused_impl_avx2(job, n, body, 4, 7, 8,
+                                     0, 3);
+        if (fs == 4 && ms == 1 && ss == 8 && ts == 0)
+            return encode_new_fused_impl_avx2(job, n, body, 4, 1, 8,
+                                     0, 3);
+        if (fs == 6 && ms == 6 && ss == 7 && ts == 4)
+            return encode_new_fused_impl_avx2(job, n, body, 6, 6, 7,
+                                     4, 3);
+        return encode_new_fused_impl_avx2(job, n, body, fs, ms, ss,
+                                 ts, 3);
+    }
+    return (size_t)-1; /* mask is 1..3 by construction */
 }
 #endif
 

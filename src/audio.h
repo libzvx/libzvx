@@ -1,6 +1,7 @@
 /* audio.h - lossless coded audio payload (container
  * v25 payload v1, v26 payload v2, v27 payload v3,
- * v28 payload v4, v29 payload v5, payload v6).
+ * v28 payload v4, v29 payload v5, v31 payload v6,
+ * v33 payload v7).
  *
  * A coded audio frame payload replaces raw interleaved PCM
  * (16/24-bit little-endian, as in the audio descriptor) with:
@@ -30,8 +31,12 @@
  *     Payload v6 is bits 7+6 set, partition-order field 2,
  *     entropy field 3 (entropy mode 5, below); a v5 decoder
  *     rejects it because it requires partition-order field
- *     0 or 1 when bit 6 is set.
- *     Payloads v3/v4/v5/v6 must only be written into a
+ *     0 or 1 when bit 6 is set. Payload v7 (container v33)
+ *     is bits 7+6 set, partition-order field 3, entropy
+ *     field 3 (entropy mode 6 segmented Rice, below); a v6
+ *     decoder rejects it because it requires partition-
+ *     order field 0, 1 or 2 when bit 6 is set.
+ *     Payloads v3/v4/v5/v6/v7 must only be written into a
  *     container version that postdates them; the caller
  *     gates them via the encode level.
  *   uvarint nsamples (samples per channel, >= 1)
@@ -157,6 +162,34 @@
  *       the decoded samples are unaffected).
  * Coupling: mid/side mid = floor((L+R)/2), side = L-R;
  * left/side (L, R-L); right/side (R, L-R).
+ * Entropy mode 6 (payload v7) is segmented Rice: the
+ * channel substream is a u8 with predictor-type field 7
+ * and a segment-size code in bits 3..7 (segment length
+ * 1024 << code samples, code 0..5; code 6 is the
+ * wasted-bits form -- a second u8, waste-1 in bits 0..4
+ * and the segment-size code in bits 5..7, segments coding
+ * x >> waste at depth - waste), one predictor header
+ * per segment (u8 predictor type 0..4 or 6 -- type 5
+ * constant is not used in segments -- with the Rice
+ * partition order p in bits 3..4 and bits 5..7 zero,
+ * the LPC header as above for types 4/6, then the Rice
+ * parameter byte at p = 0 or the partition k nibbles),
+ * then one continuous MSB-first bitstream: the warmup
+ * samples (the first segment's predictor order, raw
+ * two's-complement bits at the channel depth, side
+ * channel depth+1), then each segment's Rice-coded
+ * zigzag residuals (unary quotient, then k remainder
+ * bits; partition boundaries split the segment's
+ * residual count as in payload v1), zero-padded to a
+ * byte boundary. Prediction history runs across segment
+ * boundaries; only the first segment has warmup. The
+ * encoder trials 4096- and 8192-sample segments (doubled
+ * while a frame would exceed 64 segments), each also on
+ * wasted-bits-shifted samples when the channel has
+ * waste >= 1, with each
+ * segment's predictor and Rice parameters chosen by the
+ * exact Rice costing of that segment, exact-chosen per
+ * channel substream against the other modes.
  *
  * The encoder exact-costs every predictor (fixed 0..3, LPC
  * orders 4/8/12/16/24/32 at shifts 11/13/15, constant), the
@@ -186,8 +219,12 @@
  * level-4 frame never regresses against level 3. At
  * encode level 5 mode 5 is trialled after mode 4 with
  * the same candidate pool and exact-chosen, so a
- * level-5 frame never regresses against level 4.
- * Levels 0-4 output is byte-identical to v0.55. */
+ * level-5 frame never regresses against level 4. At
+ * encode level 6 the segmented-Rice mode 6 is trialled
+ * after mode 5 (4096- and 8192-sample segment variants,
+ * per channel substream) and exact-chosen, so a level-6
+ * frame never regresses against level 5. Levels 0-5
+ * output is byte-identical to v0.58. */
 #ifndef ZVX_AUDIO_H
 #define ZVX_AUDIO_H
 
@@ -209,8 +246,10 @@
  * 4 = payload v5 allowed (mode 4 contexts, rounded LPC,
  * extra predictor candidates; exact choice against
  * level 3), 5 = payload v6 allowed (mode 5 contexts;
- * exact choice against level 4). Levels 0-4 output is
- * byte-identical to v0.55. The caller must pass the
+ * exact choice against level 4), 6 = payload v7 allowed
+ * (mode 6 segmented Rice; exact choice against level
+ * 5). Levels 0-5 output is byte-identical to v0.58. The
+ * caller must pass the
  * level its container
  * version supports. */
 size_t zvx_audio_encode(const uint8_t *pcm, size_t pcm_len,

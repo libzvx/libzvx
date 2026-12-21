@@ -11,7 +11,7 @@ decodes faster.
 
 | | |
 |---|---|
-| **Version** | v0.58 (container v32 for 8-bit RGB; v31/v3 HDR/alpha) |
+| **Version** | v0.59 (container v33 with audio; v32/v3 video-only) |
 | **Extension / magic** | `.zvx` / `ZVX1` |
 | **Implementation** | C11, no dependencies |
 | **License** | MIT |
@@ -255,6 +255,41 @@ ERR_BUFFER. Intra residuals are now wrapped modulo the
 alphabet size and unwrapped on decode (a no-op for every
 previously valid pixel, so bench output is unchanged);
 a correlated-noise regression test covers it.
+v0.59 adds container v33 for streams with audio (every
+video type; video-only files stay v32 8-bit RGB / v3
+HDR/alpha, byte-identical to v0.58; v1-v32 files still
+decode bit-exact): coded audio payload v7, entropy mode
+6 segmented Rice at encode level 6, exact-chosen per
+frame against payload v6 and older, so no audio frame
+regresses and levels 0-5 are byte-identical to v0.58.
+The 24-bit gap against FLAC measured in v0.58 turned
+out to be predictor refresh, not entropy coding (at
+equal 16384-sample frames level 5 and FLAC-12 tie on
+24-bit speech; FLAC's 4096-sample blocks re-fit the
+predictor per block): mode 6 splits each channel into
+4096/8192-sample segments with per-segment predictor
+and Rice parameters, and adds a wasted-bits-shifted
+form for upconverted material (16-in-24-bit audio,
+where Rice otherwise pays 8 bits per sample). On the
+realistic generated suite (10 s, 44.1 kHz,
+16384-sample frames) vs level 5: 24-bit speech -1.46%,
+24-bit music -0.53%, 16-bit speech -0.61%, 16-bit
+music -0.11%, wasted-bits 24-bit music -51%; level 6
+beats FLAC-12 on all 17 signals (24-bit speech by
+1.14%, music by 0.86%, wasted-bits music by 3.6%).
+Trade-off disclosed: audio encode CPU 1.13-1.53x level
+5 (segment costing plus trial encodes; zero-gain
+signals pay the most), decode roughly level with
+level 5. Video payloads are byte-identical to v0.58;
+the release also carries byte-identical video speed
+recovery for the adaptive flag/sign paths (decode
+q-cache packing the current probability beside the
+adaptive counts, margin-gated flag-skip speculation
+mirroring the v0.57 sign-skip, tightened skip lower
+bounds, first-frame sign speculation): footage decode
+0.971x single-thread vs v0.58, texture decode 0.981x,
+encode roughly level (texture encode +1.6%
+single-thread disclosed).
 v0.58 adds container v32 for 8-bit RGB streams (HDR/alpha
 keep v31 with audio / v3 video-only; coded audio payload
 v6 as in v31): new-mode frames exact-choose jointly over
@@ -852,9 +887,15 @@ ideas that were measured and rejected, is in [SPEC.md](SPEC.md).
 
 ZVX is developed in small, measured, incremental releases
 (v0.2, v0.3, …), each one benchmarked against FFV1 and lossless
-x264rgb before it ships. Current state: **v0.58** — smaller than
+x264rgb before it ships. Current state: **v0.59** — smaller than
 FFV1 on real footage (0.85×), still slower; closing the speed
-gap is the active work. (v0.58, container v32 for
+gap is the active work. (v0.59, container v33 with
+audio, adds segmented-Rice audio payload v7 with
+wasted-bits shifting: 24-bit speech -1.46% / music
+-0.53% vs v0.58, beating FLAC-12 on the whole audio
+suite, encode 1.13-1.53x level 5 disclosed; video
+byte-identical with decode speed recovery (footage
+decode 0.971x single-thread). v0.58, container v32 for
 8-bit RGB, adds the exact-chosen adaptive-arithmetic
 flag stream jointly with sign: footage -0.061% at
 decode 1.109x/1.044x single/default threads, disclosed;

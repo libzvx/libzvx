@@ -372,9 +372,13 @@ int main(int argc, char **argv)
     }
 
     if (pcm != NULL && cstate.version >= 26) {
-        /* Coded audio (v31): 4096 samples per channel per
-         * frame, exact-choice coded vs PCM per frame. */
-        size_t chunk = 4096u * (size_t)ai.channels * 2u;
+        /* Coded audio (v33): 16384 samples per channel per
+         * frame, exact-choice coded vs PCM per frame. The
+         * segmented-Rice mode refreshes predictors inside
+         * the frame, so large frames no longer lose the
+         * per-block predictor fit. */
+        size_t chunk = 16384u * (size_t)ai.channels *
+                       (size_t)(ai.bits_per_sample / 8);
         size_t done_pcm = 0;
         uint32_t aframe = 0;
         while (done_pcm < pcm_len) {

@@ -1041,6 +1041,227 @@ static size_t encode_channel(const int32_t *x, size_t n, int depth,
     return bw.err ? 0 : bw.pos;
 }
 
+/* ---- Segmented Rice (entropy mode 6, payload v7) ----
+ *
+ * Scouted v0.59: the 24-bit gap against FLAC was not the
+ * entropy coder but predictor refresh. FLAC's default
+ * 4096-sample blocks re-fit the LPC predictor per block;
+ * a ZVX 16384-sample frame fits one predictor per channel
+ * (the adaptive contexts track scale, not spectrum), and
+ * on speech-like material that costs ~1%: at equal
+ * 16384-sample frames ZVX level 5 and FLAC-12 tie on
+ * 24-bit speech, while 4096-sample ZVX frames (all
+ * partitioned Rice) beat both. A split-residual adaptive
+ * variant (raw-packed bottom magnitude bits, the original
+ * wasted-bits direction) measured only -0.03% there and
+ * zero on music, so mode 6 is segmented Rice instead:
+ * the channel is split into segments of 4096 or 8192
+ * samples (exact-chosen per channel substream), each
+ * segment carries its own predictor header and Rice
+ * partition parameters, and one continuous bitstream
+ * codes the warmup samples (first segment's order) and
+ * every segment's residuals. Prediction history runs
+ * across segment boundaries, so there is no per-segment
+ * warmup. Exact choice against level 5 bounds the
+ * downside at zero per frame.
+ *
+ * Substream: u8 type field 7 with the segment-size code
+ * in bits 3..7 (seg_len = 1024 << code, code 0..5; code
+ * 6 is the wasted-bits form: a second u8 with waste-1 in
+ * bits 0..4 and the segment-size code in bits 5..7, and
+ * the segments code x >> waste at depth - waste, for
+ * upconverted material whose low bits are all zero --
+ * without it Rice pays the waste in bits per sample and
+ * FLAC, which detects wasted bits, wins ~2x on
+ * 16-in-24-bit audio), one
+ * predictor header per segment (u8 predictor type with
+ * the Rice partition order p in bits 3..4 and bits 5..7
+ * zero, LPC header as in the other modes, then the Rice
+ * parameter byte at p = 0 or the partition k nibbles),
+ * then the MSB-first bitstream zero-padded to a byte.
+ * Predictor type 5 (constant) is not used in segments;
+ * a constant segment is coded with type 1. */
+#define AUDIO_SEG_MAX 64
+typedef struct {
+    adapt_cand cand[AUDIO_SEG_MAX];
+    int p[AUDIO_SEG_MAX];
+    int k[AUDIO_SEG_MAX][8];
+    size_t seg_len;
+    int done;
+} seg_cands;
+
+/* Choose each segment's predictor and Rice parameters by
+ * the exact Rice costing of the segment in isolation
+ * (the same candidate pool and scoring as a whole
+ * channel; the segment's first `order` residuals are
+ * costed as warmup there but coded against the running
+ * history here, a small conservative difference). */
+static int gen_seg_candidates(const int32_t *x, size_t n,
+                              int depth, size_t seg_len,
+                              seg_cands *out)
+{
+    size_t off;
+    int segi = 0;
+    audio_ws seg_ws;
+    memset(out, 0, sizeof(*out));
+    out->seg_len = seg_len;
+    memset(&seg_ws, 0, sizeof(seg_ws));
+    seg_ws.win_tried = 1; /* segment lengths differ: no
+                             cached Hann window */
+    for (off = 0; off < n; off += seg_len, segi++) {
+        size_t seg_n = n - off < seg_len ? n - off : seg_len;
+        chan_costs seg_costs;
+        const chan_choice *pick;
+        int pp, bp = 0;
+        if (cost_channel_all(x + off, seg_n, depth, 3, 0,
+                             &seg_ws, &seg_costs) != 0) {
+            free(seg_ws.xw);
+            free(seg_ws.win);
+            return -1;
+        }
+        for (pp = 1; pp <= 3; pp++)
+            if (seg_costs.have[pp] &&
+                seg_costs.best_total[pp] <
+                    seg_costs.best_total[bp])
+                bp = pp;
+        pick = &seg_costs.best[bp];
+        out->p[segi] = bp;
+        out->cand[segi].type = pick->type;
+        out->cand[segi].order = pick->order;
+        out->cand[segi].shift = pick->shift;
+        memcpy(out->cand[segi].coef, pick->coef,
+               sizeof(pick->coef));
+        memcpy(out->k[segi], pick->part_k,
+               sizeof(pick->part_k));
+        if (bp == 0)
+            out->k[segi][0] = pick->k;
+        if (out->cand[segi].type == 5) {
+            /* Constant segment: type 1 codes the boundary
+             * residual then zeros. */
+            out->cand[segi].type = 1;
+            out->cand[segi].order = 1;
+            out->p[segi] = 0;
+            out->k[segi][0] = 0;
+        }
+    }
+    free(seg_ws.xw);
+    free(seg_ws.win);
+    out->done = 1;
+    return 0;
+}
+
+/* Encode one segmented-Rice channel substream. Returns
+ * bytes written, or 0 when the finished substream would
+ * exceed cap (the caller passes cap = w_max + 4, so 0
+ * proves the length exceeds w_max). */
+static size_t encode_channel_seg_rice(const int32_t *x,
+                                      size_t n, int depth,
+                                      const seg_cands *seg,
+                                      int waste, uint8_t *out,
+                                      size_t cap, size_t w_max)
+{
+    size_t pos = 0, i, si2;
+    size_t seg_len = seg->seg_len;
+    size_t nseg = (n + seg_len - 1) / seg_len;
+    bit_writer bw;
+    int seg_code = 0;
+    while ((1024u << seg_code) < seg_len)
+        seg_code++;
+    if (cap < (waste > 0 ? 2u : 1u))
+        return 0;
+    if (waste > 0) {
+        out[pos++] = (uint8_t)(7 | (6 << 3));
+        out[pos++] = (uint8_t)((waste - 1) | (seg_code << 5));
+    } else {
+        out[pos++] = (uint8_t)(7 | (seg_code << 3));
+    }
+    for (si2 = 0; si2 < nseg; si2++) {
+        const adapt_cand *sc = &seg->cand[si2];
+        int pp = seg->p[si2], j;
+        size_t hdr = 1 + (sc->type == 4
+                              ? 1 + 2 * (size_t)sc->order
+                              : sc->type == 6
+                                    ? 2 + 2 * (size_t)sc->order
+                                    : 0) +
+                     (pp == 0 ? 1 : (size_t)((1 << pp) + 1) / 2);
+        if (pos + hdr > cap)
+            return 0;
+        out[pos++] = (uint8_t)(sc->type | (pp << 3));
+        if (sc->type == 4) {
+            out[pos++] = (uint8_t)((sc->order - 1) |
+                                   ((sc->shift - 8) << 5));
+        } else if (sc->type == 6) {
+            out[pos++] = (uint8_t)(sc->order - 1);
+            out[pos++] = (uint8_t)sc->shift;
+        }
+        if (sc->type == 4 || sc->type == 6)
+            for (j = 0; j < sc->order; j++) {
+                uint16_t u = (uint16_t)sc->coef[j];
+                out[pos++] = (uint8_t)u;
+                out[pos++] = (uint8_t)(u >> 8);
+            }
+        if (pp == 0) {
+            out[pos++] = (uint8_t)seg->k[si2][0];
+        } else {
+            int npart = 1 << pp;
+            for (j = 0; j < npart; j += 2) {
+                int hi = seg->k[si2][j];
+                int lo = j + 1 < npart ? seg->k[si2][j + 1] : 0;
+                out[pos++] = (uint8_t)((hi << 4) | lo);
+            }
+        }
+    }
+    bw.out = out;
+    bw.cap = cap;
+    bw.pos = pos;
+    bw.acc = 0;
+    bw.nbits = 0;
+    bw.err = 0;
+    for (i = 0; i < (size_t)seg->cand[0].order; i++)
+        bw_put(&bw, (uint32_t)x[i] & ((1u << depth) - 1u), depth);
+    for (si2 = 0; si2 < nseg; si2++) {
+        const adapt_cand *sc = &seg->cand[si2];
+        size_t seg_start = si2 * seg_len;
+        size_t seg_end = seg_start + seg_len < n
+                             ? seg_start + seg_len
+                             : n;
+        size_t rn_seg = seg_end - seg_start;
+        size_t base = si2 == 0 ? (size_t)sc->order : 0;
+        int pp = seg->p[si2], npart = 1 << pp, part;
+        if (si2 == 0)
+            rn_seg -= (size_t)sc->order;
+        for (part = 0; part < npart; part++) {
+            size_t start = rn_seg * (size_t)part / (size_t)npart;
+            size_t end = rn_seg * (size_t)(part + 1) /
+                         (size_t)npart;
+            int k = seg->k[si2][part];
+            for (i = start; i < end; i++) {
+                size_t idx = seg_start + base + i;
+                uint64_t zz = zigzag64(
+                    (int64_t)x[idx] -
+                    predict(x, idx, sc->type, sc->coef,
+                            sc->order, sc->shift));
+                uint64_t q = zz >> k;
+                while (q >= 32) {
+                    bw_put(&bw, 0xffffffffu, 32);
+                    q -= 32;
+                }
+                bw_put(&bw, (uint32_t)(((1ull << q) - 1ull) << 1),
+                       (int)q + 1);
+                if (k > 0)
+                    bw_put(&bw, zz & ((1ull << k) - 1ull),
+                           k > 32 ? 32 : k);
+                if (bw.err)
+                    return 0;
+            }
+            if (bw.pos > w_max)
+                return 0;
+        }
+    }
+    bw_flush(&bw);
+    return bw.err ? 0 : bw.pos;
+}
+
 
 /* ---- Adaptive entropy modes (payload v3 mode 2,
  * payload v4 mode 3) ----
@@ -2109,6 +2330,7 @@ static int stereo_data_id(int coupling, int c)
 
 typedef struct {
     int data_id, mode, type, order, shift;
+    int variant; /* mode 6 segment-size variant, else 0 */
     int16_t coef[AUDIO_MAX_ORDER4];
     size_t w;     /* exact substream length, 0 if unknown */
     int delta;    /* write-through excess when w is exact */
@@ -2117,6 +2339,14 @@ typedef struct {
 } adapt_cache_entry;
 
 #define ADAPT_CACHE_MAX 64
+
+static void free_seg_caches(seg_cands *seg_cache[5][4])
+{
+    int i, j;
+    for (i = 0; i < 5; i++)
+        for (j = 0; j < 4; j++)
+            free(seg_cache[i][j]);
+}
 
 static void free_encode_caches(adapt_cache_entry *acache,
                                int nacache,
@@ -2436,6 +2666,14 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
     int64_t **resid4_cache = NULL;
     int *resid4_done = NULL;
     extra_cands extra_cache[5];
+    /* Segmented-Rice candidates per distinct channel
+     * stream and variant (0/1 = 4096/8192-sample segments,
+     * doubled while segments exceed AUDIO_SEG_MAX;
+     * 2/3 = the same on wasted-bits-shifted samples). */
+    seg_cands *seg_cache[5][4];
+    seg_cands mono_seg[4];
+    memset(seg_cache, 0, sizeof(seg_cache));
+    memset(mono_seg, 0, sizeof(mono_seg));
     /* Mono has no data_id cache slot: cache its extra
      * candidates across the mode 4/5 trials instead of
      * regenerating them (v0.57, byte-identical; keyed on
@@ -2644,9 +2882,10 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
          * trials run first exactly as at level 3 (so their
          * result is reproduced bit-for-bit), then mode 4
          * exact-chooses against it; a level-4 frame can
-         * therefore never regress against level 3. Level 5
-         * appends the mode 5 trial the same way. */
-        int trial_modes[4];
+         * therefore never regress against level 3. Levels
+         * 5 and 6 append the mode 5 and mode 6
+         * (segmented Rice) trials the same way. */
+        int trial_modes[5];
         int ntrial_modes = 0, tmi;
         if (allow_level >= 3)
             trial_modes[ntrial_modes++] = 3;
@@ -2655,6 +2894,8 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
             trial_modes[ntrial_modes++] = 4;
         if (allow_level >= 5)
             trial_modes[ntrial_modes++] = 5;
+        if (allow_level >= 6)
+            trial_modes[ntrial_modes++] = 6;
         for (tmi = 0; tmi < ntrial_modes; tmi++)
         if (1) {
             int trial_mode = trial_modes[tmi];
@@ -2702,9 +2943,10 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
             if (ok) {
                 /* Payload v5 (mode 4): partition-order field
                  * 1 with entropy field 3; payload v6 (mode
-                 * 5): field 2. Older decoders reject both
-                 * because they require a smaller field when
-                 * bit 6 is set. */
+                 * 5): field 2; payload v7 (mode 6): field
+                 * 3. Older decoders reject each because they
+                 * require a smaller field when bit 6 is
+                 * set. */
                 adapt_trial[0] =
                     trial_mode >= 4
                         ? (uint8_t)(coupling |
@@ -2776,7 +3018,7 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                         ncand++;
                     }
                     /* Mode 4 extra predictor candidates. */
-                    if (trial_mode >= 4 &&
+                    if (trial_mode >= 4 && trial_mode < 6 &&
                         coupling_best < pcm_len && ncand > 0 &&
                         cand[0] != NULL) {
                         int data_id0 = ch_count == 2
@@ -2835,8 +3077,73 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                         }
                     }
                 }
+                /* Mode 6 trials segmented-Rice variants
+                 * instead of predictor candidates; ci is
+                 * the variant: 0/1 = 4096/8192-sample
+                 * segments, 2/3 = the same on samples
+                 * shifted right by the channel's wasted
+                 * low bits (only when every sample is a
+                 * multiple of 2^waste, waste >= 1; the
+                 * shifted depth is depth - waste). The
+                 * wasted variants also run when the
+                 * unshifted best is at or above PCM --
+                 * that is exactly the upconverted case
+                 * they exist for -- and at any frame size
+                 * (one segment is plain Rice). Segment
+                 * candidates are generated lazily on a
+                 * cache miss and cached per distinct
+                 * channel stream. */
+                size_t seg_len_v[4] = { 4096, 8192, 4096,
+                                        8192 };
+                seg_cands seg_local[4];
+                int seg_valid[4] = { 0, 0, 0, 0 };
+                int seg_waste = 0;
+                int32_t *seg_shifted = NULL;
+                if (trial_mode == 6) {
+                    int v;
+                    const int32_t *cx = work + (size_t)c * n;
+                    size_t ii;
+                    seg_waste = depth - 2;
+                    for (ii = 0; ii < n && seg_waste > 0;
+                         ii++) {
+                        uint32_t u = cx[ii] < 0
+                                         ? (uint32_t)-cx[ii]
+                                         : (uint32_t)cx[ii];
+                        int tz = u == 0 ? depth
+                                        : ctz64(u);
+                        if (tz < seg_waste)
+                            seg_waste = tz;
+                    }
+                    memset(&candv[10], 0, sizeof(candv[10]));
+                    candv[10].type = 7;
+                    cand[0] = &candv[10];
+                    cand[1] = &candv[10];
+                    cand[2] = &candv[10];
+                    cand[3] = &candv[10];
+                    ncand = 4;
+                    for (v = 0; v < 4; v++) {
+                        while (n / seg_len_v[v] > AUDIO_SEG_MAX)
+                            seg_len_v[v] *= 2;
+                        if (v < 2)
+                            seg_valid[v] =
+                                seg_len_v[v] < n &&
+                                coupling_best < pcm_len &&
+                                (v == 0 ||
+                                 seg_len_v[v] !=
+                                     seg_len_v[0]);
+                        else
+                            seg_valid[v] =
+                                seg_waste >= 1 &&
+                                (v == 2 ||
+                                 (seg_len_v[v] !=
+                                      seg_len_v[2] &&
+                                  seg_len_v[2] < n));
+                    }
+                }
                 for (ci = 0; ci < ncand; ci++) {
                     size_t w, w_max, rem_min;
+                    int variant = trial_mode == 6 ? ci : 0;
+                    int gen_failed = 0;
                     int dup = 0, cj;
                     int data_id = ch_count == 2
                                       ? stereo_data_id(coupling,
@@ -2850,7 +3157,9 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                     int delta = 0;
                     if (cand[ci] == NULL)
                         continue;
-                    for (cj = 0; cj < ci; cj++)
+                    if (trial_mode == 6 && !seg_valid[ci])
+                        continue;
+                    for (cj = 0; trial_mode < 6 && cj < ci; cj++)
                         if (cand[cj] != NULL &&
                             cand[ci]->type == cand[cj]->type &&
                             cand[ci]->order == cand[cj]->order &&
@@ -2884,6 +3193,7 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                             adapt_cache_entry *e = &acache[ei];
                             if (e->data_id == data_id &&
                                 e->mode == trial_mode &&
+                                e->variant == variant &&
                                 e->type == cand[ci]->type &&
                                 e->order == cand[ci]->order &&
                                 e->shift == cand[ci]->shift &&
@@ -2915,6 +3225,7 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                      * byte-identical. Modes < 4 keep the v0.56
                      * condition exactly. */
                     if (resid_cache != NULL && ci < 5 &&
+                        trial_mode < 6 &&
                         (trial_mode >= 4 ||
                          cand[ci]->type == 4)) {
                         int slot = c * 5 + ci;
@@ -2967,16 +3278,72 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                             }
                         }
                     }
-                    w = encode_channel_adaptive(
-                        work + (size_t)c * n, n, depth, cand[ci],
-                        adapt_chan, w_max + 4, trial_mode, w_max,
-                        resid, rdone, resid4, r4done, &delta);
+                    if (trial_mode == 6) {
+                        seg_cands *entry;
+                        if (data_id >= 0) {
+                            if (seg_cache[data_id][ci] == NULL)
+                                seg_cache[data_id][ci] =
+                                    (seg_cands *)calloc(
+                                        1, sizeof(seg_cands));
+                            entry = seg_cache[data_id][ci];
+                        } else if (ch_count == 1) {
+                            entry = &mono_seg[ci];
+                        } else {
+                            entry = &seg_local[ci];
+                            entry->done = 0;
+                        }
+                        if (entry == NULL) {
+                            w = 0;
+                            gen_failed = 1;
+                        } else {
+                            const int32_t *sx =
+                                work + (size_t)c * n;
+                            int sdepth = depth;
+                            int waste = ci >= 2 ? seg_waste
+                                                : 0;
+                            if (waste > 0) {
+                                size_t ii;
+                                if (seg_shifted == NULL)
+                                    seg_shifted =
+                                        (int32_t *)malloc(
+                                            n * sizeof(int32_t));
+                                if (seg_shifted == NULL) {
+                                    gen_failed = 1;
+                                } else {
+                                    for (ii = 0; ii < n; ii++)
+                                        seg_shifted[ii] =
+                                            sx[ii] >> waste;
+                                    sx = seg_shifted;
+                                    sdepth = depth - waste;
+                                }
+                            }
+                            if (!gen_failed && !entry->done &&
+                                gen_seg_candidates(
+                                    sx, n, sdepth,
+                                    seg_len_v[ci], entry) != 0)
+                                gen_failed = 1;
+                            w = gen_failed
+                                    ? 0
+                                    : encode_channel_seg_rice(
+                                          sx, n, sdepth, entry,
+                                          waste, adapt_chan,
+                                          w_max + 4, w_max);
+                        }
+                        delta = 0;
+                    } else {
+                        w = encode_channel_adaptive(
+                            work + (size_t)c * n, n, depth,
+                            cand[ci], adapt_chan, w_max + 4,
+                            trial_mode, w_max, resid, rdone,
+                            resid4, r4done, &delta);
+                    }
                     if (acache != NULL && data_id >= 0) {
                         if (ce == NULL &&
                             nacache < ADAPT_CACHE_MAX) {
                             ce = &acache[nacache++];
                             ce->data_id = data_id;
                             ce->mode = trial_mode;
+                            ce->variant = variant;
                             ce->type = cand[ci]->type;
                             ce->order = cand[ci]->order;
                             ce->shift = cand[ci]->shift;
@@ -2998,7 +3365,8 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                         ce->delta = delta;
                                     }
                                 }
-                            } else if (w_max > ce->lb) {
+                            } else if (!gen_failed &&
+                                       w_max > ce->lb) {
                                 /* Aborted trial: the true
                                  * length exceeds w_max. */
                                 ce->lb = w_max;
@@ -3016,6 +3384,7 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                         best_w = w;
                     }
                 }
+                free(seg_shifted);
                 if (best_w == 0)
                     ok = 0;
                 else
@@ -3043,6 +3412,7 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
         free(adapt_best);
         free(adapt_trial);
         free(adapt_chan);
+        free_seg_caches(seg_cache);
         free_encode_caches(acache, nacache, resid_cache,
                            nresid_slots, resid4_cache);
         free(resid_done);
@@ -3087,6 +3457,7 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
     free(adapt_best);
     free(adapt_trial);
     free(adapt_chan);
+    free_seg_caches(seg_cache);
     free_encode_caches(acache, nacache, resid_cache,
                        nresid_slots, resid4_cache);
     free(resid_done);
@@ -3103,6 +3474,7 @@ fail:
     free(adapt_best);
     free(adapt_trial);
     free(adapt_chan);
+    free_seg_caches(seg_cache);
     free_encode_caches(acache, nacache, resid_cache,
                        nresid_slots, resid4_cache);
     free(resid_done);
@@ -3142,9 +3514,11 @@ static size_t parse_header(const uint8_t *data, size_t len,
         *p = (data[0] >> 2) & 3u;
         *entropy = (data[0] >> 4) & 3u;
         if (data[0] & 0x40u) {
-            /* Payload v5/v6 (entropy mode 4/5):
-             * partition-order field 1/2, entropy field 3. */
-            if ((*p == 1 || *p == 2) && *entropy == 3) {
+            /* Payload v5/v6/v7 (entropy mode 4/5/6):
+             * partition-order field 1/2/3, entropy
+             * field 3. */
+            if ((*p == 1 || *p == 2 || *p == 3) &&
+                *entropy == 3) {
                 *entropy = 3 + *p;
                 *p = 0;
             } else if ((*entropy != 2 && *entropy != 3) ||
@@ -3347,6 +3721,205 @@ int zvx_audio_decode(const uint8_t *data, size_t len,
         type = data[pos] & 7u;
         k = data[pos] >> 3;
         pos++;
+        if (entropy == 6) {
+            /* Segmented Rice: type field 7, segment-size
+             * code in bits 3..7 (seg_len = 1024 << code),
+             * one predictor header per segment, then one
+             * continuous bitstream (warmup, then each
+             * segment's Rice residuals; prediction history
+             * runs across segments). */
+            size_t seg_len, nseg, si2;
+            adapt_cand *seg_cands = NULL;
+            int *seg_p = NULL;
+            int (*seg_k)[8] = NULL;
+            bit_reader br2;
+            int bad = 0;
+            int waste = 0;
+            if (type != 7 || k > 6)
+                goto done;
+            if (k == 6) {
+                /* Wasted-bits form: second byte is
+                 * waste-1 in bits 0..4, segment-size
+                 * code in bits 5..7; segments code
+                 * x >> waste at depth - waste. */
+                if (pos >= len)
+                    goto done;
+                waste = (data[pos] & 31u) + 1;
+                k = data[pos] >> 5;
+                pos++;
+                if (k > 5 || waste >= depth)
+                    goto done;
+                depth -= waste;
+                lo = -(1 << (depth - 1));
+                hi = (1 << (depth - 1)) - 1;
+            }
+            seg_len = 1024u << k;
+            nseg = (n + seg_len - 1) / seg_len;
+            if (nseg > len - pos)
+                goto done;
+            seg_cands = (adapt_cand *)malloc(
+                nseg * sizeof(adapt_cand));
+            seg_p = (int *)malloc(nseg * sizeof(int));
+            seg_k = (int (*)[8])malloc(nseg * sizeof(*seg_k));
+            if (seg_cands == NULL || seg_p == NULL ||
+                seg_k == NULL) {
+                free(seg_cands);
+                free(seg_p);
+                free(seg_k);
+                goto done;
+            }
+            for (si2 = 0; si2 < nseg && !bad; si2++) {
+                adapt_cand *sc = &seg_cands[si2];
+                int j, pp;
+                memset(sc, 0, sizeof(*sc));
+                memset(seg_k[si2], 0, sizeof(seg_k[si2]));
+                if (pos >= len) {
+                    bad = 1;
+                    break;
+                }
+                sc->type = data[pos] & 7u;
+                pp = (data[pos] >> 3) & 3u;
+                if ((data[pos] >> 5) != 0)
+                    bad = 1;
+                seg_p[si2] = pp;
+                pos++;
+                if (sc->type == 5 || sc->type == 7)
+                    bad = 1;
+                else if (sc->type == 6) {
+                    if (len - pos < 2) {
+                        bad = 1;
+                        break;
+                    }
+                    sc->order = data[pos] + 1;
+                    sc->shift = data[pos + 1];
+                    pos += 2;
+                    if (sc->order > AUDIO_MAX_ORDER4 ||
+                        sc->shift < 8 || sc->shift > 15)
+                        bad = 1;
+                } else if (sc->type == 4) {
+                    if (pos >= len) {
+                        bad = 1;
+                        break;
+                    }
+                    sc->order = (data[pos] & 31u) + 1;
+                    sc->shift = 8 + (data[pos] >> 5);
+                    pos++;
+                    if (sc->order > AUDIO_MAX_ORDER)
+                        bad = 1;
+                } else {
+                    sc->order = sc->type;
+                }
+                if (!bad && (sc->type == 4 || sc->type == 6)) {
+                    if (len - pos < 2 * (size_t)sc->order) {
+                        bad = 1;
+                        break;
+                    }
+                    for (j = 0; j < sc->order; j++) {
+                        sc->coef[j] = (int16_t)(
+                            (uint16_t)data[pos] |
+                            ((uint16_t)data[pos + 1] << 8));
+                        pos += 2;
+                    }
+                }
+                if (bad)
+                    break;
+                if (pp == 0) {
+                    if (pos >= len || data[pos] > 31) {
+                        bad = 1;
+                        break;
+                    }
+                    seg_k[si2][0] = data[pos++];
+                } else {
+                    int npart = 1 << pp;
+                    if (len - pos < (size_t)(npart + 1) / 2) {
+                        bad = 1;
+                        break;
+                    }
+                    for (j = 0; j < npart; j++) {
+                        uint8_t b = data[pos + (size_t)j / 2];
+                        seg_k[si2][j] =
+                            (j % 2 == 0) ? (b >> 4) : (b & 15u);
+                    }
+                    pos += (size_t)(npart + 1) / 2;
+                }
+            }
+            if (bad || (size_t)seg_cands[0].order > n) {
+                free(seg_cands);
+                free(seg_p);
+                free(seg_k);
+                goto done;
+            }
+            br2.data = data;
+            br2.len = len;
+            br2.pos = pos;
+            br2.start = pos;
+            br2.acc = 0;
+            br2.nbits = 0;
+            for (i = 0; i < (size_t)seg_cands[0].order && !bad;
+                 i++) {
+                uint64_t v;
+                if (br_get(&br2, depth, &v) != 0)
+                    bad = 1;
+                else
+                    x[i] = sign_extend(v, depth);
+            }
+            for (si2 = 0; si2 < nseg && !bad; si2++) {
+                const adapt_cand *sc = &seg_cands[si2];
+                size_t seg_start = si2 * seg_len;
+                size_t seg_end = seg_start + seg_len < n
+                                     ? seg_start + seg_len
+                                     : n;
+                size_t rn_seg = seg_end - seg_start;
+                size_t base = si2 == 0 ? (size_t)sc->order : 0;
+                int pp = seg_p[si2], npart = 1 << pp, part;
+                if (si2 == 0)
+                    rn_seg -= (size_t)sc->order;
+                for (part = 0; part < npart && !bad; part++) {
+                    size_t start = rn_seg * (size_t)part /
+                                   (size_t)npart;
+                    size_t end = rn_seg * (size_t)(part + 1) /
+                                 (size_t)npart;
+                    int kk = seg_k[si2][part];
+                    size_t ii;
+                    for (ii = start; ii < end; ii++) {
+                        size_t idx = seg_start + base + ii;
+                        uint64_t q = 0, rem = 0, zz;
+                        int64_t val;
+                        if (br_unary(&br2, &q) != 0) {
+                            bad = 1;
+                            break;
+                        }
+                        if (kk > 0 &&
+                            br_get(&br2, kk, &rem) != 0) {
+                            bad = 1;
+                            break;
+                        }
+                        zz = (q << kk) | rem;
+                        val = predict(x, idx, sc->type, sc->coef,
+                                      sc->order, sc->shift) +
+                              unzigzag64(zz);
+                        if (val < lo || val > hi) {
+                            bad = 1;
+                            break;
+                        }
+                        x[idx] = (int32_t)val;
+                    }
+                }
+            }
+            if (bad || br_finish(&br2, &pos) != 0) {
+                free(seg_cands);
+                free(seg_p);
+                free(seg_k);
+                goto done;
+            }
+            if (waste > 0)
+                for (i = 0; i < n; i++)
+                    x[i] = (int32_t)((uint32_t)x[i] << waste);
+            free(seg_cands);
+            free(seg_p);
+            free(seg_k);
+            continue;
+        }
         if (type > 6)
             goto done;
         if (type == 6) {

@@ -80,6 +80,10 @@ typedef struct {
      * (the encoder context is calloc'd); the hint only
      * ever affects speed, never the emitted bytes. */
     int sign_ad_hint;
+    /* codec25 adaptive-flag speculation hint (v0.59):
+     * same state machine as sign_ad_hint, for skipping
+     * the fused rANS flag step. Speed only, never bytes. */
+    int flag_ad_hint;
 } zvx_codec23_ent_state;
 
 size_t zvx_codec23_encode_frame_hint(const uint8_t *rgb,
