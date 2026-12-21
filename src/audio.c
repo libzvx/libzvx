@@ -255,6 +255,30 @@ static AUDIO_ALWAYS_INLINE void hist_add2(seg_hist *h, seg_hist *ch, uint64_t v)
     }
 }
 
+/* Single-histogram variant for segment costing, where the
+ * context histograms are never read (allow_ctx = 0).
+ * Returns bitlen(v); the counts added are exactly the
+ * seg[0] counts hist_add2 would add. */
+static AUDIO_ALWAYS_INLINE int hist_add1(seg_hist *h, uint64_t v)
+{
+    int bl = 0;
+    if (v > h->maxzz)
+        h->maxzz = v;
+    if (v < 8) {
+        h->cnt[0] += (uint32_t)(v & 1u);
+        h->cnt[1] += (uint32_t)((v >> 1) & 1u);
+        h->cnt[2] += (uint32_t)((v >> 2) & 1u);
+        return v < 2 ? (int)v : v < 4 ? 2 : 3;
+    }
+    while (v != 0) {
+        int j = ctz64(v);
+        h->cnt[j]++;
+        bl = j + 1;
+        v &= v - 1;
+    }
+    return bl;
+}
+
 static AUDIO_ALWAYS_INLINE void seg_hist_finish(seg_hist *h)
 {
     h->nbits = bitlen64(h->maxzz);
@@ -499,6 +523,94 @@ static void fixed_hist(const int32_t *x, size_t n, int type,
         seg_hist_finish(&ctx[c]);
 }
 
+/* Minimum Rice bit count of a histogram over all k >= 0:
+ * min_k S(k) + n * (1 + k), S(k) = sum(zz >> k). A lower
+ * bound on what these residuals cost under any partition
+ * assignment, since each finest segment's residuals share
+ * their partition's k. */
+static uint64_t hist_min_bits(const seg_hist *h)
+{
+    uint64_t s = 0, best = UINT64_MAX;
+    int j, k;
+    for (j = h->nbits - 1; j >= 0; j--)
+        s = (s << 1) + h->cnt[j];
+    for (k = 0; k < SEG_CNT_BITS; k++) {
+        uint64_t b = s + (uint64_t)h->n * (uint64_t)(1 + k);
+        if (b < best)
+            best = b;
+        if (s == 0)
+            break;
+        s = (s - h->cnt[k]) >> 1;
+    }
+    return best;
+}
+
+/* Segment-costing fixed histogram with provable candidate
+ * pruning (v0.60, encode speed only). A Rice-coded residual
+ * zz costs (zz >> k) + 1 + k bits for some k >= 0, which is
+ * at least bitlen(zz) + 1 (zz > 0) or 1 (zz = 0): the
+ * minimum over k of (zz >> k) + k is bitlen(zz). So with
+ * excess = sum of bitlen(zz) over the residuals, every
+ * partition order's total for this candidate is at least
+ * hdr_min * 8 + order * depth + rn + excess, where hdr_min
+ * is the smallest possible header (partition order 0).
+ * The caller passes excess_limit = threshold - that base;
+ * once the partial excess reaches it the candidate provably
+ * cannot beat (or tie-win against) the incumbent segment
+ * pick, so histogramming stops and 1 is returned. The
+ * candidate is then not scored, which cannot change the
+ * pick. Context histograms are skipped entirely. A second,
+ * tighter bound is checked at finest-segment boundaries:
+ * completed segments contribute hist_min_bits each and the
+ * remaining residuals at least 1 bit each; pruning when
+ * that reaches hist_limit (= threshold - hdr_min * 8 -
+ * order * depth) is likewise exact. */
+static int fixed_hist_prune(const int32_t *x, size_t n, int type,
+                            int nseg, seg_hist *seg,
+                            uint64_t excess_limit,
+                            uint64_t hist_limit)
+{
+    size_t rn = n - (size_t)type;
+    uint64_t excess = 0, seg_lb = 0;
+    int s;
+    for (s = 0; s < nseg; s++) {
+        size_t i, start = seg_start(rn, s, nseg);
+        size_t end = seg_start(rn, s + 1, nseg);
+        seg_hist *h = &seg[s];
+        seg_hist_init(h, end - start);
+        for (i = start; i < end; i++) {
+            uint64_t zz;
+            switch (type) {
+            case 0:
+                zz = zigzag64(x[i]);
+                break;
+            case 1:
+                zz = zigzag64((int64_t)x[i + 1] - x[i]);
+                break;
+            case 2:
+                zz = zigzag64((int64_t)x[i + 2] -
+                              2 * (int64_t)x[i + 1] + x[i]);
+                break;
+            default: /* 3 */
+                zz = zigzag64((int64_t)x[i + 3] -
+                              3 * (int64_t)x[i + 2] +
+                              3 * (int64_t)x[i + 1] - x[i]);
+                break;
+            }
+            excess += (uint64_t)hist_add1(h, zz);
+            if ((i & 255) == 255 && excess >= excess_limit)
+                return 1;
+        }
+        seg_hist_finish(h);
+        if (excess >= excess_limit)
+            return 1;
+        seg_lb += hist_min_bits(h);
+        if (seg_lb + (uint64_t)(rn - end) >= hist_limit)
+            return 1;
+    }
+    return 0;
+}
+
 /* Fold the residuals of nv (1..3) shift variants of one LPC
  * order into seg[v][0..nseg) and ctx[v][0..4), sharing the
  * sample loads. */
@@ -654,6 +766,196 @@ static void lpc_hist(const int32_t *x, size_t n, int order,
         LPC_HIST_BODY(1);
 }
 
+/* Segment-costing LPC histogram with the same provable
+ * pruning as fixed_hist_prune: per shift variant, excess
+ * accumulates bitlen(zz); a variant whose excess reaches
+ * its limit is dead (pruned_out[v] = 1, not scored) and
+ * its remaining prediction sums are skipped. Variants with
+ * excess_limit 0 start dead. Surviving variants' histograms
+ * are exactly the seg histograms lpc_hist would build. */
+#define LPC_HIST_BODY_PRUNE(NV)                                      \
+    do {                                                             \
+        uint64_t excess[NV] = { 0 };                                 \
+        uint64_t seg_lb[NV] = { 0 };                                 \
+        int dead[NV];                                               \
+        int alive = 0;                                               \
+        for (v = 0; v < NV; v++) {                                   \
+            dead[v] = excess_limit[v] == 0;                          \
+            alive += !dead[v];                                       \
+        }                                                            \
+        for (s = 0; s < nseg && alive > 0; s++) {                    \
+            size_t i, start = seg_start(rn, s, nseg);                \
+            size_t end = seg_start(rn, s + 1, nseg);                 \
+            int v;                                                   \
+            for (v = 0; v < NV; v++)                                 \
+                seg_hist_init(&seg[v][s], end - start);              \
+            for (i = start; i < end; i++) {                          \
+                const int32_t *xp = x + (size_t)order + i;           \
+                int64_t sum[NV] = { 0 };                             \
+                int j;                                               \
+                for (j = 0; j < order; j++) {                        \
+                    int64_t xv = xp[-1 - j];                         \
+                    for (v = 0; v < NV; v++)                         \
+                        if (!dead[v])                                \
+                            sum[v] += (int64_t)coef[v][j] * xv;      \
+                }                                                    \
+                for (v = 0; v < NV; v++) {                           \
+                    uint64_t zz;                                     \
+                    if (dead[v])                                     \
+                        continue;                                    \
+                    zz = zigzag64((int64_t)*xp -                     \
+                                  floor_shift(sum[v], shift[v]));    \
+                    excess[v] +=                                     \
+                        (uint64_t)hist_add1(&seg[v][s], zz);         \
+                }                                                    \
+                if ((i & 255) == 255) {                              \
+                    for (v = 0; v < NV; v++)                         \
+                        if (!dead[v] &&                              \
+                            excess[v] >= excess_limit[v]) {          \
+                            dead[v] = 1;                             \
+                            alive--;                                 \
+                        }                                            \
+                    if (alive == 0)                                  \
+                        break;                                       \
+                }                                                    \
+            }                                                        \
+            for (v = 0; v < NV; v++)                                 \
+                seg_hist_finish(&seg[v][s]);                         \
+            for (v = 0; v < NV; v++)                                 \
+                if (!dead[v] &&                                      \
+                    (excess[v] >= excess_limit[v] ||                 \
+                     (seg_lb[v] += hist_min_bits(&seg[v][s])) +      \
+                             (uint64_t)(rn - end) >=                 \
+                         hist_limit[v])) {                           \
+                    dead[v] = 1;                                     \
+                    alive--;                                         \
+                }                                                    \
+        }                                                            \
+        for (v = 0; v < NV; v++)                                     \
+            pruned_out[v] = dead[v];                                 \
+    } while (0)
+
+#if AUDIO_HAVE_AVX2_RT
+/* AVX2/FMA clone of the pruning LPC histogram; prediction
+ * sums are exact integers in double, as in lpc_hist_avx2. */
+static __attribute__((target("avx2,fma"))) void
+lpc_hist_avx2_prune(const int32_t *x, size_t n, int order, int nv,
+                    const int16_t coef[3][AUDIO_MAX_ORDER],
+                    const int shift[3], int nseg,
+                    seg_hist seg[3][8],
+                    const uint64_t excess_limit[3],
+                    const uint64_t hist_limit[3],
+                    int pruned_out[3])
+{
+    size_t rn = n - (size_t)order;
+    uint64_t excess[3] = { 0, 0, 0 };
+    uint64_t seg_lb[3] = { 0, 0, 0 };
+    int dead[3] = { 0, 0, 0 };
+    int alive = 0;
+    int s, v;
+    for (v = 0; v < nv; v++) {
+        dead[v] = excess_limit[v] == 0;
+        alive += !dead[v];
+    }
+    for (s = 0; s < nseg && alive > 0; s++) {
+        size_t start = seg_start(rn, s, nseg);
+        size_t end = seg_start(rn, s + 1, nseg);
+        size_t bs;
+        for (v = 0; v < nv; v++)
+            seg_hist_init(&seg[v][s], end - start);
+        for (bs = start; bs < end && alive > 0; bs += 256) {
+            double sums[3][256];
+            size_t be = bs + 256 < end ? bs + 256 : end;
+            size_t bn = be - bs, i;
+            int j;
+            for (v = 0; v < nv; v++) {
+                if (dead[v])
+                    continue;
+                for (i = 0; i < bn; i++)
+                    sums[v][i] = 0;
+                for (j = 0; j < order; j++) {
+                    __m256d cd =
+                        _mm256_set1_pd((double)coef[v][j]);
+                    const int32_t *xp =
+                        x + (size_t)order + bs - 1 - (size_t)j;
+                    i = 0;
+                    for (; i + 4 <= bn; i += 4) {
+                        __m256d xv = _mm256_cvtepi32_pd(
+                            _mm_loadu_si128(
+                                (const __m128i *)(xp + i)));
+                        _mm256_storeu_pd(
+                            sums[v] + i,
+                            _mm256_fmadd_pd(
+                                cd, xv,
+                                _mm256_loadu_pd(sums[v] + i)));
+                    }
+                    for (; i < bn; i++)
+                        sums[v][i] +=
+                            (double)coef[v][j] * (double)xp[i];
+                }
+            }
+            for (i = 0; i < bn; i++) {
+                int64_t xv = x[(size_t)order + bs + i];
+                for (v = 0; v < nv; v++) {
+                    uint64_t zz;
+                    if (dead[v])
+                        continue;
+                    zz = zigzag64(
+                        xv - floor_shift((int64_t)sums[v][i],
+                                         shift[v]));
+                    excess[v] +=
+                        (uint64_t)hist_add1(&seg[v][s], zz);
+                }
+            }
+            for (v = 0; v < nv; v++)
+                if (!dead[v] && excess[v] >= excess_limit[v]) {
+                    dead[v] = 1;
+                    alive--;
+                }
+        }
+        for (v = 0; v < nv; v++)
+            seg_hist_finish(&seg[v][s]);
+        for (v = 0; v < nv; v++)
+            if (!dead[v] &&
+                (seg_lb[v] += hist_min_bits(&seg[v][s])) +
+                        (uint64_t)(rn - end) >=
+                    hist_limit[v]) {
+                dead[v] = 1;
+                alive--;
+            }
+    }
+    for (v = 0; v < nv; v++)
+        pruned_out[v] = dead[v];
+}
+#endif
+
+static void lpc_hist_prune(const int32_t *x, size_t n, int order,
+                           int nv,
+                           const int16_t coef[3][AUDIO_MAX_ORDER],
+                           const int shift[3], int nseg,
+                           seg_hist seg[3][8],
+                           const uint64_t excess_limit[3],
+                           const uint64_t hist_limit[3],
+                           int pruned_out[3])
+{
+    size_t rn = n - (size_t)order;
+    int s, v;
+#if AUDIO_HAVE_AVX2_RT
+    if (audio_cpu_avx2_fma()) {
+        lpc_hist_avx2_prune(x, n, order, nv, coef, shift, nseg,
+                            seg, excess_limit, hist_limit,
+                            pruned_out);
+        return;
+    }
+#endif
+    if (nv == 3)
+        LPC_HIST_BODY_PRUNE(3);
+    else if (nv == 2)
+        LPC_HIST_BODY_PRUNE(2);
+    else
+        LPC_HIST_BODY_PRUNE(1);
+}
+
 typedef struct {
     chan_choice best[4];      /* per partition order p, entropy 0 */
     uint64_t best_total[4];   /* bits + header_bytes * 8 */
@@ -661,16 +963,27 @@ typedef struct {
     chan_choice best_ctx;     /* entropy 1 (context Rice) */
     uint64_t best_ctx_total;
     int have_ctx;
+    /* Original candidate indices (fixed 0..3, LPC
+     * 4 + oi * 3 + shift index) of the incumbents, for
+     * tie-breaking when segment costing evaluates
+     * candidates out of order (v0.60). */
+    int best_idx[4];
+    int best_ctx_idx;
 } chan_costs;
 
 /* Score one candidate (already histogrammed at the finest
- * partition) at every p = 0..pmax, updating cc with the same
- * strict-< rule as v0.47. */
+ * partition) at every p = 0..pmax. The winner per slot is
+ * the smallest total, ties broken by the smaller original
+ * candidate index: in the v0.47 evaluation order (whole
+ * channel) that is exactly the old strict-< rule, and in
+ * segment costing's best-first order it reproduces the
+ * same winners. */
 static void score_candidate(chan_costs *cc, int pmax, int nseg,
                             const seg_hist *seg,
                             const seg_hist ctx[4], int allow_ctx,
                             int type, int order, int shift,
-                            const int16_t *coef, int depth)
+                            const int16_t *coef, int depth,
+                            int cand_idx)
 {
     int p;
     for (p = 0; p <= pmax; p++) {
@@ -711,8 +1024,11 @@ static void score_candidate(chan_costs *cc, int pmax, int nseg,
             continue;
         hdr = 1 + (type == 4 ? 1 + 2 * (size_t)order : 0) +
               (p > 0 ? (size_t)(npart + 1) / 2 : 0);
-        if (!cc->have[p] || bits + hdr * 8 < cc->best_total[p]) {
+        if (!cc->have[p] || bits + hdr * 8 < cc->best_total[p] ||
+            (bits + hdr * 8 == cc->best_total[p] &&
+             cand_idx < cc->best_idx[p])) {
             cc->have[p] = 1;
+            cc->best_idx[p] = cand_idx;
             cc->best_total[p] = bits + hdr * 8;
             cc->best[p].type = type;
             cc->best[p].order = order;
@@ -747,8 +1063,11 @@ static void score_candidate(chan_costs *cc, int pmax, int nseg,
         if (bits != UINT64_MAX) {
             hdr = 1 + (type == 4 ? 1 + 2 * (size_t)order : 0) + 2;
             if (!cc->have_ctx ||
-                bits + hdr * 8 < cc->best_ctx_total) {
+                bits + hdr * 8 < cc->best_ctx_total ||
+                (bits + hdr * 8 == cc->best_ctx_total &&
+                 cand_idx < cc->best_ctx_idx)) {
                 cc->have_ctx = 1;
+                cc->best_ctx_idx = cand_idx;
                 cc->best_ctx_total = bits + hdr * 8;
                 cc->best_ctx.type = type;
                 cc->best_ctx.order = order;
@@ -765,15 +1084,66 @@ static void score_candidate(chan_costs *cc, int pmax, int nseg,
     }
 }
 
+/* Excess limit for pruning one segment-costing candidate
+ * against the incumbent segment pick (the smallest
+ * best_total over p, first p on ties, as gen_seg_candidates
+ * picks). The candidate's total at every p is at least
+ * base + excess (see fixed_hist_prune). It can change the
+ * pick only if its minimum total is below the incumbent
+ * minimum, or equal to it at a partition order the pick
+ * would then prefer: a tie at p = 0 displaces only a
+ * larger-index incumbent there, and when the incumbent
+ * minimum is at p = 0 a tie at p > 0 never changes the
+ * pick. Returns the excess at which histogramming may
+ * stop, 0 to prune without histogramming, or UINT64_MAX
+ * when there is no incumbent yet. */
+static void seg_prune_limits(const chan_costs *cc, int pmax,
+                             int cand_idx, size_t hdr_min,
+                             int order, int depth, size_t rn,
+                             uint64_t *excess_limit,
+                             uint64_t *hist_limit)
+{
+    uint64_t best_min = UINT64_MAX, threshold, base;
+    int bp = -1, p;
+    for (p = 0; p <= pmax; p++)
+        if (cc->have[p] && cc->best_total[p] < best_min) {
+            best_min = cc->best_total[p];
+            bp = p;
+        }
+    if (bp < 0) {
+        *excess_limit = UINT64_MAX;
+        *hist_limit = UINT64_MAX;
+        return;
+    }
+    threshold = best_min +
+                ((bp == 0 && cand_idx > cc->best_idx[0]) ? 0 : 1);
+    base = (uint64_t)hdr_min * 8 +
+           (uint64_t)order * (uint64_t)depth;
+    if (base + (uint64_t)rn >= threshold) {
+        *excess_limit = 0;
+        *hist_limit = 0;
+        return;
+    }
+    *hist_limit = threshold - base;
+    *excess_limit = threshold - base - (uint64_t)rn;
+}
+
 /* Cost one channel at every partition order 0..pmax with the
  * best predictor each; fills *cc. Returns 0 on success, -1 on
- * allocation failure. Candidates are scored in the v0.47
- * order 0..21. */
+ * allocation failure. Whole-channel costing (seg_mode = 0)
+ * scores candidates in the v0.47 order 0..21. Segment
+ * costing (seg_mode = 1, allow_ctx = 0; only the minimum
+ * over p is used, as the segment pick) evaluates the likely
+ * winners first -- LPC orders 16/24/12/32/8/4, then fixed
+ * 1/2/3/0 -- with provable pruning of candidates that
+ * cannot change the pick and no context histograms; the
+ * index tie-break makes the pick identical either way. */
 static int cost_channel_all(const int32_t *x, size_t n,
                             int depth, int pmax, int allow_ctx,
-                            audio_ws *ws, chan_costs *cc)
+                            audio_ws *ws, chan_costs *cc,
+                            int seg_mode)
 {
-    int cand, p, nseg = 1 << pmax;
+    int p, nseg = 1 << pmax, phase;
     lpc_all la;
     int have_lpc = 0;
     ws->hann_r_valid = 0;
@@ -796,6 +1166,7 @@ static int cost_channel_all(const int32_t *x, size_t n,
                 cc->best[p].header_bytes = 1;
                 cc->best_total[p] = (uint64_t)depth + 8;
                 cc->have[p] = 1;
+                cc->best_idx[p] = -1;
             }
             /* Constant under context Rice: same substream
              * (no k nibbles for type 5), so a frame whose
@@ -805,6 +1176,7 @@ static int cost_channel_all(const int32_t *x, size_t n,
             cc->best_ctx.entropy = 1;
             cc->best_ctx_total = (uint64_t)depth + 8;
             cc->have_ctx = 1;
+            cc->best_ctx_idx = -1;
             return 0;
         }
     }
@@ -835,43 +1207,94 @@ static int cost_channel_all(const int32_t *x, size_t n,
         ws->hann_r_valid = ws->want_hann64 && n >= 1024;
         have_lpc = 1;
     }
-    for (cand = 0; cand < 4; cand++) {
-        seg_hist seg[8], ctx[4];
-        int16_t coef[AUDIO_MAX_ORDER] = { 0 };
-        if (n <= (size_t)cand)
-            continue;
-        fixed_hist(x, n, cand, nseg, seg, ctx);
-        score_candidate(cc, pmax, nseg, seg, ctx, allow_ctx,
-                        cand, cand, AUDIO_LPC_SHIFT, coef, depth);
-    }
-    if (have_lpc) {
-        int oi;
-        for (oi = 0; oi < 6; oi++) {
-            int order = lpc_orders[oi];
-            int16_t coef[3][AUDIO_MAX_ORDER];
-            int shift[3], src[3], nv = 0, v;
-            seg_hist seg[3][8], ctx[3][4];
-            if (n <= (size_t)order)
-                continue;
-            for (v = 0; v < 3; v++) {
-                memset(coef[nv], 0, sizeof(coef[nv]));
-                if (lpc_quantize(&la, oi, lpc_shifts[v],
-                                 coef[nv]) == 0) {
-                    shift[nv] = lpc_shifts[v];
-                    src[nv] = v;
-                    nv++;
+    for (phase = 0; phase < 2; phase++) {
+        int do_lpc = seg_mode ? phase == 0 : phase == 1;
+        if (!do_lpc) {
+            static const int fixed_seq[4] = { 1, 2, 3, 0 };
+            int ci;
+            for (ci = 0; ci < 4; ci++) {
+                int cand = seg_mode ? fixed_seq[ci] : ci;
+                seg_hist seg[8], ctx[4];
+                int16_t coef[AUDIO_MAX_ORDER] = { 0 };
+                if (n <= (size_t)cand)
+                    continue;
+                if (seg_mode) {
+                    uint64_t lim, hlim;
+                    seg_prune_limits(cc, pmax, cand, 1, cand,
+                                     depth, n - (size_t)cand,
+                                     &lim, &hlim);
+                    if (lim == 0 ||
+                        fixed_hist_prune(x, n, cand, nseg, seg,
+                                         lim, hlim))
+                        continue;
+                } else {
+                    fixed_hist(x, n, cand, nseg, seg, ctx);
                 }
+                score_candidate(cc, pmax, nseg, seg, ctx,
+                                allow_ctx, cand, cand,
+                                AUDIO_LPC_SHIFT, coef, depth,
+                                cand);
             }
-            if (nv == 0)
-                continue;
-            lpc_hist(x, n, order, nv,
-                     (const int16_t (*)[AUDIO_MAX_ORDER])coef,
-                     shift, nseg, seg, ctx);
-            for (v = 0; v < nv; v++)
-                score_candidate(cc, pmax, nseg, seg[v], ctx[v],
+        } else if (have_lpc) {
+            static const int oi_seq[6] = { 3, 4, 2, 5, 1, 0 };
+            int oii;
+            for (oii = 0; oii < 6; oii++) {
+                int oi = seg_mode ? oi_seq[oii] : oii;
+                int order = lpc_orders[oi];
+                int16_t coef[3][AUDIO_MAX_ORDER];
+                int shift[3], src[3], nv = 0, v;
+                seg_hist seg[3][8], ctx[3][4];
+                if (n <= (size_t)order)
+                    continue;
+                for (v = 0; v < 3; v++) {
+                    memset(coef[nv], 0, sizeof(coef[nv]));
+                    if (lpc_quantize(&la, oi, lpc_shifts[v],
+                                     coef[nv]) == 0) {
+                        shift[nv] = lpc_shifts[v];
+                        src[nv] = v;
+                        nv++;
+                    }
+                }
+                if (nv == 0)
+                    continue;
+                if (seg_mode) {
+                    uint64_t lim[3], hlim[3];
+                    int pruned[3] = { 0, 0, 0 };
+                    int any = 0;
+                    for (v = 0; v < nv; v++) {
+                        seg_prune_limits(
+                            cc, pmax, 4 + oi * 3 + src[v],
+                            2 + 2 * (size_t)order, order, depth,
+                            n - (size_t)order, &lim[v],
+                            &hlim[v]);
+                        any += lim[v] != 0;
+                    }
+                    if (!any)
+                        continue;
+                    lpc_hist_prune(
+                        x, n, order, nv,
+                        (const int16_t (*)[AUDIO_MAX_ORDER])coef,
+                        shift, nseg, seg, lim, hlim, pruned);
+                    for (v = 0; v < nv; v++)
+                        if (!pruned[v])
+                            score_candidate(
+                                cc, pmax, nseg, seg[v], ctx[v],
                                 allow_ctx, 4, order,
                                 lpc_shifts[src[v]], coef[v],
-                                depth);
+                                depth, 4 + oi * 3 + src[v]);
+                } else {
+                    lpc_hist(x, n, order, nv,
+                             (const int16_t (*)[AUDIO_MAX_ORDER])
+                                 coef,
+                             shift, nseg, seg, ctx);
+                    for (v = 0; v < nv; v++)
+                        score_candidate(cc, pmax, nseg, seg[v],
+                                        ctx[v], allow_ctx, 4,
+                                        order, lpc_shifts[src[v]],
+                                        coef[v], depth,
+                                        4 + oi * 3 + src[v]);
+                }
+            }
         }
     }
     return 0;
@@ -915,6 +1338,29 @@ static AUDIO_ALWAYS_INLINE void bw_flush(bit_writer *bw)
         bw->acc = 0;
         bw->nbits = 0;
     }
+}
+
+/* One Rice code (q ones, a zero, k low bits) in a single
+ * bw_put when it fits in 32 bits; identical bit sequence
+ * to the quotient loop plus low-bits put. */
+static AUDIO_ALWAYS_INLINE void bw_put_rice(bit_writer *bw,
+                                            uint64_t zz, int k)
+{
+    uint64_t q = zz >> k;
+    if (q + 1 + (uint64_t)k <= 32) {
+        uint64_t code = (((1ull << q) - 1ull) << (k + 1)) |
+                        (k ? zz & ((1ull << k) - 1ull) : 0);
+        bw_put(bw, code, (int)q + 1 + k);
+        return;
+    }
+    while (q >= 32) {
+        bw_put(bw, 0xffffffffu, 32);
+        q -= 32;
+    }
+    bw_put(bw, (uint32_t)(((1ull << q) - 1ull) << 1),
+           (int)q + 1);
+    if (k > 0)
+        bw_put(bw, zz & ((1ull << k) - 1ull), k > 32 ? 32 : k);
 }
 
 static size_t write_uvarint(uint8_t *out, uint32_t v)
@@ -1082,6 +1528,51 @@ static size_t encode_channel(const int32_t *x, size_t n, int depth,
  * Predictor type 5 (constant) is not used in segments;
  * a constant segment is coded with type 1. */
 #define AUDIO_SEG_MAX 64
+
+/* Hann windows by segment length, shared across the
+ * segment generations of one frame encode (v0.60):
+ * segment costing previously recomputed cos() for every
+ * sample of every segment because lengths differ between
+ * variants. Cached values are the identical doubles the
+ * per-sample expression produces. */
+typedef struct {
+    size_t len[8];
+    double *win[8];
+    int n;
+} seg_win_cache;
+
+static const double *seg_window(seg_win_cache *cache, size_t n)
+{
+    int i;
+    double *win;
+    size_t t;
+    if (cache == NULL || n <= 4 || n > AUDIO_WIN_CACHE_MAX)
+        return NULL;
+    for (i = 0; i < cache->n; i++)
+        if (cache->len[i] == n)
+            return cache->win[i];
+    if (cache->n >= 8)
+        return NULL;
+    win = (double *)malloc(n * sizeof(double));
+    if (win == NULL)
+        return NULL;
+    for (t = 0; t < n; t++)
+        win[t] = 0.5 - 0.5 * cos(6.283185307179586 *
+                                 (double)t / (double)(n - 1));
+    cache->len[cache->n] = n;
+    cache->win[cache->n] = win;
+    cache->n++;
+    return win;
+}
+
+static void free_seg_win_cache(seg_win_cache *cache)
+{
+    int i;
+    for (i = 0; i < cache->n; i++)
+        free(cache->win[i]);
+    cache->n = 0;
+}
+
 typedef struct {
     adapt_cand cand[AUDIO_SEG_MAX];
     int p[AUDIO_SEG_MAX];
@@ -1098,7 +1589,8 @@ typedef struct {
  * history here, a small conservative difference). */
 static int gen_seg_candidates(const int32_t *x, size_t n,
                               int depth, size_t seg_len,
-                              seg_cands *out)
+                              seg_cands *out,
+                              seg_win_cache *wins)
 {
     size_t off;
     int segi = 0;
@@ -1106,17 +1598,17 @@ static int gen_seg_candidates(const int32_t *x, size_t n,
     memset(out, 0, sizeof(*out));
     out->seg_len = seg_len;
     memset(&seg_ws, 0, sizeof(seg_ws));
-    seg_ws.win_tried = 1; /* segment lengths differ: no
-                             cached Hann window */
+    seg_ws.win_tried = 1; /* window comes from the shared
+                             segment-length cache below */
     for (off = 0; off < n; off += seg_len, segi++) {
         size_t seg_n = n - off < seg_len ? n - off : seg_len;
         chan_costs seg_costs;
         const chan_choice *pick;
         int pp, bp = 0;
+        seg_ws.win = (double *)seg_window(wins, seg_n);
         if (cost_channel_all(x + off, seg_n, depth, 3, 0,
-                             &seg_ws, &seg_costs) != 0) {
+                             &seg_ws, &seg_costs, 1) != 0) {
             free(seg_ws.xw);
-            free(seg_ws.win);
             return -1;
         }
         for (pp = 1; pp <= 3; pp++)
@@ -1145,10 +1637,74 @@ static int gen_seg_candidates(const int32_t *x, size_t n,
         }
     }
     free(seg_ws.xw);
-    free(seg_ws.win);
     out->done = 1;
     return 0;
 }
+
+#if AUDIO_HAVE_AVX2_RT
+/* AVX2/FMA block prediction for one LPC segment of the
+ * segmented-Rice trial encode (v0.60): prediction sums are
+ * exact integers in double (|sum| < 2^44), so residuals and
+ * the emitted bitstream are identical to the scalar
+ * predict() loop. Returns 0 on success, -1 when the
+ * substream provably exceeds w_max (same contract as the
+ * scalar loop's bw.pos check). */
+static __attribute__((target("avx2,fma"))) int
+seg_rice_lpc_avx2(bit_writer *bw, const int32_t *x,
+                  size_t first_idx, size_t rn_seg, int pp,
+                  const int ks[8], const adapt_cand *sc,
+                  size_t w_max)
+{
+    int npart = 1 << pp, part;
+    for (part = 0; part < npart; part++) {
+        size_t start = rn_seg * (size_t)part / (size_t)npart;
+        size_t end = rn_seg * (size_t)(part + 1) /
+                     (size_t)npart;
+        int k = ks[part];
+        size_t bs;
+        for (bs = start; bs < end; bs += 256) {
+            double sums[256];
+            size_t be = bs + 256 < end ? bs + 256 : end;
+            size_t bn = be - bs, i;
+            int j;
+            for (i = 0; i < bn; i++)
+                sums[i] = 0;
+            for (j = 0; j < sc->order; j++) {
+                __m256d cd =
+                    _mm256_set1_pd((double)sc->coef[j]);
+                const int32_t *xp =
+                    x + first_idx + bs - 1 - (size_t)j;
+                i = 0;
+                for (; i + 4 <= bn; i += 4) {
+                    __m256d xv = _mm256_cvtepi32_pd(
+                        _mm_loadu_si128(
+                            (const __m128i *)(xp + i)));
+                    _mm256_storeu_pd(
+                        sums + i,
+                        _mm256_fmadd_pd(
+                            cd, xv,
+                            _mm256_loadu_pd(sums + i)));
+                }
+                for (; i < bn; i++)
+                    sums[i] += (double)sc->coef[j] *
+                               (double)xp[i];
+            }
+            for (i = 0; i < bn; i++) {
+                size_t idx = first_idx + bs + i;
+                uint64_t zz = zigzag64(
+                    (int64_t)x[idx] -
+                    floor_shift((int64_t)sums[i], sc->shift));
+                bw_put_rice(bw, zz, k);
+                if (bw->err)
+                    return -1;
+            }
+            if (bw->pos > w_max)
+                return -1;
+        }
+    }
+    return 0;
+}
+#endif
 
 /* Encode one segmented-Rice channel substream. Returns
  * bytes written, or 0 when the finished substream would
@@ -1230,6 +1786,15 @@ static size_t encode_channel_seg_rice(const int32_t *x,
         int pp = seg->p[si2], npart = 1 << pp, part;
         if (si2 == 0)
             rn_seg -= (size_t)sc->order;
+#if AUDIO_HAVE_AVX2_RT
+        if (sc->type == 4 && audio_cpu_avx2_fma()) {
+            if (seg_rice_lpc_avx2(&bw, x, seg_start + base,
+                                  rn_seg, pp, seg->k[si2], sc,
+                                  w_max) != 0)
+                return 0;
+            continue;
+        }
+#endif
         for (part = 0; part < npart; part++) {
             size_t start = rn_seg * (size_t)part / (size_t)npart;
             size_t end = rn_seg * (size_t)(part + 1) /
@@ -1241,16 +1806,7 @@ static size_t encode_channel_seg_rice(const int32_t *x,
                     (int64_t)x[idx] -
                     predict(x, idx, sc->type, sc->coef,
                             sc->order, sc->shift));
-                uint64_t q = zz >> k;
-                while (q >= 32) {
-                    bw_put(&bw, 0xffffffffu, 32);
-                    q -= 32;
-                }
-                bw_put(&bw, (uint32_t)(((1ull << q) - 1ull) << 1),
-                       (int)q + 1);
-                if (k > 0)
-                    bw_put(&bw, zz & ((1ull << k) - 1ull),
-                           k > 32 ? 32 : k);
+                bw_put_rice(&bw, zz, k);
                 if (bw.err)
                     return 0;
             }
@@ -2672,8 +3228,10 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
      * 2/3 = the same on wasted-bits-shifted samples). */
     seg_cands *seg_cache[5][4];
     seg_cands mono_seg[4];
+    seg_win_cache seg_wins;
     memset(seg_cache, 0, sizeof(seg_cache));
     memset(mono_seg, 0, sizeof(mono_seg));
+    memset(&seg_wins, 0, sizeof(seg_wins));
     /* Mono has no data_id cache slot: cache its extra
      * candidates across the mode 4/5 trials instead of
      * regenerating them (v0.57, byte-identical; keyed on
@@ -2823,7 +3381,7 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
             ws.want_hann64 = allow_level >= 4;
             if (cost_channel_all(work + (size_t)c * n, n, depth,
                                  pmax, allow_v2, &ws,
-                                 &costs[c]) != 0)
+                                 &costs[c], 0) != 0)
                 goto fail;
             if (data_id >= 0) {
                 cost_cache[data_id] = costs[c];
@@ -3320,7 +3878,8 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                             if (!gen_failed && !entry->done &&
                                 gen_seg_candidates(
                                     sx, n, sdepth,
-                                    seg_len_v[ci], entry) != 0)
+                                    seg_len_v[ci], entry,
+                                    &seg_wins) != 0)
                                 gen_failed = 1;
                             w = gen_failed
                                     ? 0
@@ -3413,6 +3972,7 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
         free(adapt_trial);
         free(adapt_chan);
         free_seg_caches(seg_cache);
+        free_seg_win_cache(&seg_wins);
         free_encode_caches(acache, nacache, resid_cache,
                            nresid_slots, resid4_cache);
         free(resid_done);
@@ -3458,6 +4018,7 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
     free(adapt_trial);
     free(adapt_chan);
     free_seg_caches(seg_cache);
+    free_seg_win_cache(&seg_wins);
     free_encode_caches(acache, nacache, resid_cache,
                        nresid_slots, resid4_cache);
     free(resid_done);
@@ -3475,6 +4036,7 @@ fail:
     free(adapt_trial);
     free(adapt_chan);
     free_seg_caches(seg_cache);
+    free_seg_win_cache(&seg_wins);
     free_encode_caches(acache, nacache, resid_cache,
                        nresid_slots, resid4_cache);
     free(resid_done);

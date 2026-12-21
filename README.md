@@ -11,7 +11,7 @@ decodes faster.
 
 | | |
 |---|---|
-| **Version** | v0.59 (container v33 with audio; v32/v3 video-only) |
+| **Version** | v0.60 (container v33 with audio; v32/v3 video-only) |
 | **Extension / magic** | `.zvx` / `ZVX1` |
 | **Implementation** | C11, no dependencies |
 | **License** | MIT |
@@ -255,6 +255,37 @@ ERR_BUFFER. Intra residuals are now wrapped modulo the
 alphabet size and unwrapped on decode (a no-op for every
 previously valid pixel, so bench output is unchanged);
 a correlated-noise regression test covers it.
+v0.60 is speed recovery only, bitstream unchanged
+(containers v33/v32/v3, every output byte-identical to
+v0.59, bench sizes unchanged: footage 24,831,859 bytes,
+29.94% of raw, 0.85x FFV1). Audio: level-6 segmented-Rice
+encode gets cheaper -- segment generation was essentially
+the whole level-6-vs-5 delta (five channel streams x two
+segment sizes re-costed per frame, unused context
+histograms, cos() recomputed per sample per segment), so
+segment histograms drop the unused contexts, predictor
+candidates are pruned mid-histogram only when a provable
+bound (Rice bits >= bitlen(zz)+1, per-finest-segment
+minimum-bits) shows they cannot change the segment pick
+(ties included, original-index tie-break kept), the Hann
+window is cached by segment length, and segmented trial
+encodes use AVX2/FMA block prediction with batched Rice
+writes (exact integer sums, identical bitstream).
+Interleaved A/B level-6 encode vs v0.59: piano16 0.885x
+(level 6/5 ratio 1.576 -> 1.395), ambient16 0.926x,
+music_mix16 0.954x, speech24 0.956x, speech16 0.976x,
+wasted-bits music24 0.942x; sizes unchanged, decode
+untouched. Deliberately not done: skipping plain segment
+trials at waste >= 2 or the 8192 variant (not provably
+size-neutral). Video: the fused-encode skip dispatchers
+keep compile-time clones only for mask 1 (sign-skip, the
+hot path); masks 2/3 (flag-skip, margin-gated, never
+armed on bench clips) share one runtime-mask clone set,
+cutting skip instantiations per codec24/25 translation
+unit 36 -> 24 (codec25 compile CPU -1.6%, object -9 KB;
+peak compiler memory unchanged, dominated by the decode
+scheme clones). Runtime encode/decode unchanged within
+noise, forced mask-3 encode shows no runtime-mask cost.
 v0.59 adds container v33 for streams with audio (every
 video type; video-only files stay v32 8-bit RGB / v3
 HDR/alpha, byte-identical to v0.58; v1-v32 files still
@@ -887,9 +918,11 @@ ideas that were measured and rejected, is in [SPEC.md](SPEC.md).
 
 ZVX is developed in small, measured, incremental releases
 (v0.2, v0.3, …), each one benchmarked against FFV1 and lossless
-x264rgb before it ships. Current state: **v0.59** — smaller than
+x264rgb before it ships. Current state: **v0.60** — smaller than
 FFV1 on real footage (0.85×), still slower; closing the speed
-gap is the active work. (v0.59, container v33 with
+gap is the active work. (v0.60 is byte-identical speed recovery: level-6 audio
+encode 0.885-0.976x v0.59, video skip-clone compile cost
+trimmed, sizes unchanged. v0.59, container v33 with
 audio, adds segmented-Rice audio payload v7 with
 wasted-bits shifting: 24-bit speech -1.46% / music
 -0.53% vs v0.58, beating FLAC-12 on the whole audio

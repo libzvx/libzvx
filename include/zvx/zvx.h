@@ -11,7 +11,7 @@ extern "C" {
 #endif
 
 #define ZVX_VERSION_MAJOR 0
-#define ZVX_VERSION_MINOR 59
+#define ZVX_VERSION_MINOR 60
 #define ZVX_VERSION_PATCH 0
 
 /* Magic bytes at the start of every .zvx file: "ZVX1" */
@@ -90,10 +90,15 @@ typedef struct {
 typedef struct zvx_encoder zvx_encoder;
 typedef struct zvx_decoder zvx_decoder;
 
-/* Library version as "0.59.0". */
+/* Library version as "0.60.0". */
 const char *zvx_version_string(void);
 
-/* --- Encoder (v0.59: container v33 for streams with
+/* --- Encoder (v0.60: speed recovery only, bitstream
+ * unchanged -- containers v33/v32/v3 and every output
+ * byte-identical to v0.59; level-6 audio encode
+ * 0.885-0.976x v0.59 on the realistic suite, video
+ * skip-clone compile cost trimmed.
+ * v0.59: container v33 for streams with
  * audio -- coded audio payload v7 (entropy mode 6
  * segmented Rice, per-segment predictor refresh, plus
  * wasted-bits shifting for upconverted material)

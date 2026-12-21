@@ -1,4 +1,6 @@
-/* zvx.c - libzvx implementation (v0.59: container v33
+/* zvx.c - libzvx implementation (v0.60: speed recovery
+ * only, bitstream unchanged, byte-identical to v0.59.
+ * v0.59: container v33
  * for streams with audio, coded audio payload v7 /
  * entropy mode 6 segmented Rice exact-chosen at encode
  * level 6; video payloads as v32/v31, video-only files

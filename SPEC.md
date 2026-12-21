@@ -1,6 +1,6 @@
 # ZVX — Zero-loss Video eXtended
 
-## Specification v0.59 (DRAFT)
+## Specification v0.60 (DRAFT)
 
 - **Format name:** ZVX — *Zero-loss Video eXtended*
 - **File extension:** `.zvx`
@@ -8,7 +8,14 @@
 - **Magic bytes:** `ZVX1` (`0x5A 0x56 0x58 0x31`) at offset 0
 - **License:** MIT (see LICENSE)
 - **Status:** DRAFT — open questions marked with [?]. libzvx
-  0.59.0 adds container v33 (written only for streams with
+  0.60.0 is speed recovery only, bitstream unchanged
+  (containers v33/v32/v3, every output byte-identical to
+  0.59.0): level-6 audio encode 0.885-0.976x on the
+  realistic suite (provable segment-candidate pruning,
+  context-free segment histograms, cached Hann windows,
+  AVX2/FMA segmented trial encodes), video skip-clone
+  compile cost trimmed (runtime-mask clones for the
+  flag-skip masks). 0.59.0 adds container v33 (written only for streams with
   audio, every video type; video-only files stay v32
   8-bit RGB / v3 HDR/alpha, byte-identical to 0.58.0;
   v1-v32 files still decode bit-exact): coded audio

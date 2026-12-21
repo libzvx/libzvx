@@ -9433,14 +9433,17 @@ static size_t encode_new_fused_scalar(tile_enc_job *job,
  * rANS stream for each skipped one (mask bit 0 = sign,
  * bit 1 = flag; see the SKIP branches in
  * encode_new_fused_impl). Separate dispatchers so the
- * unskipped path's code layout is untouched. */
+ * unskipped path's code layout is untouched. v0.60:
+ * mask 1 keeps compile-time clones (hot path); masks
+ * 2/3 share one runtime-mask clone set (flag-skip is
+ * margin-gated and rarely armed), cutting 12 of the 36
+ * skip instantiations per codec24/25 TU. */
 static size_t encode_new_fused_scalar_skipm(tile_enc_job *job, size_t n,
                                   uint8_t *body, int mask)
 {
     int fs = job->win_scheme[0], ms = job->win_scheme[1];
     int ss = job->win_scheme[2], ts = job->win_scheme[3];
-    switch (mask) {
-    case 1:
+    if (mask == 1) {
         if (fs == 4 && ms == 7 && ss == 3 && ts == 0)
             return encode_new_fused_impl(job, n, body, 4, 7, 3,
                                      0, 1);
@@ -9458,43 +9461,29 @@ static size_t encode_new_fused_scalar_skipm(tile_enc_job *job, size_t n,
                                      4, 1);
         return encode_new_fused_impl(job, n, body, fs, ms, ss,
                                  ts, 1);
-    case 2:
-        if (fs == 4 && ms == 7 && ss == 3 && ts == 0)
-            return encode_new_fused_impl(job, n, body, 4, 7, 3,
-                                     0, 2);
-        if (fs == 4 && ms == 1 && ss == 3 && ts == 0)
-            return encode_new_fused_impl(job, n, body, 4, 1, 3,
-                                     0, 2);
-        if (fs == 4 && ms == 7 && ss == 8 && ts == 0)
-            return encode_new_fused_impl(job, n, body, 4, 7, 8,
-                                     0, 2);
-        if (fs == 4 && ms == 1 && ss == 8 && ts == 0)
-            return encode_new_fused_impl(job, n, body, 4, 1, 8,
-                                     0, 2);
-        if (fs == 6 && ms == 6 && ss == 7 && ts == 4)
-            return encode_new_fused_impl(job, n, body, 6, 6, 7,
-                                     4, 2);
-        return encode_new_fused_impl(job, n, body, fs, ms, ss,
-                                 ts, 2);
-    case 3:
-        if (fs == 4 && ms == 7 && ss == 3 && ts == 0)
-            return encode_new_fused_impl(job, n, body, 4, 7, 3,
-                                     0, 3);
-        if (fs == 4 && ms == 1 && ss == 3 && ts == 0)
-            return encode_new_fused_impl(job, n, body, 4, 1, 3,
-                                     0, 3);
-        if (fs == 4 && ms == 7 && ss == 8 && ts == 0)
-            return encode_new_fused_impl(job, n, body, 4, 7, 8,
-                                     0, 3);
-        if (fs == 4 && ms == 1 && ss == 8 && ts == 0)
-            return encode_new_fused_impl(job, n, body, 4, 1, 8,
-                                     0, 3);
-        if (fs == 6 && ms == 6 && ss == 7 && ts == 4)
-            return encode_new_fused_impl(job, n, body, 6, 6, 7,
-                                     4, 3);
-        return encode_new_fused_impl(job, n, body, fs, ms, ss,
-                                 ts, 3);
     }
+    /* Masks 2/3 (flag-skip): one runtime-mask clone
+     * set instead of two compile-time sets (v0.60
+     * compile-time trim; flag-skip is margin-gated
+     * and rarely armed, mask 1 above stays
+     * specialised). Same streams for both masks. */
+    if (fs == 4 && ms == 7 && ss == 3 && ts == 0)
+        return encode_new_fused_impl(job, n, body, 4, 7, 3,
+                                 0, mask);
+    if (fs == 4 && ms == 1 && ss == 3 && ts == 0)
+        return encode_new_fused_impl(job, n, body, 4, 1, 3,
+                                 0, mask);
+    if (fs == 4 && ms == 7 && ss == 8 && ts == 0)
+        return encode_new_fused_impl(job, n, body, 4, 7, 8,
+                                 0, mask);
+    if (fs == 4 && ms == 1 && ss == 8 && ts == 0)
+        return encode_new_fused_impl(job, n, body, 4, 1, 8,
+                                 0, mask);
+    if (fs == 6 && ms == 6 && ss == 7 && ts == 4)
+        return encode_new_fused_impl(job, n, body, 6, 6, 7,
+                                 4, mask);
+    return encode_new_fused_impl(job, n, body, fs, ms, ss,
+                             ts, mask);
     return (size_t)-1; /* mask is 1..3 by construction */
 }
 #if ZVX_HAVE_AVX2_RT
@@ -21405,8 +21394,7 @@ static size_t __attribute__((aligned(64), hot,
 {
     int fs = job->win_scheme[0], ms = job->win_scheme[1];
     int ss = job->win_scheme[2], ts = job->win_scheme[3];
-    switch (mask) {
-    case 1:
+    if (mask == 1) {
         if (fs == 4 && ms == 7 && ss == 3 && ts == 0)
             return encode_new_fused_impl_avx2(job, n, body, 4, 7, 3,
                                      0, 1);
@@ -21424,43 +21412,29 @@ static size_t __attribute__((aligned(64), hot,
                                      4, 1);
         return encode_new_fused_impl_avx2(job, n, body, fs, ms, ss,
                                  ts, 1);
-    case 2:
-        if (fs == 4 && ms == 7 && ss == 3 && ts == 0)
-            return encode_new_fused_impl_avx2(job, n, body, 4, 7, 3,
-                                     0, 2);
-        if (fs == 4 && ms == 1 && ss == 3 && ts == 0)
-            return encode_new_fused_impl_avx2(job, n, body, 4, 1, 3,
-                                     0, 2);
-        if (fs == 4 && ms == 7 && ss == 8 && ts == 0)
-            return encode_new_fused_impl_avx2(job, n, body, 4, 7, 8,
-                                     0, 2);
-        if (fs == 4 && ms == 1 && ss == 8 && ts == 0)
-            return encode_new_fused_impl_avx2(job, n, body, 4, 1, 8,
-                                     0, 2);
-        if (fs == 6 && ms == 6 && ss == 7 && ts == 4)
-            return encode_new_fused_impl_avx2(job, n, body, 6, 6, 7,
-                                     4, 2);
-        return encode_new_fused_impl_avx2(job, n, body, fs, ms, ss,
-                                 ts, 2);
-    case 3:
-        if (fs == 4 && ms == 7 && ss == 3 && ts == 0)
-            return encode_new_fused_impl_avx2(job, n, body, 4, 7, 3,
-                                     0, 3);
-        if (fs == 4 && ms == 1 && ss == 3 && ts == 0)
-            return encode_new_fused_impl_avx2(job, n, body, 4, 1, 3,
-                                     0, 3);
-        if (fs == 4 && ms == 7 && ss == 8 && ts == 0)
-            return encode_new_fused_impl_avx2(job, n, body, 4, 7, 8,
-                                     0, 3);
-        if (fs == 4 && ms == 1 && ss == 8 && ts == 0)
-            return encode_new_fused_impl_avx2(job, n, body, 4, 1, 8,
-                                     0, 3);
-        if (fs == 6 && ms == 6 && ss == 7 && ts == 4)
-            return encode_new_fused_impl_avx2(job, n, body, 6, 6, 7,
-                                     4, 3);
-        return encode_new_fused_impl_avx2(job, n, body, fs, ms, ss,
-                                 ts, 3);
     }
+    /* Masks 2/3 (flag-skip): one runtime-mask clone
+     * set instead of two compile-time sets (v0.60
+     * compile-time trim; flag-skip is margin-gated
+     * and rarely armed, mask 1 above stays
+     * specialised). Same streams for both masks. */
+    if (fs == 4 && ms == 7 && ss == 3 && ts == 0)
+        return encode_new_fused_impl_avx2(job, n, body, 4, 7, 3,
+                                 0, mask);
+    if (fs == 4 && ms == 1 && ss == 3 && ts == 0)
+        return encode_new_fused_impl_avx2(job, n, body, 4, 1, 3,
+                                 0, mask);
+    if (fs == 4 && ms == 7 && ss == 8 && ts == 0)
+        return encode_new_fused_impl_avx2(job, n, body, 4, 7, 8,
+                                 0, mask);
+    if (fs == 4 && ms == 1 && ss == 8 && ts == 0)
+        return encode_new_fused_impl_avx2(job, n, body, 4, 1, 8,
+                                 0, mask);
+    if (fs == 6 && ms == 6 && ss == 7 && ts == 4)
+        return encode_new_fused_impl_avx2(job, n, body, 6, 6, 7,
+                                 4, mask);
+    return encode_new_fused_impl_avx2(job, n, body, fs, ms, ss,
+                             ts, mask);
     return (size_t)-1; /* mask is 1..3 by construction */
 }
 #endif
