@@ -1,6 +1,6 @@
 # ZVX — Zero-loss Video eXtended
 
-## Specification v0.57 (DRAFT)
+## Specification v0.58 (DRAFT)
 
 - **Format name:** ZVX — *Zero-loss Video eXtended*
 - **File extension:** `.zvx`
@@ -8,7 +8,30 @@
 - **Magic bytes:** `ZVX1` (`0x5A 0x56 0x58 0x31`) at offset 0
 - **License:** MIT (see LICENSE)
 - **Status:** DRAFT — open questions marked with [?]. libzvx
-  0.57.0 is a speed-recovery release: bitstream
+  0.58.0 adds container v32 (written for every 8-bit RGB
+  stream, with coded audio payload v6 when audio is
+  present; HDR/alpha keep v31 with audio / v3 video-only;
+  v1-v31 files still decode bit-exact): the v25 payload
+  codec exact-chooses per new-mode frame jointly over
+  neither/sign/flag/both between the pooled rANS flag/sign
+  streams + their table sets and adaptive-arithmetic
+  flag/sign streams (per-tile-reset models over the
+  winning scheme's contexts; flag child-only KT alpha=1,
+  cap 4096, halve (c+1)/2; ext3 byte bit 0 =
+  sign-adaptive, bits 1..2 = tail quant index, bit 3 =
+  flag-adaptive, bits 4..7 reserved and rejected), with
+  shared signalling and tile-length uvarint prefix deltas
+  charged in the choice, so no frame regresses. Footage
+  24,846,938 -> 24,831,859 bytes (-0.061%, 29.94% of raw,
+  0.85x FFV1), texture -0.056%, pan/ball/noise/demo
+  unchanged; footage encode CPU 1.029x/1.047x and decode
+  1.109x/1.044x (single-thread/default, interleaved A/B)
+  -- disclosed, a worse size/speed ratio than the v0.55
+  sign stream. Audio code unchanged; validated vs FLAC
+  on realistic generated material (levels 4/5 beat
+  FLAC-12 by 1.6-3.2% on noisy 16-bit; speech24 loses
+  by 0.3%; level 5 zero gain over level 4 on 12/15
+  signals). 0.57.0 is a speed-recovery release: bitstream
   unchanged, byte-identical output to 0.56.0 at every
   encode level, container stays v31 with audio / v30/v3
   video-only, bench sizes unchanged (footage
@@ -492,7 +515,14 @@ plus coded audio payload v2 (section 5); it is written
 only for streams with audio, so video-only files keep
 the v25 (8-bit RGB) / v3 (HDR/alpha) form byte-identical.
 Container v27 is the same framing with coded audio
-payload v3 (section 5), likewise audio-only. Container v31 is the same framing for every video type,
+payload v3 (section 5), likewise audio-only. Container
+v32 is the same framing for 8-bit RGB only (the v25
+payload codec: exact-chosen adaptive-arithmetic flag
+and/or sign streams, ext3 bit 3 = flag-adaptive, see
+the 0.58.0 note at the top) with coded audio payload
+v6 as in v31 when audio is present; HDR/alpha never
+use v32 (v31 with audio, v3 video-only), and v32 with
+HDR/alpha is rejected. Container v31 is the same framing for every video type,
 written only for streams with audio: the v24 payload
 codec for 8-bit RGB, the v3 payload codec for HDR/alpha,
 and coded audio payload v6 (section 5); video-only

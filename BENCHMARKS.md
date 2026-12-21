@@ -62,13 +62,18 @@ bit-exact (sha256 of the decoded raw matches the source).
 
 | Codec | File size | % of raw | vs FFV1 | Encode | Decode |
 |-------|----------:|---------:|--------:|-------:|-------:|
-| ZVX | 23.70 MiB | 29.96% | 0.85x | 8.99 s | 3.55 s |
+| ZVX | 23.68 MiB | 29.94% | 0.85x | 8.99 s | 3.55 s |
 | FFV1 | 27.87 MiB | 35.23% | — | 2.08 s | 2.28 s |
 | x264rgb lossless | 44.76 MiB | 56.59% | 1.61x | 10.85 s | 8.47 s |
 
-(ZVX size is v0.55-v0.57, container v30 adaptive sign
-stream: 24,846,938 bytes, 29.96% of raw, 0.85x FFV1,
-0.53x x264rgb; pan/ball/noise/demo sizes also unchanged
+(ZVX size is v0.58, container v32 adaptive flag+sign
+streams exact-chosen jointly: 24,831,859 bytes, 29.94%
+of raw, 0.85x FFV1, 0.53x x264rgb; footage encode CPU
+1.029x/1.047x and decode 1.109x/1.044x vs v0.57
+(single-thread/default, interleaved A/B), disclosed;
+no new bench times measured for v0.58. v0.55-v0.57 size
+was 24,846,938 bytes, 29.96% of raw; pan/ball/noise/demo
+sizes unchanged in v0.58 and also unchanged
 in v0.56/v0.57, whose video work is byte-identical
 speed recovery (v0.57: provable sign-skip, footage
 encode 0.962x single-thread / 0.951x default vs v0.56,

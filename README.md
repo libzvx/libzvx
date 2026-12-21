@@ -11,7 +11,7 @@ decodes faster.
 
 | | |
 |---|---|
-| **Version** | v0.57 (container v31 with audio; v30/v3 video-only) |
+| **Version** | v0.58 (container v32 for 8-bit RGB; v31/v3 HDR/alpha) |
 | **Extension / magic** | `.zvx` / `ZVX1` |
 | **Implementation** | C11, no dependencies |
 | **License** | MIT |
@@ -91,7 +91,7 @@ shot on 65 mm film). Full method and numbers in
 
 | Clip | ZVX | FFV1 | x264rgb lossless | ZVX enc / dec | FFV1 enc / dec |
 |------|-----|------|------------------|---------------|----------------|
-| footage 1280×720×30 | **29.96%** | 35.23% | 56.59% | 9.07 / 3.67 | 2.20 / 2.21 |
+| footage 1280×720×30 | **29.94%** | 35.23% | 56.59% | 9.07 / 3.67 | 2.20 / 2.21 |
 | pan 1280×720×30 | **0.03%** | 7.60% | 4.57% | 2.33 / 0.88 | — |
 | ball 320×240×60 | **0.22%** | 15.13% | 1.04% | 1.15 / 0.21 | — |
 | noise 320×240×30 | **100.01%** | 110.96% | 100.29% | 2.53 / 0.05 | — |
@@ -255,6 +255,34 @@ ERR_BUFFER. Intra residuals are now wrapped modulo the
 alphabet size and unwrapped on decode (a no-op for every
 previously valid pixel, so bench output is unchanged);
 a correlated-noise regression test covers it.
+v0.58 adds container v32 for 8-bit RGB streams (HDR/alpha
+keep v31 with audio / v3 video-only; coded audio payload
+v6 as in v31): new-mode frames exact-choose jointly over
+neither/sign/flag/both between the pooled rANS flag/sign
+streams and adaptive-arithmetic flag/sign streams
+(per-tile-reset models over the winning scheme's
+contexts; flag is child-only KT alpha=1, cap 4096),
+with shared ext3 signalling and tile-length prefix
+deltas charged in the choice, so no frame regresses vs
+v0.57. Footage 24,846,938 -> 24,831,859 bytes (-0.061%,
+29.94% of raw, 0.85x FFV1, 0.53x x264rgb), synthetic
+texture -0.056%; pan/ball/noise/demo unchanged.
+Trade-off disclosed, and it is a worse ratio than the
+v0.55 sign stream: footage encode CPU 1.029x
+single-thread / 1.047x default, decode 1.109x / 1.044x
+(interleaved A/B) -- the flag events are a second
+serial arithmetic chain. The exact-choice accounting
+also now charges tile-length uvarint prefix deltas
+(a gap inherited from the v0.55 sign choice, caught in
+review). Audio code is unchanged; it was validated
+against FLAC on realistic generated material (10 s,
+44.1 kHz, reverb/noise-floor variants): levels 4/5 beat
+FLAC-12 by 1.6-3.2% on noisy 16-bit material (ambient
+-6.1%), 24-bit is the weak spot (music24 -0.3%,
+speech24 +0.3% -- FLAC wins), and level 5 gave zero
+gain over level 4 on 12 of 15 signals at +55-65%
+encode CPU, so level 4 is the sweet spot there.
+v1-v31 files still decode bit-exact.
 v0.57 is a speed-recovery release, bitstream unchanged
 and byte-identical to v0.56 everywhere (container stays
 v31 with audio / v30/v3 video-only; bench sizes
@@ -824,9 +852,14 @@ ideas that were measured and rejected, is in [SPEC.md](SPEC.md).
 
 ZVX is developed in small, measured, incremental releases
 (v0.2, v0.3, …), each one benchmarked against FFV1 and lossless
-x264rgb before it ships. Current state: **v0.57** — smaller than
+x264rgb before it ships. Current state: **v0.58** — smaller than
 FFV1 on real footage (0.85×), still slower; closing the speed
-gap is the active work. (v0.57 is a byte-identical speed
+gap is the active work. (v0.58, container v32 for
+8-bit RGB, adds the exact-chosen adaptive-arithmetic
+flag stream jointly with sign: footage -0.061% at
+decode 1.109x/1.044x single/default threads, disclosed;
+audio validated vs FLAC, level 4 the sweet spot.
+v0.57 is a byte-identical speed
 recovery: footage encode 0.962x/0.951x single/default
 threads via the provable sign-skip, audio level-5 mono
 encode 0.910x / stereo decode 0.935x; sizes unchanged.

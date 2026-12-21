@@ -1,5 +1,5 @@
 /* index.c - seek index + chapters for ZVX files (v0.4; compact
- * index for container v23, packed index/footer for v24-v31).
+ * index for container v23, packed index/footer for v24-v32).
  *
  * The writer appends metadata (only when chapters exist), the
  * index and a footer after the last frame: the 16-byte
@@ -174,7 +174,7 @@ static int peek_header(FILE *f, uint64_t *header_end)
         return -1;
     if (got < 6 || memcmp(hdr, "ZVX1", 4) != 0)
         return -1;
-    if (hdr[4] < 24 || hdr[4] > 31) {
+    if (hdr[4] < 24 || hdr[4] > 32) {
         if (header_end != NULL)
             *header_end = 32 + ((hdr[5] & 0x01u) != 0 ? 8 : 0);
         return hdr[4];
@@ -401,7 +401,7 @@ int zvx_write_index_ex(FILE *f, const zvx_index_entry *entries,
     uint64_t prev_offset = 0;
     size_t i;
 
-    if (container_version < 23 || container_version > 31)
+    if (container_version < 23 || container_version > 32)
         return zvx_write_index(f, entries, count, chapters, nchapters);
     if (!write_args_valid(f, entries, count, chapters, nchapters))
         return -1;
@@ -563,18 +563,18 @@ static int read_footer(FILE *f, footer_info *ft)
                     (uint64_t)ft->index_offset + 4 +
                             (uint64_t)ft->index_count * 20 ==
                         (uint64_t)(size - 16);
-        if (ft->version < 24 || ft->version > 31 || exact) {
+        if (ft->version < 24 || ft->version > 32 || exact) {
             ft->form = 1;
             return 0;
         }
         /* v24 with a non-exact ZVXI: try the packed footer;
          * if that fails too, the magic makes it corrupt. */
     } else if (have_magic && magic_compact &&
-               (ft->version < 24 || ft->version > 31)) {
+               (ft->version < 24 || ft->version > 32)) {
         ft->form = 2;
         return 0;
     }
-    if (ft->version >= 24 && ft->version <= 31 && size >= 3) {
+    if (ft->version >= 24 && ft->version <= 32 && size >= 3) {
         uint8_t tail[11];
         unsigned tail_len;
         size_t pos;
@@ -1061,7 +1061,7 @@ int zvx_read_index(FILE *f, zvx_index_entry **entries_out,
                   entries[i].type != 'A')))
                 goto fail;
             if (container_version >= 23 &&
-                container_version <= 31) {
+                container_version <= 32) {
                 /* Legacy index in a v23/v24 file (fallback
                  * form): the frame header is compact/packed,
                  * so cross-check it instead of assuming

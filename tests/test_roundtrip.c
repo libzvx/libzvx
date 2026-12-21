@@ -6698,7 +6698,7 @@ static void test_container_io(void)
           "container io: v24 header written");
     {
         zvx_container_state ws;
-        zvx_container_state_init(&ws, 30);
+        zvx_container_state_init(&ws, 32);
         CHECK(zvx_write_frame_header_ex(f, &ws, 'V', 0,
                                         (uint32_t)out_len) == ZVX_OK,
               "container io: v24 frame header written");
@@ -6707,8 +6707,8 @@ static void test_container_io(void)
           "container io: v23 payload written");
     rewind(f);
     rc = zvx_read_header_ex(f, &vi2, NULL, &has_audio, &version);
-    CHECK(rc == ZVX_OK && version == 30,
-          "container io: 8-bit file reads back as version 30");
+    CHECK(rc == ZVX_OK && version == 32,
+          "container io: 8-bit file reads back as version 32");
     {
         zvx_container_state rs;
         zvx_container_state_init(&rs, version);
@@ -6846,8 +6846,8 @@ static void test_container_v23(void)
     ai.sample_rate = 8000;
     ai.channels = 1;
     ai.bits_per_sample = 16;
-    CHECK(zvx_container_version_for(&vi) == 30,
-          "v30: 8-bit RGB maps to container 30");
+    CHECK(zvx_container_version_for(&vi) == 32,
+          "v32: 8-bit RGB maps to container 32");
     vi.bit_depth = 10;
     CHECK(zvx_container_version_for(&vi) == 3,
           "v24: HDR still maps to container 3");
@@ -7188,7 +7188,7 @@ static void test_correlated_noise(void)
         enc = zvx_encoder_create(&vi, NULL);
         dec = zvx_decoder_create();
         if (dec != NULL)
-            zvx_decoder_set_container_version(dec, 30);
+            zvx_decoder_set_container_version(dec, 32);
         CHECK(enc != NULL && dec != NULL,
               "correlated noise contexts");
         if (enc != NULL && dec != NULL) {
@@ -7628,7 +7628,7 @@ static void test_container_v24(void)
     CHECK(zvx_write_header(f, &vi, &ai) == ZVX_OK,
           "v24: header with audio escape written");
     CHECK(ftell(f) == 16, "v24: packed header is 16 bytes");
-    zvx_container_state_init(&ws, 31);
+    zvx_container_state_init(&ws, 32);
     for (i = 0; i < 6; i++) {
         size_t plen = strlen(seq[i].payload);
         rc = zvx_write_frame_header_ex(f, &ws, seq[i].type,
@@ -7642,7 +7642,7 @@ static void test_container_v24(void)
           "v24: legacy frame writer rejected");
     rewind(f);
     rc = zvx_read_header_ex(f, &vi2, &ai2, &has_audio, &version);
-    CHECK(rc == ZVX_OK && version == 31 && has_audio &&
+    CHECK(rc == ZVX_OK && version == 32 && has_audio &&
               vi2.width == 64 && vi2.height == 48 &&
               vi2.fps_num == 30 && vi2.fps_den == 1 &&
               ai2.sample_rate == 44100 && ai2.channels == 100 &&
@@ -8058,7 +8058,7 @@ static void test_coded_audio(void)
         return;
     CHECK(zvx_write_header(f, &vi, &ai) == ZVX_OK,
           "v25 audio: header written");
-    zvx_container_state_init(&ws, 31);
+    zvx_container_state_init(&ws, 32);
     entries[0].frame_no = 0;
     entries[0].offset = (uint64_t)ftell(f);
     entries[0].type = 'V'; entries[0].keyframe = 1;
@@ -8085,11 +8085,11 @@ static void test_coded_audio(void)
           "v25 audio: noise frame never regresses");
     entries[2].payload_len = plen;
     entries[2].coded = (uint8_t)coded;
-    CHECK(zvx_write_index_ex(f, entries, 3, NULL, 0, 31) == 0,
+    CHECK(zvx_write_index_ex(f, entries, 3, NULL, 0, 32) == 0,
           "v25 audio: packed index written");
     rewind(f);
     rc = zvx_read_header_ex(f, &vi2, &ai2, &has_audio, &version);
-    CHECK(rc == ZVX_OK && version == 31 && has_audio,
+    CHECK(rc == ZVX_OK && version == 32 && has_audio,
           "v25 audio: header reads back");
     zvx_container_state_init(&rs, version);
     for (i = 0; i < 3; i++) {
@@ -8164,7 +8164,7 @@ static void test_coded_audio(void)
             return;
         CHECK(zvx_write_header(f, &vi, &mai) == ZVX_OK,
               "v25 audio ql: header");
-        zvx_container_state_init(&ws, 31);
+        zvx_container_state_init(&ws, 32);
         rc = zvx_write_audio_frame(f, &ws, &mai, 0, ql_pcm,
                                    sizeof(ql_pcm), &coded, &plen);
         CHECK(rc == ZVX_OK && plen <= sizeof(ql_pcm),
@@ -8172,7 +8172,7 @@ static void test_coded_audio(void)
         rewind(f);
         rc = zvx_read_header_ex(f, &vi2, &ai2, &has_audio,
                                 &version);
-        CHECK(rc == ZVX_OK && version == 31,
+        CHECK(rc == ZVX_OK && version == 32,
               "v25 audio ql: header back");
         zvx_container_state_init(&rs, version);
         rc = zvx_read_frame_ex(f, &rs, &type, &frame_no,
@@ -8633,12 +8633,12 @@ static void test_v26_audio(void)
     ai.sample_rate = 44100; ai.channels = 2;
     ai.bits_per_sample = 16;
 
-    /* Version selection: audio -> 31 (every video type),
-     * video-only -> 30/3. */
-    CHECK(zvx_container_version_for_stream(&vi, &ai) == 31,
-          "v31: version_for_stream RGB+audio");
-    CHECK(zvx_container_version_for_stream(&vi, NULL) == 30,
-          "v31: version_for_stream RGB only");
+    /* Version selection: 8-bit RGB -> 32 (with or without
+     * audio), HDR/alpha -> 31 with audio, 3 video-only. */
+    CHECK(zvx_container_version_for_stream(&vi, &ai) == 32,
+          "v32: version_for_stream RGB+audio");
+    CHECK(zvx_container_version_for_stream(&vi, NULL) == 32,
+          "v32: version_for_stream RGB only");
     vi.bit_depth = 10;
     CHECK(zvx_container_version_for_stream(&vi, &ai) == 31,
           "v31: version_for_stream HDR+audio");
@@ -8657,8 +8657,8 @@ static void test_v26_audio(void)
         FILE *f = tmpfile();
         CHECK(f != NULL &&
                   zvx_write_header_ex(f, &vi, &ai, 24) != ZVX_OK &&
-                  zvx_write_header_ex(f, &vi, &ai, 32) != ZVX_OK,
-              "v31: write_header_ex rejects other versions");
+                  zvx_write_header_ex(f, &vi, &ai, 33) != ZVX_OK,
+              "v32: write_header_ex rejects other versions");
         if (f != NULL)
             fclose(f);
     }
@@ -9250,8 +9250,10 @@ static void test_codec24_sign_adaptive(void)
     in.planes[0] = r; in.planes[1] = g; in.planes[2] = b;
     in.stride[0] = in.stride[1] = in.stride[2] = w;
     setenv("ZVX_SIGN_AD", "force", 1);
+    setenv("ZVX_FLAG_AD", "0", 1);
     rc = zvx_encode_frame(enc, &in, coded, max_coded, &out_len);
     unsetenv("ZVX_SIGN_AD");
+    unsetenv("ZVX_FLAG_AD");
     CHECK(rc == ZVX_OK && out_len > 4, "v30 sign-adaptive encode");
     /* flag: new mode + scheme field + ext; ext tail-quant
      * bits = 3 (ext3 marker); ext3 bit 0 set. */
@@ -9291,6 +9293,138 @@ static void test_codec24_sign_adaptive(void)
     CHECK(rc != ZVX_OK, "v30 truncated sign-adaptive rejected");
     zvx_decoder_destroy(dec);
     (void)i;
+    free(r); free(g); free(b); free(dr); free(dg); free(db);
+    free(coded); free(mut);
+    zvx_encoder_destroy(enc);
+}
+
+
+/* Container v32 / codec25 adaptive flag stream: force the
+ * adaptive flag stream (ZVX_FLAG_AD=force, sign disabled)
+ * on a textured 320x240 frame, check the ext3 signalling
+ * (bit 3 set, bit 0 clear), bit-exact v32 decode,
+ * rejection by the v30 (codec24) decoder, and corrupt
+ * ext3 / truncated payload rejection. Then force both
+ * adaptive streams and check bits 0+3 together. */
+static void test_codec25_flag_adaptive(void)
+{
+    const uint32_t w = 320, h = 240;
+    size_t n = (size_t)w * h;
+    uint16_t *r = (uint16_t *)malloc(n * 2);
+    uint16_t *g = (uint16_t *)malloc(n * 2);
+    uint16_t *b = (uint16_t *)malloc(n * 2);
+    uint16_t *dr = (uint16_t *)malloc(n * 2);
+    uint16_t *dg = (uint16_t *)malloc(n * 2);
+    uint16_t *db = (uint16_t *)malloc(n * 2);
+    zvx_video_info vi;
+    zvx_encoder *enc;
+    zvx_decoder *dec;
+    uint8_t *coded, *mut;
+    size_t max_coded, out_len = 0;
+    uint32_t s = 99u, x, y;
+    zvx_frame in, out;
+    int rc;
+
+    if (r == NULL || g == NULL || b == NULL || dr == NULL ||
+        dg == NULL || db == NULL) {
+        CHECK(0, "v32 flag-adaptive setup");
+        return;
+    }
+    for (y = 0; y < h; y++)
+        for (x = 0; x < w; x++) {
+            size_t d = (size_t)y * w + x;
+            int base = (int)((x * 3 + y * 5) & 0xff);
+            s = s * 1664525u + 1013904223u;
+            r[d] = (uint16_t)((base + (int)(s >> 27)) & 0xff);
+            g[d] = (uint16_t)((base + 40 + (int)(s >> 24)) & 0xff);
+            b[d] = (uint16_t)((255 - base + (int)(s >> 21)) & 0xff);
+        }
+    memset(&vi, 0, sizeof(vi));
+    vi.width = w; vi.height = h; vi.fps_num = 30; vi.fps_den = 1;
+    vi.color = ZVX_COLOR_RGB; vi.bit_depth = 8;
+    vi.transfer = ZVX_TRANSFER_SDR;
+    enc = zvx_encoder_create(&vi, NULL);
+    max_coded = zvx_encode_frame_max_size(&vi);
+    coded = (uint8_t *)malloc(max_coded);
+    mut = (uint8_t *)malloc(max_coded);
+    if (enc == NULL || coded == NULL || mut == NULL) {
+        CHECK(0, "v32 flag-adaptive setup");
+        return;
+    }
+    memset(&in, 0, sizeof(in));
+    in.width = w; in.height = h;
+    in.planes[0] = r; in.planes[1] = g; in.planes[2] = b;
+    in.stride[0] = in.stride[1] = in.stride[2] = w;
+    memset(&out, 0, sizeof(out));
+    out.width = w; out.height = h;
+    out.planes[0] = dr; out.planes[1] = dg; out.planes[2] = db;
+    out.stride[0] = out.stride[1] = out.stride[2] = w;
+    setenv("ZVX_FLAG_AD", "force", 1);
+    setenv("ZVX_SIGN_AD", "0", 1);
+    rc = zvx_encode_frame(enc, &in, coded, max_coded, &out_len);
+    unsetenv("ZVX_FLAG_AD");
+    unsetenv("ZVX_SIGN_AD");
+    CHECK(rc == ZVX_OK && out_len > 4, "v32 flag-adaptive encode");
+    /* flag: new mode + scheme field + ext; ext tail-quant
+     * bits = 3 (ext3 marker); ext3 bit 3 set, bit 0 clear. */
+    CHECK((coded[0] & 0x8cu) == 0x8cu && (coded[3] & 0x03u) == 3u &&
+              (coded[4] & 0x09u) == 0x08u,
+          "v32 flag-adaptive ext3 signalling");
+    dec = zvx_decoder_create();
+    zvx_decoder_set_container_version(dec, 32);
+    rc = zvx_decode_frame(dec, coded, out_len, &out);
+    CHECK(rc == ZVX_OK &&
+              memcmp(r, dr, n * 2) == 0 &&
+              memcmp(g, dg, n * 2) == 0 &&
+              memcmp(b, db, n * 2) == 0,
+          "v32 flag-adaptive decode bit-exact");
+    zvx_decoder_destroy(dec);
+    /* The v30 decoder (codec24) must reject ext3 bit 3. */
+    dec = zvx_decoder_create();
+    zvx_decoder_set_container_version(dec, 30);
+    rc = zvx_decode_frame(dec, coded, out_len, &out);
+    CHECK(rc != ZVX_OK, "v32 flag-adaptive rejected as v30");
+    zvx_decoder_destroy(dec);
+    dec = zvx_decoder_create();
+    zvx_decoder_set_container_version(dec, 32);
+    memcpy(mut, coded, out_len);
+    mut[4] |= 0x80u; /* ext3 reserved bit */
+    rc = zvx_decode_frame(dec, mut, out_len, &out);
+    CHECK(rc != ZVX_OK, "v32 corrupt ext3 rejected");
+    memcpy(mut, coded, out_len);
+    mut[4] &= (uint8_t)~0x08u; /* ext3 flag bit clear */
+    rc = zvx_decode_frame(dec, mut, out_len, &out);
+    CHECK(rc != ZVX_OK, "v32 ext3 without adaptive bit rejected");
+    rc = zvx_decode_frame(dec, coded, out_len / 2, &out);
+    CHECK(rc != ZVX_OK, "v32 truncated flag-adaptive rejected");
+    zvx_decoder_destroy(dec);
+    /* Both adaptive streams forced: ext3 bits 0+3.
+     * Fresh encoder so the frame is a keyframe (the
+     * decoder below has no reference). */
+    zvx_encoder_destroy(enc);
+    enc = zvx_encoder_create(&vi, NULL);
+    setenv("ZVX_FLAG_AD", "force", 1);
+    setenv("ZVX_SIGN_AD", "force", 1);
+    rc = zvx_encode_frame(enc, &in, coded, max_coded, &out_len);
+    unsetenv("ZVX_FLAG_AD");
+    unsetenv("ZVX_SIGN_AD");
+    CHECK(rc == ZVX_OK && out_len > 4 &&
+              (coded[4] & 0x09u) == 0x09u,
+          "v32 flag+sign ext3 signalling");
+    dec = zvx_decoder_create();
+    zvx_decoder_set_container_version(dec, 32);
+    rc = zvx_decode_frame(dec, coded, out_len, &out);
+    CHECK(rc == ZVX_OK &&
+              memcmp(r, dr, n * 2) == 0 &&
+              memcmp(g, dg, n * 2) == 0 &&
+              memcmp(b, db, n * 2) == 0,
+          "v32 flag+sign decode bit-exact");
+    zvx_decoder_destroy(dec);
+    dec = zvx_decoder_create();
+    zvx_decoder_set_container_version(dec, 30);
+    rc = zvx_decode_frame(dec, coded, out_len, &out);
+    CHECK(rc != ZVX_OK, "v32 flag+sign rejected as v30");
+    zvx_decoder_destroy(dec);
     free(r); free(g); free(b); free(dr); free(dg); free(db);
     free(coded); free(mut);
     zvx_encoder_destroy(enc);
@@ -9520,7 +9654,7 @@ static void test_container_v31(void)
     zvx_audio_info ai;
     int i;
 
-    plen31 = v31_roundtrip("RGB+audio", 8, 0, 0, 31);
+    plen31 = v31_roundtrip("RGB+audio", 8, 0, 0, 32);
     v31_roundtrip("HDR10+audio", 10, 0, 0, 31);
     v31_roundtrip("alpha+audio", 8, 1, 0, 31);
     v31_roundtrip("HDR12+alpha+audio", 12, 1, 0, 31);
@@ -9591,8 +9725,9 @@ static void test_container_v31(void)
         f = tmpfile();
         CHECK(f != NULL &&
                   zvx_write_header_ex(f, &vi, &ai, 30) != ZVX_OK &&
+                  zvx_write_header_ex(f, &vi, &ai, 32) != ZVX_OK &&
                   zvx_write_header_ex(f, &vi, &ai, 25) != ZVX_OK,
-              "v31: v30/v25 still reject HDR");
+              "v32: v30/v32/v25 still reject HDR");
         if (f != NULL)
             fclose(f);
     }
@@ -9787,6 +9922,7 @@ int main(void)
     test_codec22_frames();
     test_codec23_frames();
     test_codec24_sign_adaptive();
+    test_codec25_flag_adaptive();
     test_container_v31();
     test_v20_backward_compat();
     test_correlated_noise();

@@ -11,7 +11,7 @@ extern "C" {
 #endif
 
 #define ZVX_VERSION_MAJOR 0
-#define ZVX_VERSION_MINOR 57
+#define ZVX_VERSION_MINOR 58
 #define ZVX_VERSION_PATCH 0
 
 /* Magic bytes at the start of every .zvx file: "ZVX1" */
@@ -31,7 +31,7 @@ extern "C" {
  * v30/v29. Video-only streams stay v30 (8-bit RGB) / v3
  * (HDR/alpha), byte-identical to v0.55. Older containers
  * (v1-v30) still decode bit-exact. */
-#define ZVX_CONTAINER_VERSION 31
+#define ZVX_CONTAINER_VERSION 32
 
 /* Error codes (0 = ok, negative = error). */
 #define ZVX_OK 0
@@ -89,10 +89,23 @@ typedef struct {
 typedef struct zvx_encoder zvx_encoder;
 typedef struct zvx_decoder zvx_decoder;
 
-/* Library version as "0.57.0". */
+/* Library version as "0.58.0". */
 const char *zvx_version_string(void);
 
-/* --- Encoder (v0.57: speed recovery only, bitstream
+/* --- Encoder (v0.58: container v32 for 8-bit RGB --
+ * adaptive-arithmetic flag stream exact-chosen jointly
+ * with the adaptive sign stream per new-mode frame
+ * (neither/sign/flag/both, shared signalling and
+ * tile-length prefix deltas charged, so no frame
+ * regresses); footage -0.061%, texture -0.056%,
+ * pan/ball/noise/demo unchanged; encode 1.029x/1.047x,
+ * decode 1.109x/1.044x (1-thread/default, interleaved
+ * A/B) disclosed. HDR/alpha stay v31 with audio / v3
+ * video-only; audio payload v6 as in v31. Audio
+ * validated vs FLAC on realistic generated material:
+ * levels 4/5 beat FLAC-12 by 1.6-3.2% on noisy 16-bit,
+ * 24-bit is the weak spot (speech24 +0.3% vs FLAC-12).
+ * v0.57: speed recovery only, bitstream
  * unchanged, byte-identical output to v0.56 at every
  * level -- video encode skips the fused rANS sign step
  * when a provable bound shows the adaptive sign stream
