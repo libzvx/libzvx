@@ -5231,6 +5231,15 @@ static ZVX_ALWAYS_INLINE uint32_t motion_search(const uint8_t *cur, const uint8_
  * band*3+ch (band from activity in both modes). The
  * auxbase bits 4/5 ((N<NW), (NW<W)) are no longer read
  * by the new mode. */
+/* v0.63 encode speed: tail-event list cursor (uni frames).
+ * When non-NULL, new_mode_emit appends one packed event per
+ * tail symbol instead of incrementing the two dense per-tile
+ * tail arrays; tile_phase_a2 arms it around tile_residuals
+ * (one tile job per thread at a time, same discipline as the
+ * enc_* feature rows) and pooling scatters the events into
+ * the pooled tail arrays. NULL keeps the dense path. */
+static _Thread_local uint32_t *enc_tail_ev;
+
 static ZVX_ALWAYS_INLINE void new_mode_emit(uint32_t sym, uint32_t ctx234,
                                  int auxbase, int ch, int inter,
                                  int prev_nz, int wzero, int nzero,
@@ -5475,20 +5484,33 @@ static ZVX_ALWAYS_INLINE void new_mode_emit(uint32_t sym, uint32_t ctx234,
                            2 +
                        (sym & 1u)]++;
             if (mag >= ZVX_MAG_CAP) {
-                nc[(uni ? NC_TAIL3_OFF : NC_TAIL3_OLD_OFF) +
-                   (size_t)((tailctx * 10 + grad * 5 + nmag5) *
+                int tctx3 = (tailctx * 10 + grad * 5 + nmag5) *
                                 5 +
-                            wmag5_from7(wmag7)) *
-                       ZVX_TAIL_SYMS +
-                   (mag - ZVX_MAG_CAP)]++;
-                nc[(uni ? NC_TAIL4_OFF : NC_TAIL4_OLD_OFF) +
-                   (size_t)(((tailctx * 10 + grad * 5 + nemag5) *
+                            wmag5_from7(wmag7);
+                int tctx4 = ((tailctx * 10 + grad * 5 + nemag5) *
                                  5 +
                              wmag5_from7(wmag7)) *
                                 2 +
-                            nwnz) *
-                       ZVX_TAIL_SYMS +
-                   (mag - ZVX_MAG_CAP)]++;
+                            nwnz;
+                if (uni && enc_tail_ev != NULL) {
+                    /* Packed tail event: sym (9 bits, mag-8
+                     * <= 502) | ctx3 (10 bits, < 600) << 9 |
+                     * ctx4 (11 bits, < 1200) << 19. Pooling
+                     * scatters these into the pooled tail3 /
+                     * tail4 arrays; the pooled counts are the
+                     * identical integer sums. */
+                    *enc_tail_ev++ =
+                        (mag - ZVX_MAG_CAP) |
+                        ((uint32_t)tctx3 << 9) |
+                        ((uint32_t)tctx4 << 19);
+                } else {
+                    nc[(uni ? NC_TAIL3_OFF : NC_TAIL3_OLD_OFF) +
+                       (size_t)tctx3 * ZVX_TAIL_SYMS +
+                       (mag - ZVX_MAG_CAP)]++;
+                    nc[(uni ? NC_TAIL4_OFF : NC_TAIL4_OLD_OFF) +
+                       (size_t)tctx4 * ZVX_TAIL_SYMS +
+                       (mag - ZVX_MAG_CAP)]++;
+                }
             }
         }
     }
@@ -7715,6 +7737,9 @@ typedef struct {
     size_t nz, tailn;       /* nonzero / escape counts (qent) */
     uint32_t *counts;       /* 234-context counts slot */
     uint32_t *newcounts;    /* new-mode counts slot (NC_*) */
+    uint32_t *tail_ev;      /* v0.63 tail-event list slot
+                               (uni frames; NULL = dense) */
+    size_t tail_ev_n;       /* events recorded in phase A2 */
     uint32_t *counts60;     /* small-tile 60-context slot */
     uint32_t *tmp;          /* phase B packed staging slot */
     uint8_t *scratch;
@@ -8005,6 +8030,31 @@ static void tile_phase_a1(void *arg)
  * policy decision already aggregated the frame). The
  * winner's packed symbols (234 contexts) and 234-context
  * histogram are kept for pooling. */
+/* Zero the new-mode histogram slot. With the tail-event list
+ * armed (uni frame, buffer present) the two dense tail arrays
+ * (3.5 MiB of the 6.1 MiB NC block) are never written per
+ * tile, so only the three segments around them are memset;
+ * pooling scatters the events into the pooled tail arrays. */
+static void memset_newcounts(tile_enc_job *job)
+{
+    if (job->uni && job->tail_ev != NULL) {
+        uint32_t *nc = job->newcounts;
+        memset(nc, 0, (size_t)NC_TAIL3_OFF * sizeof(uint32_t));
+        memset(nc + NC_TAIL3_OFF + 600 * ZVX_TAIL_SYMS, 0,
+               (size_t)(NC_TAIL4_OFF -
+                        (NC_TAIL3_OFF + 600 * ZVX_TAIL_SYMS)) *
+                   sizeof(uint32_t));
+        memset(nc + NC_TAIL4_OFF + 1200 * ZVX_TAIL_SYMS, 0,
+               (size_t)(NC_TOTAL -
+                        (NC_TAIL4_OFF + 1200 * ZVX_TAIL_SYMS)) *
+                   sizeof(uint32_t));
+    } else {
+        memset(job->newcounts, 0,
+               (size_t)(job->uni ? NC_TOTAL : NC_TOTAL_OLD) *
+                   sizeof(uint32_t));
+    }
+}
+
 static void tile_phase_a2(void *arg)
 {
     tile_enc_job *job = (tile_enc_job *)arg;
@@ -8043,10 +8093,7 @@ static void tile_phase_a2(void *arg)
             memset(job->counts, 0,
                    (size_t)ZVX_NCTX234 * 1024 * sizeof(uint32_t));
         if (job->hist & 2)
-            memset(job->newcounts, 0,
-                   (size_t)(job->uni ? NC_TOTAL
-                                      : NC_TOTAL_OLD) *
-                       sizeof(uint32_t));
+            memset_newcounts(job);
     }
     for (k = 0; k < ncand; k++) {
         int dom = top[k];
@@ -8054,6 +8101,10 @@ static void tile_phase_a2(void *arg)
             transform_tile_dom(job->rgb, job->w, job->tx0,
                                job->ty0, job->tw, job->th, dom,
                                tcur);
+        enc_tail_ev = ncand == 1 && (job->hist & 2) &&
+                              job->uni
+                          ? job->tail_ev
+                          : NULL;
         tile_residuals(job->rgb, job->ref,
                        dom != DOM_RGB ? tcur : NULL, dom,
                        job->modes, job->mvs, job->w, job->h,
@@ -8065,6 +8116,13 @@ static void tile_phase_a2(void *arg)
                        ncand == 1 ? job->feat : NULL,
                        tile_mode, ncand == 1 ? job->hist : 0,
                        job->edge_variant, job->uni, job->b01);
+        if (ncand == 1) {
+            job->tail_ev_n = enc_tail_ev != NULL
+                                 ? (size_t)(enc_tail_ev -
+                                            job->tail_ev)
+                                 : 0;
+            enc_tail_ev = NULL;
+        }
         if (ncand == 2) {
             /* Histogram straight into the 60 contexts (through
              * the map) for the exact cost: the 60 table is a
@@ -8106,10 +8164,10 @@ static void tile_phase_a2(void *arg)
             memset(job->counts, 0,
                    (size_t)ZVX_NCTX234 * 1024 * sizeof(uint32_t));
         if (job->hist & 2)
-            memset(job->newcounts, 0,
-                   (size_t)(job->uni ? NC_TOTAL
-                                      : NC_TOTAL_OLD) *
-                       sizeof(uint32_t));
+            memset_newcounts(job);
+        enc_tail_ev = (job->hist & 2) && job->uni
+                          ? job->tail_ev
+                          : NULL;
         tile_residuals(job->rgb, job->ref,
                        dom != DOM_RGB ? tcur : NULL, dom,
                        job->modes, job->mvs, job->w, job->h,
@@ -8117,6 +8175,11 @@ static void tile_phase_a2(void *arg)
                        job->packed, job->counts, job->aux,
                        job->newcounts, job->feat, tile_mode,
                        job->hist, job->edge_variant, job->uni, job->b01);
+        job->tail_ev_n = enc_tail_ev != NULL
+                             ? (size_t)(enc_tail_ev -
+                                        job->tail_ev)
+                             : 0;
+        enc_tail_ev = NULL;
     }
     job->failed = 0;
 }
@@ -8751,7 +8814,39 @@ static void tile_qent(void *arg)
                                                  0x1fffu];
                                 }
             }
-            if (job->win_scheme[3] >= 4) {
+            if (job->uni && job->tail_ev != NULL) {
+                /* Tail qent from the event list (v0.63): the
+                 * same integer sum the dense scans below
+                 * regroup, one term per tail symbol. Context
+                 * derivations mirror derive_all_schemes:
+                 * scheme 5 = ctx4, 4 = ctx4 >> 1, 3 = ctx3,
+                 * 2 = ctx3 / 5, 1 = (ctx3 / 5) - (ctx3 / 5)
+                 * % 5 + ctx3 % 5, 0 = ctx3 / 50. */
+                const uint32_t *pfc0 =
+                    pf + PFC_TAIL_OFF;
+                size_t ei;
+                int ws = job->win_scheme[3];
+                tailn += job->tail_ev_n;
+                for (ei = 0; ei < job->tail_ev_n; ei++) {
+                    uint32_t ev = job->tail_ev[ei];
+                    int sym = (int)(ev & 0x1ffu);
+                    int ctx;
+                    if (ws >= 4) {
+                        int ctx4 = (int)(ev >> 19);
+                        ctx = ws == 5 ? ctx4 : ctx4 >> 1;
+                    } else {
+                        int ctx3 = (int)((ev >> 9) & 0x3ffu);
+                        int t = ctx3 / 5;
+                        ctx = ws == 3 ? ctx3
+                              : ws == 2 ? t
+                              : ws == 1 ? t - t % 5 + ctx3 % 5
+                                        : ctx3 / 50;
+                    }
+                    qn += job->bits[pfc0[(size_t)ctx * 512 +
+                                         sym] &
+                                    0x1fffu];
+                }
+            } else if (job->win_scheme[3] >= 4) {
                 /* Tail 5 is the tail45 union in place;
                  * tail 4 sums its nwnz bit (v0.43). */
                 for (u = 0; u < 1200; u++) {
@@ -15844,7 +15939,8 @@ static void *scratch_get(scratch_buf *b, size_t need)
 typedef struct {
     int busy;
     scratch_buf tframe, modes, mvs, jobs, scratch, packed,
-        aux, feat, tmp, counts, newcounts, counts60_tile;
+        aux, feat, tmp, counts, newcounts, counts60_tile,
+        tail_ev;
     scratch_buf counts60[ZVX_NDOM];
     scratch_buf pool[ZVX_NDOM], freq[ZVX_NDOM],
         freq60[ZVX_NDOM], pfc[ZVX_NDOM];
@@ -15888,6 +15984,7 @@ static void enc_arena_free(enc_arena *a)
     free(a->counts.p);
     free(a->newcounts.p);
     free(a->counts60_tile.p);
+    free(a->tail_ev.p);
     for (dom = 0; dom < ZVX_NDOM; dom++)
         free(a->counts60[dom].p);
     for (dom = 0; dom < ZVX_NDOM; dom++) {
@@ -16236,6 +16333,60 @@ static void pool_chunk(void *arg)
     }
 }
 
+/* v0.63 tail-event scatter chunk: increments the pooled
+ * tail3 rows [c3lo, c3hi) and tail4 rows [c4lo, c4hi) from
+ * every tile event of one transform. Chunks partition the
+ * context ranges, so no two chunks write the same counter;
+ * the pooled counts are the identical integer sums the dense
+ * per-tile histogram + pool add produced. */
+typedef struct {
+    tile_enc_job *jobs;
+    size_t ntiles;
+    int dom;
+    uint32_t *pool;
+    int c3lo, c3hi, c4lo, c4hi;
+} tail_scatter_job;
+
+static void tail_scatter(void *arg)
+{
+    tail_scatter_job *sj = (tail_scatter_job *)arg;
+    uint32_t *t3 = sj->pool + NC_TAIL3_OFF;
+    uint32_t *t4 = sj->pool + NC_TAIL4_OFF;
+    size_t t, i;
+    for (t = 0; t < sj->ntiles; t++) {
+        const uint32_t *ev;
+        size_t n;
+        if (sj->jobs[t].dom != sj->dom)
+            continue;
+        ev = sj->jobs[t].tail_ev;
+        n = sj->jobs[t].tail_ev_n;
+        for (i = 0; i < n; i++) {
+            uint32_t e = ev[i];
+            int ctx3 = (int)((e >> 9) & 0x3ffu);
+            int ctx4 = (int)(e >> 19);
+            int sym = (int)(e & 0x1ffu);
+            if (i + 16 < n) {
+                uint32_t e2 = ev[i + 16];
+                __builtin_prefetch(
+                    t3 + (size_t)((e2 >> 9) & 0x3ffu) *
+                             ZVX_TAIL_SYMS +
+                         (e2 & 0x1ffu),
+                    1, 0);
+                __builtin_prefetch(
+                    t4 + (size_t)(e2 >> 19) * ZVX_TAIL_SYMS +
+                         (e2 & 0x1ffu),
+                    1, 0);
+            }
+            if ((unsigned)(ctx3 - sj->c3lo) <
+                (unsigned)(sj->c3hi - sj->c3lo))
+                t3[(size_t)ctx3 * ZVX_TAIL_SYMS + sym]++;
+            if ((unsigned)(ctx4 - sj->c4lo) <
+                (unsigned)(sj->c4hi - sj->c4lo))
+                t4[(size_t)ctx4 * ZVX_TAIL_SYMS + sym]++;
+        }
+    }
+}
+
 size_t zvx_codec23_encode_frame_hint(const uint8_t *rgb,
                                      const uint8_t *ref,
                                      int keyframe, uint32_t w,
@@ -16449,6 +16600,7 @@ size_t zvx_codec23_encode_frame_hint(const uint8_t *rgb,
     {
         uint8_t *scratch;
         uint32_t *packed_all, *aux_all, *tmp_all, *counts_all;
+        uint32_t *tail_ev_all = NULL;
         uint16_t *feat_all;
         uint32_t *newcounts_all, *counts60_all;
         size_t off = 0, poff = 0;
@@ -16472,6 +16624,14 @@ size_t zvx_codec23_encode_frame_hint(const uint8_t *rgb,
         newcounts_all = (uint32_t *)scratch_get(
             &arena->newcounts,
             ntiles * (size_t)NC_TOTAL * sizeof(uint32_t));
+        /* v0.63 tail-event lists (uni frames only): one u32
+         * per symbol worst case, sliced like packed. A failed
+         * allocation leaves tail_ev NULL and the dense tail
+         * histogram path runs unchanged. */
+        if ((size_t)w * h >= 262144)
+            tail_ev_all = (uint32_t *)scratch_get(
+                &arena->tail_ev,
+                (size_t)w * h * 3 * sizeof(uint32_t));
         /* The small-tile costing slot is only needed when
          * some tile is <= 8192 pixels (the corner tile has
          * both minimum dimensions). */
@@ -16520,6 +16680,9 @@ size_t zvx_codec23_encode_frame_hint(const uint8_t *rgb,
                 jobs[t].bits = cost_bits;
                 jobs[t].ctxmap = ctxmap234;
                 jobs[t].packed = packed_all + poff;
+                jobs[t].tail_ev = tail_ev_all != NULL
+                                      ? tail_ev_all + poff
+                                      : NULL;
                 jobs[t].aux = aux_all + poff;
                 jobs[t].feat = feat_all + poff;
                 jobs[t].tmp = tmp_all + poff;
@@ -16621,7 +16784,7 @@ size_t zvx_codec23_encode_frame_hint(const uint8_t *rgb,
         }
     }
     {
-        pool_chunk_job pch[ZVX_NDOM * 16];
+        pool_chunk_job pch[ZVX_NDOM * 40];
         int npch = 0;
         for (dom = 0; dom < ZVX_NDOM; dom++) {
             int which;
@@ -16656,22 +16819,82 @@ size_t zvx_codec23_encode_frame_hint(const uint8_t *rgb,
                     chunk = (total + (size_t)nch - 1) /
                             (size_t)nch;
                 }
-                for (begin = 0; begin < total; begin += chunk) {
-                    pch[npch].jobs = jobs;
-                    pch[npch].ntiles = ntiles;
-                    pch[npch].dom = dom;
-                    pch[npch].which = which;
-                    pch[npch].dst = dst;
-                    pch[npch].begin = begin;
-                    pch[npch].end = begin + chunk < total
-                                        ? begin + chunk
-                                        : total;
-                    npch++;
+                /* v0.63: with tail events armed the per-tile
+                 * dense tail arrays hold no counts; pool only
+                 * the three segments around them and scatter
+                 * the events below. */
+                {
+                    int seg;
+                    size_t segs[3][2];
+                    int nseg = 1;
+                    segs[0][0] = 0;
+                    segs[0][1] = total;
+                    if (which == 1 && jobs[0].uni &&
+                        jobs[0].tail_ev != NULL) {
+                        nseg = 3;
+                        segs[0][1] = NC_TAIL3_OFF;
+                        segs[1][0] =
+                            NC_TAIL3_OFF + 600 * ZVX_TAIL_SYMS;
+                        segs[1][1] = NC_TAIL4_OFF;
+                        segs[2][0] =
+                            NC_TAIL4_OFF + 1200 * ZVX_TAIL_SYMS;
+                        segs[2][1] = NC_TOTAL;
+                    }
+                    for (seg = 0; seg < nseg; seg++)
+                        for (begin = segs[seg][0];
+                             begin < segs[seg][1];
+                             begin += chunk) {
+                            pch[npch].jobs = jobs;
+                            pch[npch].ntiles = ntiles;
+                            pch[npch].dom = dom;
+                            pch[npch].which = which;
+                            pch[npch].dst = dst;
+                            pch[npch].begin = begin;
+                            pch[npch].end =
+                                begin + chunk < segs[seg][1]
+                                    ? begin + chunk
+                                    : segs[seg][1];
+                            npch++;
+                        }
                 }
             }
         }
         parallel_jobs(pch, sizeof(pool_chunk_job), (size_t)npch,
                       pool_chunk);
+        /* v0.63 tail-event scatter into the pooled dense tail
+         * arrays (want != 0: the full new histogram ran; the
+         * sampled-new check path histograms the pool directly
+         * and never arms events). */
+        if (want != 0 && jobs[0].uni &&
+            jobs[0].tail_ev != NULL) {
+            tail_scatter_job sj[ZVX_NDOM * 8];
+            int nsj = 0;
+            int nch = thread_count() > 1 ? 8 : 1;
+            int ci;
+            for (dom = 0; dom < ZVX_NDOM; dom++) {
+                if (!present[dom])
+                    continue;
+                memset(pool_new[dom] + NC_TAIL3_OFF, 0,
+                       (size_t)600 * ZVX_TAIL_SYMS *
+                           sizeof(uint32_t));
+                memset(pool_new[dom] + NC_TAIL4_OFF, 0,
+                       (size_t)1200 * ZVX_TAIL_SYMS *
+                           sizeof(uint32_t));
+                for (ci = 0; ci < nch; ci++) {
+                    sj[nsj].jobs = jobs;
+                    sj[nsj].ntiles = ntiles;
+                    sj[nsj].dom = dom;
+                    sj[nsj].pool = pool_new[dom];
+                    sj[nsj].c3lo = ci * 600 / nch;
+                    sj[nsj].c3hi = (ci + 1) * 600 / nch;
+                    sj[nsj].c4lo = ci * 1200 / nch;
+                    sj[nsj].c4hi = (ci + 1) * 1200 / nch;
+                    nsj++;
+                }
+            }
+            parallel_jobs(sj, sizeof(tail_scatter_job),
+                          (size_t)nsj, tail_scatter);
+        }
     }
     if (check && want == 1) {
         for (dom = 0; dom < ZVX_NDOM; dom++)
