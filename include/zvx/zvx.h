@@ -11,7 +11,7 @@ extern "C" {
 #endif
 
 #define ZVX_VERSION_MAJOR 0
-#define ZVX_VERSION_MINOR 63
+#define ZVX_VERSION_MINOR 64
 #define ZVX_VERSION_PATCH 0
 
 /* Magic bytes at the start of every .zvx file: "ZVX1" */
@@ -90,10 +90,17 @@ typedef struct {
 typedef struct zvx_encoder zvx_encoder;
 typedef struct zvx_decoder zvx_decoder;
 
-/* Library version as "0.63.0". */
+/* Library version as "0.64.0". */
 const char *zvx_version_string(void);
 
-/* --- Encoder (v0.63: container v35 for streams with
+/* --- Encoder (v0.64: speed recovery only, bitstream
+ * unchanged, every output byte-identical to v0.63 --
+ * adaptive audio decode ~2-6% faster (per-mode noinline
+ * residual loops, 64-bit renormalisation window, exact
+ * AVX2/FMA LPC prediction); encode unchanged. Video
+ * present-row tracking was measured and rejected
+ * (footage encode 1.019-1.030x), so video is unchanged.
+ * v0.63: container v35 for streams with
  * audio -- coded audio payload v9 (entropy mode 8:
  * mode 4 contexts on wasted-bits-shifted samples)
  * exact-chosen at encode level 8, so no audio frame

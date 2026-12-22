@@ -11,7 +11,7 @@ decodes faster.
 
 | | |
 |---|---|
-| **Version** | v0.63 (container v35 with audio; v32/v3 video-only) |
+| **Version** | v0.64 (container v35 with audio; v32/v3 video-only) |
 | **Extension / magic** | `.zvx` / `ZVX1` |
 | **Implementation** | C11, no dependencies |
 | **License** | MIT |
@@ -255,6 +255,33 @@ ERR_BUFFER. Intra residuals are now wrapped modulo the
 alphabet size and unwrapped on decode (a no-op for every
 previously valid pixel, so bench output is unchanged);
 a correlated-noise regression test covers it.
+v0.64 is speed recovery only, bitstream unchanged
+(containers v35/v32/v3, every output byte-identical to
+v0.63, bench sizes unchanged: footage 24,831,859 bytes,
+29.94% of raw, 0.85x FFV1). Audio: adaptive-mode decode
+(modes 2/3/4/5/7/8 frames) is ~2-6% faster -- the
+residual loop is extracted into per-mode noinline
+functions with decoder state in locals, renormalisation
+shifts a single 64-bit window, and LPC prediction in
+the decode loop uses an exact AVX2/FMA form (products
+and partial sums are integers below 2^45, so the double
+arithmetic is exact; scalar fallback off AVX2).
+Interleaved A/B paired medians vs v0.63: music16
+level 4 decode 0.944x, music wasted24 level 8 0.966x,
+speech wasted24 level 8 mono 0.982x, music wasted24
+level 7 0.943x; encode code unchanged (measured
+1.002-1.025x, code-layout/noise on a shared VM,
+disclosed). The planned mode-4 parent-lookup
+tabulation turned out to already exist in v0.63;
+profiling showed scalar LPC prediction plus the
+inlined serial bit loop were the real cost. Video:
+sign-mega/mag-union present-row tracking was
+implemented two ways (emit-time recording and
+scan-derived lists) and measured slower both times
+(footage encode 1.030x / 1.019x single-thread paired
+medians -- scattered present-row work loses to dense
+passes over L3-resident arrays), so it was rejected
+and video code is unchanged.
 v0.63 adds container v35 for streams with audio (every
 video type; video-only files stay v32 8-bit RGB / v3
 HDR/alpha, byte-identical to v0.58; v1-v34 files still
@@ -277,8 +304,7 @@ Trade-offs disclosed: level-8 encode +9-19% vs level 7
 on wasted material (+23% low-waste where mode 8 never
 wins; the v0.62 ideal-length costing covers mode 8, so
 it is a costing pass, not a full extra trial), decode
-mixed (music +22%, mono speech +58% on a small base --
-mode 4 parent mixing is not tabulated like mode 5's;
+mixed (music +22%, mono speech +58% on a small base;
 electronic -8%, piano -4%). Video: tail-event deferral
 in the new-mode histogram (tail symbols append packed
 events instead of two dense random-access increments;
@@ -1019,9 +1045,13 @@ ideas that were measured and rejected, is in [SPEC.md](SPEC.md).
 
 ZVX is developed in small, measured, incremental releases
 (v0.2, v0.3, …), each one benchmarked against FFV1 and lossless
-x264rgb before it ships. Current state: **v0.63** — smaller than
+x264rgb before it ships. Current state: **v0.64** — smaller than
 FFV1 on real footage (0.85×), still slower; closing the speed
-gap is the active work. (v0.63, container v35 with
+gap is the active work. (v0.64 is byte-identical speed
+recovery: adaptive audio decode 0.943-0.982x v0.63 by
+per-mode residual loops + exact AVX2/FMA LPC prediction,
+sizes unchanged; video present-row tracking measured
+slower and rejected. v0.63, container v35 with
 audio, adds mode-4-context wasted-bits audio payload
 v9: 16-in-24-bit material -0.29% aggregate vs v0.62,
 beating FLAC-12 on the wasted suite, encode +9-19%
