@@ -11,7 +11,7 @@ decodes faster.
 
 | | |
 |---|---|
-| **Version** | v0.60 (container v33 with audio; v32/v3 video-only) |
+| **Version** | v0.61 (container v34 with audio; v32/v3 video-only) |
 | **Extension / magic** | `.zvx` / `ZVX1` |
 | **Implementation** | C11, no dependencies |
 | **License** | MIT |
@@ -255,6 +255,45 @@ ERR_BUFFER. Intra residuals are now wrapped modulo the
 alphabet size and unwrapped on decode (a no-op for every
 previously valid pixel, so bench output is unchanged);
 a correlated-noise regression test covers it.
+v0.61 adds container v34 for streams with audio (every
+video type; video-only files stay v32 8-bit RGB / v3
+HDR/alpha, byte-identical to v0.58; v1-v33 files still
+decode bit-exact): coded audio payload v8, entropy mode
+7 wasted-bits adaptive at encode level 7, exact-chosen
+per frame against payload v7 and older, so no audio
+frame regresses and levels 0-6 are byte-identical to
+v0.60. Mode 7 is the adaptive counterpart of mode 6's
+wasted-bits form: when a channel's samples are all
+multiples of 2^waste (upconverted material, e.g. 16-bit
+audio in a 24-bit container), a per-channel u8 waste
+prefix precedes a mode 5 adaptive substream coding
+x >> waste at depth - waste. Segmented Rice alone
+cannot match the adaptive coder's context modelling
+once the zero low bits are shifted out. On realistic
+generated 16-in-24-bit material (10 s, 44.1 kHz) vs
+level 6: piano -15.9%, ambient -2.3%, electronic
+-1.0%, music -0.4%, speech -0.1% (aggregate -2.51%),
+beating FLAC-12 by 2.7-26.3%; 8-in-16-bit piano
+-37.9%, music -28.9%. Material with no wasted channel
+in any coupling (the tested non-wasted realistic
+subset) is byte-identical to level 6; note a coupled
+side channel can have waste even when both source
+channels are odd, and mode 7 then still engages. Trade-off disclosed:
+level-7 encode 1.12-1.27x level 6 on wasted material,
+and +23-35% trial CPU on low-waste noisy material
+where mode 7 never wins (size never regresses).
+v0.61 also fixes a pre-existing decoder bug: v0.59/
+v0.60 segmented-Rice payloads with a transient exactly
+at a segment boundary could emit a Rice quotient above
+the decoder's cap, so the v0.60 decoder rejected its
+own level-6 output; the cap is raised (encoder
+unchanged, encode output byte-identical at every
+level) and such v33 files now decode. Video is
+unchanged: a byte-identical AVX2 binary-context
+costing variant was measured slower in situ (footage
+encode 1.023-1.025x) and rejected, so bench sizes are
+unchanged (footage 24,831,859 bytes, 29.94% of raw,
+0.85x FFV1).
 v0.60 is speed recovery only, bitstream unchanged
 (containers v33/v32/v3, every output byte-identical to
 v0.59, bench sizes unchanged: footage 24,831,859 bytes,
@@ -918,9 +957,15 @@ ideas that were measured and rejected, is in [SPEC.md](SPEC.md).
 
 ZVX is developed in small, measured, incremental releases
 (v0.2, v0.3, …), each one benchmarked against FFV1 and lossless
-x264rgb before it ships. Current state: **v0.60** — smaller than
+x264rgb before it ships. Current state: **v0.61** — smaller than
 FFV1 on real footage (0.85×), still slower; closing the speed
-gap is the active work. (v0.60 is byte-identical speed recovery: level-6 audio
+gap is the active work. (v0.61, container v34 with
+audio, adds wasted-bits adaptive audio payload v8:
+16-in-24-bit material -2.51% aggregate vs v0.60,
+beating FLAC-12 by 2.7-26.3%, encode 1.12-1.27x level 6
+on wasted material disclosed; also fixes decoding of
+v0.59/v0.60 segmented-Rice payloads with a transient at
+a segment boundary; video unchanged. v0.60 is byte-identical speed recovery: level-6 audio
 encode 0.885-0.976x v0.59, video skip-clone compile cost
 trimmed, sizes unchanged. v0.59, container v33 with
 audio, adds segmented-Rice audio payload v7 with

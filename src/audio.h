@@ -1,7 +1,7 @@
 /* audio.h - lossless coded audio payload (container
  * v25 payload v1, v26 payload v2, v27 payload v3,
  * v28 payload v4, v29 payload v5, v31 payload v6,
- * v33 payload v7).
+ * v33 payload v7, v34 payload v8).
  *
  * A coded audio frame payload replaces raw interleaved PCM
  * (16/24-bit little-endian, as in the audio descriptor) with:
@@ -35,10 +35,15 @@
  *     is bits 7+6 set, partition-order field 3, entropy
  *     field 3 (entropy mode 6 segmented Rice, below); a v6
  *     decoder rejects it because it requires partition-
- *     order field 0, 1 or 2 when bit 6 is set.
- *     Payloads v3/v4/v5/v6/v7 must only be written into a
- *     container version that postdates them; the caller
- *     gates them via the encode level.
+ *     order field 0, 1 or 2 when bit 6 is set. Payload
+ *     v8 (container v34) is bits 7+6 set, partition-order
+ *     field 0, entropy field 1 (entropy mode 7,
+ *     wasted-bits adaptive, below); a v7 decoder rejects
+ *     it because with bit 6 set at partition-order field
+ *     0 it requires entropy field 2 or 3.
+ *     Payloads v3/v4/v5/v6/v7/v8 must only be written
+ *     into a container version that postdates them; the
+ *     caller gates them via the encode level.
  *   uvarint nsamples (samples per channel, >= 1)
  *   one byte-aligned substream per channel:
  *     u8: bits 0..2 predictor type, bits 3..7 Rice parameter
@@ -191,6 +196,26 @@
  * exact Rice costing of that segment, exact-chosen per
  * channel substream against the other modes.
  *
+ * Entropy mode 7 (payload v8) is wasted-bits adaptive:
+ * each channel substream is a u8 waste (0 <= waste <
+ * depth; the encoder caps it at depth - 2) followed by a
+ * mode 5 adaptive substream coding x >> waste at depth -
+ * waste (waste 0 is a plain mode 5 substream). The
+ * encoder trials it at encode level 7 only when some
+ * channel of the coupling has waste >= 1, reusing the
+ * mode 5 candidate pool from the unshifted costing
+ * (LPC coefficients are scale-invariant; costing or
+ * generating candidates on the shifted stream was
+ * measured and rejected -- no size gain, more CPU),
+ * exact-chosen per frame against the
+ * level 6 result, so a level-7 frame never regresses
+ * against level 6. This is the adaptive counterpart of
+ * mode 6's wasted-bits form: on upconverted material
+ * (e.g. 16-bit audio in a 24-bit container) the adaptive
+ * coder otherwise pays for the zero low bits it cannot
+ * model, while segmented Rice cannot match the adaptive
+ * coder's context modelling once they are shifted out.
+ *
  * The encoder exact-costs every predictor (fixed 0..3, LPC
  * orders 4/8/12/16/24/32 at shifts 11/13/15, constant), the
  * Rice parameter(s), the partition order, the coupling mode
@@ -223,8 +248,11 @@
  * encode level 6 the segmented-Rice mode 6 is trialled
  * after mode 5 (4096- and 8192-sample segment variants,
  * per channel substream) and exact-chosen, so a level-6
- * frame never regresses against level 5. Levels 0-5
- * output is byte-identical to v0.58. */
+ * frame never regresses against level 5. At encode level
+ * 7 the wasted-bits adaptive mode 7 is trialled after
+ * mode 6 and exact-chosen, so a level-7 frame never
+ * regresses against level 6. Levels 0-6 output is
+ * byte-identical to v0.60. */
 #ifndef ZVX_AUDIO_H
 #define ZVX_AUDIO_H
 
@@ -248,8 +276,10 @@
  * level 3), 5 = payload v6 allowed (mode 5 contexts;
  * exact choice against level 4), 6 = payload v7 allowed
  * (mode 6 segmented Rice; exact choice against level
- * 5). Levels 0-5 output is byte-identical to v0.58. The
- * caller must pass the
+ * 5), 7 = payload v8 allowed (mode 7 wasted-bits
+ * adaptive; exact choice against level 6). Levels 0-6
+ * output is byte-identical to v0.60. The caller must
+ * pass the
  * level its container
  * version supports. */
 size_t zvx_audio_encode(const uint8_t *pcm, size_t pcm_len,

@@ -1,6 +1,6 @@
 # ZVX — Zero-loss Video eXtended
 
-## Specification v0.60 (DRAFT)
+## Specification v0.61 (DRAFT)
 
 - **Format name:** ZVX — *Zero-loss Video eXtended*
 - **File extension:** `.zvx`
@@ -8,6 +8,33 @@
 - **Magic bytes:** `ZVX1` (`0x5A 0x56 0x58 0x31`) at offset 0
 - **License:** MIT (see LICENSE)
 - **Status:** DRAFT — open questions marked with [?]. libzvx
+  0.61.0 adds container v34 (written only for streams
+  with audio, every video type; video-only files stay
+  v32 8-bit RGB / v3 HDR/alpha, byte-identical to
+  0.58.0; v1-v33 files still decode bit-exact): coded
+  audio payload v8 (entropy mode 7 wasted-bits
+  adaptive, section 5) exact-chosen per frame at
+  encode level 7 against payload v7/v6/v5/v4/v3/v2/v1
+  and PCM, so no audio frame regresses; levels 0-6
+  byte-identical to 0.60.0. Mode 7 codes x >> waste at
+  depth - waste with the mode 5 adaptive model when a
+  channel's samples are all multiples of 2^waste
+  (upconverted material). On realistic generated
+  16-in-24-bit material vs level 6: piano -15.9%,
+  ambient -2.3%, electronic -1.0%, music -0.4%, speech
+  -0.1% (aggregate -2.51%), beating FLAC-12 by
+  2.7-26.3%; material with no wasted channel in any
+  coupling byte-identical to level 6 (a coupled side
+  channel can have waste even when both source
+  channels are odd); level-7 encode 1.12-1.27x level 6 on wasted
+  material, disclosed. 0.61.0 also raises the segmented-
+  Rice decoder quotient cap: v0.59/v0.60 payloads with a
+  transient exactly at a segment boundary could exceed
+  the old cap and were rejected by their own decoder;
+  encode output is unchanged. Video payloads unchanged
+  (v25 codec 8-bit RGB, v3 codec HDR/alpha); a
+  byte-identical AVX2 binary-context costing variant
+  measured slower in situ and was rejected.
   0.60.0 is speed recovery only, bitstream unchanged
   (containers v33/v32/v3, every output byte-identical to
   0.59.0): level-6 audio encode 0.885-0.976x on the
@@ -561,7 +588,12 @@ streams stay v30/v3. Container v33 is the same framing for every video type,
 written only for streams with audio: the v25 payload
 codec for 8-bit RGB, the v3 payload codec for HDR/alpha,
 and coded audio payload v7 (section 5); video-only
-streams stay v32/v3. Container
+streams stay v32/v3. Container v34 is the same framing
+for every video type, written only for streams with
+audio: the v25 payload codec for 8-bit RGB, the v3
+payload codec for HDR/alpha, and coded audio payload
+v8 (section 5); video-only streams stay v32/v3.
+Container
 v30 is the same framing with the v24 payload codec for
 8-bit RGB (exact-chosen adaptive-arithmetic sign stream,
 see the 0.55.0 note at the top) and coded audio payload
@@ -1523,8 +1555,9 @@ u32 tile_w, u32 tile_h, u8 tile_flags, then pixel data
   zigzag residual in the channel (0 before the first).
   The encoder exact-costs coupling mode and entropy mode
   too, and still emits the v1 header when the winner is
-  v1-representable. Unary quotients above 4096 are
-  corrupt in both payload versions.
+  v1-representable. Unary quotients above 2^31 are
+  corrupt in both payload versions (decoders before
+  0.61.0 capped them at 4096; see the v34 note).
 - Container v27: payload v3 header (bits 7 and 6 set,
   which a v2 decoder rejects as reserved): bits 0..1
   coupling mode as v2, bits 2..3 partition order (must
@@ -1640,6 +1673,31 @@ u32 tile_w, u32 tile_h, u8 tile_flags, then pixel data
   a v33 frame never regresses against payload v6
   either; encode levels 0-5 are byte-identical to
   v0.58.
+
+- Container v34: payload v8 header (bits 7 and 6 set,
+  partition-order field 0, entropy field 1; a v7
+  decoder rejects it, requiring entropy field 2 or 3
+  when bit 6 is set at partition-order field 0).
+  Entropy mode 7 is wasted-bits adaptive: each channel
+  substream is a u8 waste (0 <= waste < depth; the
+  encoder caps it at depth - 2) followed by a mode 5
+  adaptive substream (payload v6 framing and contexts)
+  coding x >> waste at depth - waste; waste 0 is a
+  plain mode 5 substream, so mixed-waste stereo works.
+  The encoder trials mode 7 at encode level 7 only
+  when some channel of the coupling has waste >= 1
+  (every sample a multiple of 2^waste), reusing the
+  mode 5 candidate pool from the unshifted costing,
+  runs the payload-v7 trials first, and emits the
+  smallest finished payload, so a v34 frame never
+  regresses against payload v7 either; encode levels
+  0-6 are byte-identical to v0.60. Decoder note:
+  Rice unary quotients in every mode are accepted up
+  to 2^31 (the shared unary reader); earlier decoders
+  capped them at 4096 and rejected some valid v33
+  segmented-Rice payloads with a transient at a
+  segment boundary (segment costing does not see the
+  first `order` residuals of later segments).
 
 ## 6. Tools
 

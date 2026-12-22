@@ -1,6 +1,7 @@
 /* audio.c - lossless coded audio payload (container
  * v25 payload v1, v26 payload v2, v27 payload v3,
- * v28 payload v4, v29 payload v5, payload v6).
+ * v28 payload v4, v29 payload v5, v31 payload v6,
+ * v33 payload v7, v34 payload v8).
  * See audio.h for the format. */
 #include "audio.h"
 
@@ -23,9 +24,21 @@
 #define AUDIO_MAX_NSAMPLES (64u * 1024u * 1024u)
 #define AUDIO_LPC_SHIFT 12
 #define AUDIO_MAX_ORDER 32
-/* Encoder never emits a unary quotient above this; the
- * decoder rejects larger ones as corrupt. */
+/* Rice k selection keeps costed quotients at or below
+ * this. The decoder cap is far larger: segmented-Rice
+ * segment costing histograms a segment in isolation, so
+ * the first `order` residuals of segments after the
+ * first -- coded against the previous segment's history
+ * -- are not in the histogram, and a transient exactly
+ * at a segment boundary can legitimately emit a quotient
+ * above AUDIO_MAX_QUOTIENT when k is small (found
+ * v0.61: v0.59/v0.60 level-6 payloads with a burst onset
+ * at a segment boundary were rejected by their own
+ * decoder). The unary run is bounded by the input
+ * length, and the cap keeps (q << k), k <= 31, inside
+ * uint64 and the unzigzagged residual inside int64. */
 #define AUDIO_MAX_QUOTIENT 4096u
+#define AUDIO_MAX_QUOTIENT_DEC (1ull << 31)
 
 static int audio_params_valid(const zvx_audio_info *ai)
 {
@@ -3443,7 +3456,7 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
          * therefore never regress against level 3. Levels
          * 5 and 6 append the mode 5 and mode 6
          * (segmented Rice) trials the same way. */
-        int trial_modes[5];
+        int trial_modes[6];
         int ntrial_modes = 0, tmi;
         if (allow_level >= 3)
             trial_modes[ntrial_modes++] = 3;
@@ -3454,6 +3467,8 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
             trial_modes[ntrial_modes++] = 5;
         if (allow_level >= 6)
             trial_modes[ntrial_modes++] = 6;
+        if (allow_level >= 7)
+            trial_modes[ntrial_modes++] = 7;
         for (tmi = 0; tmi < ntrial_modes; tmi++)
         if (1) {
             int trial_mode = trial_modes[tmi];
@@ -3506,7 +3521,9 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                  * require a smaller field when bit 6 is
                  * set. */
                 adapt_trial[0] =
-                    trial_mode >= 4
+                    trial_mode == 7
+                        ? (uint8_t)(coupling | (1u << 4) | 0xc0u)
+                    : trial_mode >= 4
                         ? (uint8_t)(coupling |
                                     ((unsigned)(trial_mode - 3) << 2) |
                                     (3u << 4) | 0xc0u)
@@ -3514,6 +3531,30 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                     ((unsigned)trial_mode << 4) |
                                     0xc0u);
                 write_uvarint(adapt_trial + 1, (uint32_t)n);
+            }
+            if (ok && trial_mode == 7) {
+                /* Mode 7 (wasted-bits adaptive) can only
+                 * beat the mode 5/6 result when some channel
+                 * of this coupling actually has wasted low
+                 * bits; with waste 0 everywhere it is mode 5
+                 * plus a prefix byte per channel. Scan with
+                 * early exit: non-wasted material usually
+                 * fails on the first samples. */
+                int any_waste = 0, cc;
+                for (cc = 0; cc < ch_count && !any_waste; cc++) {
+                    const int32_t *cx = work + (size_t)cc * n;
+                    size_t ii;
+                    int cw = 1;
+                    for (ii = 0; ii < n; ii++) {
+                        if (cx[ii] & 1) {
+                            cw = 0;
+                            break;
+                        }
+                    }
+                    any_waste = cw;
+                }
+                if (!any_waste)
+                    ok = 0;
             }
             for (c = 0; c < ch_count && ok; c++) {
                 int depth = ai->bits_per_sample +
@@ -3532,10 +3573,14 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                  * above PCM): one trial predictor is
                  * enough to tell whether the adaptive mode
                  * can beat PCM at all. */
-                    std_cand[nstd++] = (coupling_best < pcm_len &&
-                                        costs[c].have[pmax])
-                                           ? &costs[c].best[pmax]
-                                           : NULL;
+                    std_cand[nstd++] =
+                        ((coupling_best < pcm_len ||
+                          (trial_mode == 7 &&
+                           adapt_total != 0 &&
+                           adapt_total < pcm_len)) &&
+                         costs[c].have[pmax])
+                            ? &costs[c].best[pmax]
+                            : NULL;
                 /* Mode 3 also trials the best predictor of
                  * each coarser partition order whose Rice
                  * total is within 1.5x of the context-Rice
@@ -3576,8 +3621,12 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                         ncand++;
                     }
                     /* Mode 4 extra predictor candidates. */
-                    if (trial_mode >= 4 && trial_mode < 6 &&
-                        coupling_best < pcm_len && ncand > 0 &&
+                    if ((trial_mode == 4 || trial_mode == 5 ||
+                         trial_mode == 7) &&
+                        (coupling_best < pcm_len ||
+                         (trial_mode == 7 && adapt_total != 0 &&
+                          adapt_total < pcm_len)) &&
+                        ncand > 0 &&
                         cand[0] != NULL) {
                         int data_id0 = ch_count == 2
                                            ? stereo_data_id(
@@ -3657,6 +3706,8 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                 int seg_valid[4] = { 0, 0, 0, 0 };
                 int seg_waste = 0;
                 int32_t *seg_shifted = NULL;
+                int adapt_waste = 0;
+                int32_t *adapt_shifted = NULL;
                 if (trial_mode == 6) {
                     int v;
                     const int32_t *cx = work + (size_t)c * n;
@@ -3698,6 +3749,44 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                   seg_len_v[2] < n));
                     }
                 }
+                if (trial_mode == 7) {
+                    /* Channel waste (capped at depth - 2 as
+                     * in the mode 6 wasted form) and the
+                     * shifted samples the mode 5 adaptive
+                     * coder runs on. Predictor candidates
+                     * are the mode 5 pool from the unshifted
+                     * costing: LPC coefficients are
+                     * scale-invariant, so the pool is the
+                     * same one a shifted costing would
+                     * produce up to quantisation rounding,
+                     * and reusing it keeps the trial at one
+                     * adaptive encode per candidate. */
+                    const int32_t *cx = work + (size_t)c * n;
+                    size_t ii;
+                    adapt_waste = depth - 2;
+                    for (ii = 0; ii < n && adapt_waste > 0;
+                         ii++) {
+                        uint32_t u = cx[ii] < 0
+                                         ? (uint32_t)-cx[ii]
+                                         : (uint32_t)cx[ii];
+                        int tz = u == 0 ? depth
+                                        : ctz64(u);
+                        if (tz < adapt_waste)
+                            adapt_waste = tz;
+                    }
+                    if (adapt_waste > 0) {
+                        adapt_shifted = (int32_t *)malloc(
+                            n * sizeof(int32_t));
+                        if (adapt_shifted == NULL) {
+                            ok = 0;
+                            ncand = 0;
+                        }
+                        else
+                            for (ii = 0; ii < n; ii++)
+                                adapt_shifted[ii] =
+                                    cx[ii] >> adapt_waste;
+                    }
+                }
                 for (ci = 0; ci < ncand; ci++) {
                     size_t w, w_max, rem_min;
                     int variant = trial_mode == 6 ? ci : 0;
@@ -3717,7 +3806,7 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                         continue;
                     if (trial_mode == 6 && !seg_valid[ci])
                         continue;
-                    for (cj = 0; trial_mode < 6 && cj < ci; cj++)
+                    for (cj = 0; trial_mode != 6 && cj < ci; cj++)
                         if (cand[cj] != NULL &&
                             cand[ci]->type == cand[cj]->type &&
                             cand[ci]->order == cand[cj]->order &&
@@ -3889,6 +3978,28 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                           w_max + 4, w_max);
                         }
                         delta = 0;
+                    } else if (trial_mode == 7) {
+                        /* Wasted-bits adaptive: one prefix
+                         * byte with the channel waste, then
+                         * the mode 5 adaptive substream of
+                         * the shifted samples at depth -
+                         * waste (waste 0: plain mode 5
+                         * substream). The prefix consumes
+                         * one byte of the win bound and of
+                         * the write-through cap; delta keeps
+                         * its meaning for the whole
+                         * substream. */
+                        adapt_chan[0] = (uint8_t)adapt_waste;
+                        w = encode_channel_adaptive(
+                            adapt_waste > 0
+                                ? adapt_shifted
+                                : work + (size_t)c * n,
+                            n, depth - adapt_waste,
+                            cand[ci], adapt_chan + 1,
+                            w_max + 3, 5, w_max - 1,
+                            NULL, NULL, NULL, NULL, &delta);
+                        if (w != 0)
+                            w += 1;
                     } else {
                         w = encode_channel_adaptive(
                             work + (size_t)c * n, n, depth,
@@ -3944,6 +4055,7 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                     }
                 }
                 free(seg_shifted);
+                free(adapt_shifted);
                 if (best_w == 0)
                     ok = 0;
                 else
@@ -4083,6 +4195,12 @@ static size_t parse_header(const uint8_t *data, size_t len,
                 *entropy == 3) {
                 *entropy = 3 + *p;
                 *p = 0;
+            } else if (*p == 0 && *entropy == 1) {
+                /* Payload v8 (entropy mode 7, wasted-bits
+                 * adaptive, below); a v7 decoder rejects it
+                 * because with bit 6 set it requires
+                 * entropy field 2 or 3 at p field 0. */
+                *entropy = 7;
             } else if ((*entropy != 2 && *entropy != 3) ||
                        *p != 0) {
                 return 0;
@@ -4181,7 +4299,7 @@ static int br_get(bit_reader *br, int bits, uint64_t *out)
 }
 
 /* Read a unary quotient: q one-bits then a zero bit.
- * Fails on EOF or q > AUDIO_MAX_QUOTIENT, as the old
+ * Fails on EOF or q > AUDIO_MAX_QUOTIENT_DEC, as the old
  * bit-at-a-time loop did. */
 static int br_unary(bit_reader *br, uint64_t *out)
 {
@@ -4205,7 +4323,7 @@ static int br_unary(bit_reader *br, uint64_t *out)
 #endif
         if (run < br->nbits) {
             q += (uint64_t)run;
-            if (q > AUDIO_MAX_QUOTIENT)
+            if (q > AUDIO_MAX_QUOTIENT_DEC)
                 return -1;
             br->acc = run + 1 >= 64 ? 0
                                     : br->acc << (run + 1);
@@ -4214,7 +4332,7 @@ static int br_unary(bit_reader *br, uint64_t *out)
             return 0;
         }
         q += (uint64_t)br->nbits;
-        if (q > AUDIO_MAX_QUOTIENT)
+        if (q > AUDIO_MAX_QUOTIENT_DEC)
             return -1;
         br->acc = 0;
         br->nbits = 0;
@@ -4278,6 +4396,20 @@ int zvx_audio_decode(const uint8_t *data, size_t len,
         bit_reader br;
         int32_t lo = -(1 << (depth - 1));
         int32_t hi = (1 << (depth - 1)) - 1;
+        int waste7 = 0;
+        if (entropy == 7) {
+            /* Wasted-bits adaptive: prefix byte with the
+             * channel waste, then a mode 5 adaptive
+             * substream of x >> waste at depth - waste. */
+            if (pos >= len)
+                goto done;
+            waste7 = data[pos++];
+            if (waste7 >= depth)
+                goto done;
+            depth -= waste7;
+            lo = -(1 << (depth - 1));
+            hi = (1 << (depth - 1)) - 1;
+        }
         if (pos >= len)
             goto done;
         type = data[pos] & 7u;
@@ -4593,6 +4725,10 @@ int zvx_audio_decode(const uint8_t *data, size_t len,
                     x[i] = sign_extend(v, depth);
                 if (br_finish(&br, &pos) != 0)
                     goto done;
+                if (waste7 > 0)
+                    for (i = 0; i < n; i++)
+                        x[i] = (int32_t)((uint32_t)x[i]
+                                         << waste7);
                 continue;
             }
             if ((size_t)order > n)
@@ -4615,7 +4751,7 @@ int zvx_audio_decode(const uint8_t *data, size_t len,
                 goto done;
             if (len - pos < alen)
                 goto done;
-            adapt_init(&st, entropy);
+            adapt_init(&st, entropy == 7 ? 5 : entropy);
             ad_init(&ad, data + pos, alen);
             /* Residual loop specialised per mode, with the
              * context inputs hoisted into locals exactly as
@@ -4721,6 +4857,9 @@ int zvx_audio_decode(const uint8_t *data, size_t len,
             if (ad.bitpos > (size_t)alen * 8 + 32)
                 goto done;
             pos += alen;
+            if (waste7 > 0)
+                for (i = 0; i < n; i++)
+                    x[i] = (int32_t)((uint32_t)x[i] << waste7);
             continue;
         }
         br.data = data;
