@@ -11,7 +11,7 @@ decodes faster.
 
 | | |
 |---|---|
-| **Version** | v0.61 (container v34 with audio; v32/v3 video-only) |
+| **Version** | v0.62 (container v34 with audio; v32/v3 video-only) |
 | **Extension / magic** | `.zvx` / `ZVX1` |
 | **Implementation** | C11, no dependencies |
 | **License** | MIT |
@@ -255,6 +255,36 @@ ERR_BUFFER. Intra residuals are now wrapped modulo the
 alphabet size and unwrapped on decode (a no-op for every
 previously valid pixel, so bench output is unchanged);
 a correlated-noise regression test covers it.
+v0.62 is speed recovery only, bitstream unchanged
+(containers v34/v32/v3, every output byte-identical to
+v0.61, bench sizes unchanged: footage 24,831,859 bytes,
+29.94% of raw, 0.85x FFV1). Audio: adaptive-mode
+candidates (modes 2/3/4/5/7) are no longer all
+trial-encoded in full to pick the winner -- a costing
+pass runs the identical residual/context/probability
+sequence accumulating ideal length in fixed point, a
+proven interval (finished length within a few bytes of
+the ideal) decides which candidates could still win,
+and only those are actually encoded, with the same
+acceptance rules (payload bound, trial-cap rejection,
+strict improvement, earliest on ties). Interleaved A/B
+vs v0.61: audio encode 0.68-0.86x at levels 5-7 across
+wasted, realistic and noisy material (stereo typically
+0.77-0.85x, mono wasted speech 0.68x), sizes and FLAC
+ratios unchanged; this also shrinks the level-7
+low-waste trial penalty disclosed in v0.61 in absolute
+terms. Video: when a tile trials both adaptive streams
+(sign and flag), one forward pass runs both arithmetic
+coders instead of two passes over the tile (specialised
+for the scheme pairs footage/texture pick; other pairs
+keep separate trials, each coder sees the identical
+event sequence, so output is byte-identical): footage
+encode ~0.995x, texture ~0.992x single-thread
+interleaved A/B; ball/pan/noise do not take the
+combined path, decode untouched. Two exact-costing
+micro-optimisations (snap lower-bound pruning,
+vectorised swap scan) were measured slower in situ
+(1.039x / 1.022x footage encode) and rejected.
 v0.61 adds container v34 for streams with audio (every
 video type; video-only files stay v32 8-bit RGB / v3
 HDR/alpha, byte-identical to v0.58; v1-v33 files still
@@ -957,9 +987,14 @@ ideas that were measured and rejected, is in [SPEC.md](SPEC.md).
 
 ZVX is developed in small, measured, incremental releases
 (v0.2, v0.3, …), each one benchmarked against FFV1 and lossless
-x264rgb before it ships. Current state: **v0.61** — smaller than
+x264rgb before it ships. Current state: **v0.62** — smaller than
 FFV1 on real footage (0.85×), still slower; closing the speed
-gap is the active work. (v0.61, container v34 with
+gap is the active work. (v0.62 is byte-identical speed recovery: audio
+adaptive candidates costed by proven ideal-length
+interval instead of full trial encodes, audio encode
+0.68-0.86x v0.61 at levels 5-7, sizes unchanged; video
+sign+flag adaptive trials combined into one pass,
+footage encode ~0.995x. v0.61, container v34 with
 audio, adds wasted-bits adaptive audio payload v8:
 16-in-24-bit material -2.51% aggregate vs v0.60,
 beating FLAC-12 by 2.7-26.3%, encode 1.12-1.27x level 6

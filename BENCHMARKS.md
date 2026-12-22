@@ -66,10 +66,13 @@ bit-exact (sha256 of the decoded raw matches the source).
 | FFV1 | 27.87 MiB | 35.23% | — | 2.08 s | 2.28 s |
 | x264rgb lossless | 44.76 MiB | 56.59% | 1.61x | 10.85 s | 8.47 s |
 
-(ZVX size unchanged in v0.59-v0.61 -- v0.59/v0.61 are
+(ZVX size unchanged in v0.59-v0.62 -- v0.59/v0.61 are
 audio container bumps (v33/v34) with video payloads
-unchanged, v0.60 byte-identical speed recovery; no new
-bench times measured. Size is v0.58, container v32 adaptive flag+sign
+unchanged, v0.60/v0.62 byte-identical speed recovery
+(v0.62: audio encode 0.68-0.86x v0.61 at levels 5-7 by
+ideal-length-interval candidate costing, video footage
+encode ~0.995x by combined sign+flag adaptive trial,
+interleaved A/B); no new bench times measured. Size is v0.58, container v32 adaptive flag+sign
 streams exact-chosen jointly: 24,831,859 bytes, 29.94%
 of raw, 0.85x FFV1, 0.53x x264rgb; footage encode CPU
 1.029x/1.047x and decode 1.109x/1.044x vs v0.57

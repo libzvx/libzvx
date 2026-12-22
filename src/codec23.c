@@ -9831,6 +9831,215 @@ static size_t flag_ad_encode_tile(tile_enc_job *job, size_t n,
     default: return flag_ad_encode_tile_impl(job, n, out, cap, 7);
     }
 }
+
+/* v0.62 encode speed: combined adaptive sign+flag trial.
+ * When both adaptive streams are trialled for a tile, the
+ * two separate trial passes each walk packed/aux/feat over
+ * the whole tile; this runs both arithmetic coders in one
+ * forward pass for the winner scheme pairs real content
+ * picks (sign 3 / flag 4, sign 7 / flag 6). Each coder sees
+ * exactly the event sequence, contexts, state updates and
+ * renorm/overflow accounting of its separate trial (the
+ * interleaving touches neither coder's state), so both
+ * streams and both returned lengths are byte-identical to
+ * sign_ad_encode_tile + flag_ad_encode_tile. Other scheme
+ * pairs keep the separate trials. */
+#define AD_SHIFT(P)                                                \
+    do {                                                           \
+        if (P##_low < 0xff000000ull ||                             \
+            (uint32_t)(P##_low >> 32) != 0) {                      \
+            uint8_t carry = (uint8_t)(P##_low >> 32);              \
+            uint64_t cnt = P##_cache_len;                          \
+            P##_cache_len = 0;                                     \
+            if (P##_skip_first) {                                  \
+                P##_skip_first = 0;                                \
+                cnt--;                                             \
+                if (cnt != 0) {                                    \
+                    if (P##_pos < P##_cap) {                       \
+                        size_t room = P##_cap - P##_pos;           \
+                        memset(P##_out + P##_pos, 0xff + carry,    \
+                               cnt < room ? (size_t)cnt : room);   \
+                    }                                              \
+                    if (cnt >                                      \
+                        P##_cap -                                  \
+                            (P##_pos < P##_cap ? P##_pos           \
+                                               : P##_cap))         \
+                        P##_overflow = 1;                          \
+                    P##_pos += (size_t)cnt;                        \
+                }                                                  \
+            } else {                                               \
+                if (P##_pos < P##_cap)                             \
+                    P##_out[P##_pos] =                             \
+                        (uint8_t)(P##_cache + carry);              \
+                else                                               \
+                    P##_overflow = 1;                              \
+                P##_pos++;                                         \
+                cnt--;                                             \
+                if (cnt != 0) {                                    \
+                    if (P##_pos < P##_cap) {                       \
+                        size_t room = P##_cap - P##_pos;           \
+                        memset(P##_out + P##_pos, 0xff + carry,    \
+                               cnt < room ? (size_t)cnt : room);   \
+                    }                                              \
+                    if (cnt >                                      \
+                        P##_cap -                                  \
+                            (P##_pos < P##_cap ? P##_pos           \
+                                               : P##_cap))         \
+                        P##_overflow = 1;                          \
+                    P##_pos += (size_t)cnt;                        \
+                }                                                  \
+            }                                                      \
+            P##_cache = (uint8_t)(P##_low >> 24);                  \
+        }                                                          \
+        P##_cache_len++;                                           \
+        P##_low = (uint32_t)(P##_low << 8);                        \
+    } while (0)
+static inline __attribute__((always_inline)) void
+ad_encode_tile_both_impl(tile_enc_job *job, size_t n,
+                         uint8_t *s_out, size_t s_cap,
+                         size_t *s_len,
+                         uint8_t *f_out, size_t f_cap,
+                         size_t *f_len,
+                         const int SS, const int FS)
+{
+    sad_state_enc *sst = &sad_tls_enc;
+    fad_state_enc *fst = &fad_tls_enc;
+    const uint32_t *packed = job->packed;
+    const uint32_t *aux = job->aux;
+    const uint16_t *feat = job->feat;
+    const int mult = sad_parent_mult[SS];
+    const int div = sad_parent_div[SS];
+    uint32_t tw = job->tw, th = job->th, lx, ly;
+    size_t i = 0;
+    size_t s_pos = 0, f_pos = 0;
+    uint64_t s_low = 0, s_cache_len = 1;
+    uint64_t f_low = 0, f_cache_len = 1;
+    uint32_t s_range = 0xffffffffu, f_range = 0xffffffffu;
+    uint8_t s_cache = 0, f_cache = 0;
+    int s_skip_first = 1, s_overflow = 0;
+    int f_skip_first = 1, f_overflow = 0;
+    (void)n;
+    sad_state_enc_init(sst, SS);
+    fad_state_enc_init(fst, FS);
+    for (ly = 0; ly < th; ly++) {
+        for (lx = 0; lx < tw; lx++) {
+            int ch;
+            for (ch = 0; ch < 3; ch++, i++) {
+                uint32_t sym = packed[i] & 0xffffu;
+                uint32_t ax = aux[i];
+                uint32_t ft = feat[i];
+                int bit = sym != 0;
+                int fr = (int)(ax & 0xfffu);
+                int fctx;
+                uint32_t bound;
+                if (FS == 4) {
+                    fctx = fr < 2304
+                               ? fr * 2 +
+                                     (int)((ft >> 12) & 1u)
+                               : (2304 + (fr - 2304) * 9 +
+                                  wmag3_from7((int)(ft & 7u)) *
+                                      3 +
+                                  (int)((ft >> 5) & 3u)) *
+                                         2 +
+                                     (int)((ft >> 12) & 1u);
+                } else {
+                    fctx = flag_scheme_ctx_aux(
+                        fr, (int)(ft & 7u),
+                        (int)((ft >> 5) & 3u),
+                        (int)((ft >> 12) & 1u), FS,
+                        lx >= 2 &&
+                            (packed[i - 6] & 0xffffu) != 0,
+                        ((ft >> 13) & 7u) != 0);
+                }
+                bound = (f_range >> 12) *
+                        fad_prob0_enc(fst, fctx);
+                if (bit) {
+                    f_low += bound;
+                    f_range -= bound;
+                } else {
+                    f_range = bound;
+                }
+                fad_update_enc(fst, fctx, bit);
+                if (f_range < 0x01000000u) {
+                    f_range <<= 8;
+                    AD_SHIFT(f);
+                    if (f_range < 0x01000000u) {
+                        f_range <<= 8;
+                        AD_SHIFT(f);
+                    }
+                }
+                if (sym != 0) {
+                    int sr = (int)((ax >> 12) & 0xfffu);
+                    int nnsign3 = (int)((ft >> 7) & 3u);
+                    int sctx, pctx;
+                    if (SS == 3) {
+                        sctx = sign3_tab[sr] + nnsign3;
+                    } else {
+                        int wsign3 = (int)((ft >> 3) & 3u);
+                        int wwsign3 =
+                            lx >= 2 &&
+                                    (packed[i - 6] &
+                                     0xffffu) != 0
+                                ? 1 + (int)(packed[i - 6] &
+                                            1u)
+                                : 0;
+                        int nmag2 = ly > 0 &&
+                                    (packed[i - (size_t)tw *
+                                                    3] &
+                                     0xffffu) >= 3;
+                        sctx = sign_scheme_ctx_aux(
+                            sr, wsign3, nnsign3, SS, nmag2,
+                            wwsign3);
+                    }
+                    pctx = (sctx * mult) >> 16;
+                    bound = (s_range >> 12) *
+                            sad_prob0_enc(sst, sctx, pctx,
+                                          div);
+                    if (sym & 1u) {
+                        s_low += bound;
+                        s_range -= bound;
+                    } else {
+                        s_range = bound;
+                    }
+                    sad_update_enc(sst, sctx, pctx, div,
+                                   (int)(sym & 1u));
+                    if (s_range < 0x01000000u) {
+                        s_range <<= 8;
+                        AD_SHIFT(s);
+                    }
+                }
+            }
+        }
+    }
+    {
+        int k;
+        for (k = 0; k < 5; k++)
+            AD_SHIFT(s);
+        for (k = 0; k < 5; k++)
+            AD_SHIFT(f);
+    }
+    *s_len = s_overflow ? 0 : s_pos;
+    *f_len = f_overflow ? 0 : f_pos;
+}
+#undef AD_SHIFT
+static void ad_encode_tile_both(tile_enc_job *job, size_t n,
+                                uint8_t *s_out, size_t s_cap,
+                                size_t *s_len,
+                                uint8_t *f_out, size_t f_cap,
+                                size_t *f_len)
+{
+    if (job->win_scheme[2] == 3 && job->win_scheme[0] == 4)
+        ad_encode_tile_both_impl(job, n, s_out, s_cap, s_len,
+                                 f_out, f_cap, f_len, 3, 4);
+    else if (job->win_scheme[2] == 7 &&
+             job->win_scheme[0] == 6)
+        ad_encode_tile_both_impl(job, n, s_out, s_cap, s_len,
+                                 f_out, f_cap, f_len, 7, 6);
+    else {
+        *s_len = sign_ad_encode_tile(job, n, s_out, s_cap);
+        *f_len = flag_ad_encode_tile(job, n, f_out, f_cap);
+    }
+}
 #endif
 
 static void tile_phase_b(void *arg)
@@ -9891,18 +10100,32 @@ static void tile_phase_b(void *arg)
             int skip_sign = job->sign_skip && job->sign_trial;
             int skip_flag = 0;
             uint8_t *staging_ad = job->scratch + 48 + 2 * n;
-            size_t ad_len = skip_sign
-                ? sign_ad_encode_tile(job, n, staging_ad,
-                                      48 + 2 * n)
-                : 1;
+            size_t ad_len = 1;
             size_t fad_len = 1;
 #if ZVX_CODEC25
             skip_flag = job->flag_skip && job->flag_trial;
-            if (skip_flag)
-                fad_len = flag_ad_encode_tile(
-                    job, n, (uint8_t *)job->counts,
+            if (skip_sign && skip_flag)
+                ad_encode_tile_both(
+                    job, n, staging_ad, 48 + 2 * n, &ad_len,
+                    (uint8_t *)job->counts,
                     (size_t)ZVX_NCTX234 * 1024 *
-                        sizeof(uint32_t));
+                        sizeof(uint32_t),
+                    &fad_len);
+            else {
+                if (skip_sign)
+                    ad_len = sign_ad_encode_tile(
+                        job, n, staging_ad, 48 + 2 * n);
+                if (skip_flag)
+                    fad_len = flag_ad_encode_tile(
+                        job, n, (uint8_t *)job->counts,
+                        (size_t)ZVX_NCTX234 * 1024 *
+                            sizeof(uint32_t));
+            }
+#else
+            if (skip_sign)
+                ad_len = sign_ad_encode_tile(job, n,
+                                             staging_ad,
+                                             48 + 2 * n);
 #endif
             if (ad_len != 0 && fad_len != 0) {
                 size_t fused_skip = encode_new_fused_skip(
@@ -9960,17 +10183,33 @@ static void tile_phase_b(void *arg)
                 job->len = 1 + fused;
                 job->raw = 0;
                 job->failed = 0;
-#if ZVX_CODEC24
+#if ZVX_CODEC25
+                if (job->sign_trial && job->flag_trial)
+                    ad_encode_tile_both(
+                        job, n, (uint8_t *)job->tmp, 4 * n,
+                        &job->sign_ad_len,
+                        (uint8_t *)job->counts,
+                        (size_t)ZVX_NCTX234 * 1024 *
+                            sizeof(uint32_t),
+                        &job->flag_ad_len);
+                else {
+                    if (job->sign_trial)
+                        job->sign_ad_len =
+                            sign_ad_encode_tile(
+                                job, n,
+                                (uint8_t *)job->tmp, 4 * n);
+                    if (job->flag_trial)
+                        job->flag_ad_len =
+                            flag_ad_encode_tile(
+                                job, n,
+                                (uint8_t *)job->counts,
+                                (size_t)ZVX_NCTX234 * 1024 *
+                                    sizeof(uint32_t));
+                }
+#elif ZVX_CODEC24
                 if (job->sign_trial)
                     job->sign_ad_len = sign_ad_encode_tile(
                         job, n, (uint8_t *)job->tmp, 4 * n);
-#endif
-#if ZVX_CODEC25
-                if (job->flag_trial)
-                    job->flag_ad_len = flag_ad_encode_tile(
-                        job, n, (uint8_t *)job->counts,
-                        (size_t)ZVX_NCTX234 * 1024 *
-                            sizeof(uint32_t));
 #endif
                 return;
             }

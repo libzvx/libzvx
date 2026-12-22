@@ -1,4 +1,6 @@
-/* zvx.c - libzvx implementation (v0.61: container v34
+/* zvx.c - libzvx implementation (v0.62: speed recovery
+ * only, bitstream unchanged, byte-identical to v0.61;
+ * containers v34/v32/v3. v0.61: container v34
  * for streams with audio, coded audio payload v8 /
  * entropy mode 7 wasted-bits-shifted adaptive arithmetic
  * exact-chosen at encode level 7, plus a decoder fix for
