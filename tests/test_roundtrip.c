@@ -7629,7 +7629,7 @@ static void test_container_v24(void)
     CHECK(zvx_write_header(f, &vi, &ai) == ZVX_OK,
           "v24: header with audio escape written");
     CHECK(ftell(f) == 16, "v24: packed header is 16 bytes");
-    zvx_container_state_init(&ws, 36);
+    zvx_container_state_init(&ws, 37);
     for (i = 0; i < 6; i++) {
         size_t plen = strlen(seq[i].payload);
         rc = zvx_write_frame_header_ex(f, &ws, seq[i].type,
@@ -7643,7 +7643,7 @@ static void test_container_v24(void)
           "v24: legacy frame writer rejected");
     rewind(f);
     rc = zvx_read_header_ex(f, &vi2, &ai2, &has_audio, &version);
-    CHECK(rc == ZVX_OK && version == 36 && has_audio &&
+    CHECK(rc == ZVX_OK && version == 37 && has_audio &&
               vi2.width == 64 && vi2.height == 48 &&
               vi2.fps_num == 30 && vi2.fps_den == 1 &&
               ai2.sample_rate == 44100 && ai2.channels == 100 &&
@@ -8059,7 +8059,7 @@ static void test_coded_audio(void)
         return;
     CHECK(zvx_write_header(f, &vi, &ai) == ZVX_OK,
           "v25 audio: header written");
-    zvx_container_state_init(&ws, 36);
+    zvx_container_state_init(&ws, 37);
     entries[0].frame_no = 0;
     entries[0].offset = (uint64_t)ftell(f);
     entries[0].type = 'V'; entries[0].keyframe = 1;
@@ -8086,11 +8086,11 @@ static void test_coded_audio(void)
           "v25 audio: noise frame never regresses");
     entries[2].payload_len = plen;
     entries[2].coded = (uint8_t)coded;
-    CHECK(zvx_write_index_ex(f, entries, 3, NULL, 0, 36) == 0,
+    CHECK(zvx_write_index_ex(f, entries, 3, NULL, 0, 37) == 0,
           "v25 audio: packed index written");
     rewind(f);
     rc = zvx_read_header_ex(f, &vi2, &ai2, &has_audio, &version);
-    CHECK(rc == ZVX_OK && version == 36 && has_audio,
+    CHECK(rc == ZVX_OK && version == 37 && has_audio,
           "v25 audio: header reads back");
     zvx_container_state_init(&rs, version);
     for (i = 0; i < 3; i++) {
@@ -8165,7 +8165,7 @@ static void test_coded_audio(void)
             return;
         CHECK(zvx_write_header(f, &vi, &mai) == ZVX_OK,
               "v25 audio ql: header");
-        zvx_container_state_init(&ws, 36);
+        zvx_container_state_init(&ws, 37);
         rc = zvx_write_audio_frame(f, &ws, &mai, 0, ql_pcm,
                                    sizeof(ql_pcm), &coded, &plen);
         CHECK(rc == ZVX_OK && plen <= sizeof(ql_pcm),
@@ -8173,7 +8173,7 @@ static void test_coded_audio(void)
         rewind(f);
         rc = zvx_read_header_ex(f, &vi2, &ai2, &has_audio,
                                 &version);
-        CHECK(rc == ZVX_OK && version == 36,
+        CHECK(rc == ZVX_OK && version == 37,
               "v25 audio ql: header back");
         zvx_container_state_init(&rs, version);
         rc = zvx_read_frame_ex(f, &rs, &type, &frame_no,
@@ -8634,32 +8634,32 @@ static void test_v26_audio(void)
     ai.sample_rate = 44100; ai.channels = 2;
     ai.bits_per_sample = 16;
 
-    /* Version selection: 36 with audio for every video
+    /* Version selection: 37 with audio for every video
      * type, video-only 32 (8-bit RGB) / 3 (HDR/alpha). */
-    CHECK(zvx_container_version_for_stream(&vi, &ai) == 36,
-          "v36: version_for_stream RGB+audio");
+    CHECK(zvx_container_version_for_stream(&vi, &ai) == 37,
+          "v37: version_for_stream RGB+audio");
     CHECK(zvx_container_version_for_stream(&vi, NULL) == 32,
-          "v36: version_for_stream RGB only");
+          "v37: version_for_stream RGB only");
     vi.bit_depth = 10;
-    CHECK(zvx_container_version_for_stream(&vi, &ai) == 36,
-          "v36: version_for_stream HDR+audio");
+    CHECK(zvx_container_version_for_stream(&vi, &ai) == 37,
+          "v37: version_for_stream HDR+audio");
     CHECK(zvx_container_version_for_stream(&vi, NULL) == 3,
-          "v36: version_for_stream HDR only");
+          "v37: version_for_stream HDR only");
     CHECK(zvx_container_version_for(&vi) == 3,
-          "v36: version_for unchanged HDR");
+          "v37: version_for unchanged HDR");
     vi.bit_depth = 8;
     vi.has_alpha = 1;
-    CHECK(zvx_container_version_for_stream(&vi, &ai) == 36,
-          "v36: version_for_stream alpha+audio");
+    CHECK(zvx_container_version_for_stream(&vi, &ai) == 37,
+          "v37: version_for_stream alpha+audio");
     CHECK(zvx_container_version_for_stream(&vi, NULL) == 3,
-          "v36: version_for_stream alpha only");
+          "v37: version_for_stream alpha only");
     vi.has_alpha = 0;
     {
         FILE *f = tmpfile();
         CHECK(f != NULL &&
                   zvx_write_header_ex(f, &vi, &ai, 24) != ZVX_OK &&
-                  zvx_write_header_ex(f, &vi, &ai, 37) != ZVX_OK,
-              "v36: write_header_ex rejects other versions");
+                  zvx_write_header_ex(f, &vi, &ai, 38) != ZVX_OK,
+              "v37: write_header_ex rejects other versions");
         if (f != NULL)
             fclose(f);
     }
@@ -9867,6 +9867,127 @@ static void test_audio_v10(void)
     }
 }
 
+/* Payload v11 / entropy mode 11 (v0.68): segmented-
+ * adaptive. Nonstationary mono 16-bit (spectrum and
+ * envelope change every 4096 samples): level 10 must
+ * beat level 9, emit the v11 header, and round-trip
+ * bit-exact; corrupt segment-size code, waste byte and
+ * segment-header fields must be rejected. */
+static void test_audio_v11(void)
+{
+    static uint8_t pcm[32768 * 2];
+    static uint8_t out9[32768 * 2 + 1024];
+    static uint8_t out10[32768 * 2 + 1024];
+    static uint8_t bad[32768 * 2 + 1024];
+    static uint8_t dec[32768 * 2];
+    zvx_audio_info ai;
+    size_t w9, w10, need;
+    int i;
+    unsigned rng = 12345;
+    memset(&ai, 0, sizeof(ai));
+    ai.sample_rate = 44100; ai.channels = 1;
+    ai.bits_per_sample = 16;
+    for (i = 0; i < 32768; i++) {
+        int blk = i / 4096;
+        double t = i / 44100.0;
+        double f = 180 + blk * 140;
+        double env = blk % 3 == 0 ? 0.25
+                     : blk % 3 == 1 ? 1.0 : 0.55;
+        double s = sin(6.283185307 * f * t) +
+                   0.6 * sin(6.283185307 * f * 2.7 * t + blk) +
+                   0.3 * sin(6.283185307 * f * 5.1 * t);
+        int32_t noise, v;
+        rng = rng * 1664525u + 1013904223u;
+        noise = (int32_t)((rng >> 16) & 0x3ffu) - 512;
+        v = (int32_t)(s * env * 9000) + noise * 4;
+        if (v > 32767)
+            v = 32767;
+        if (v < -32768)
+            v = -32768;
+        v26_put_sample(pcm, (size_t)i, 1, 2, 0, v);
+    }
+    w9 = zvx_audio_encode_ex(pcm, sizeof(pcm), &ai, out9,
+                             sizeof(out9), 9);
+    w10 = zvx_audio_encode_ex(pcm, sizeof(pcm), &ai, out10,
+                              sizeof(out10), 10);
+    CHECK(w9 != 0 && w10 != 0 && w10 < w9,
+          "v11: segmented-adaptive beats level 9");
+    CHECK(w10 > 5 && (out10[0] & 0xfcu) == 0xe8u,
+          "v11: payload v11 header emitted");
+    /* Mono, 32768 samples: header + 3-byte uvarint, then
+     * the substream byte (type 7, segment-size code in
+     * bits 3..5, bit 6 clear = mode 4 contexts, bit 7
+     * clear = no wasted-bits form on this material),
+     * then the first segment header. */
+    CHECK(w10 > 5 && (out10[4] & 7u) == 7u &&
+              (out10[4] & 0xc0u) == 0,
+          "v11: segmented substream byte emitted");
+    need = zvx_audio_decoded_size(out10, w10, &ai);
+    CHECK(need == sizeof(pcm) &&
+              zvx_audio_decode(out10, w10, &ai, dec, need) == 0 &&
+              memcmp(dec, pcm, sizeof(pcm)) == 0,
+          "v11: roundtrip bit-exact");
+    if (w10 > 8) {
+        /* Bad segment-size codes (only 0..5 are valid). */
+        memcpy(bad, out10, w10);
+        bad[4] = (uint8_t)(7u | (6u << 3));
+        CHECK(zvx_audio_decode(bad, w10, &ai, dec,
+                               sizeof(pcm)) != 0,
+              "v11: segment-size code 6 rejected");
+        bad[4] = (uint8_t)(7u | (7u << 3));
+        CHECK(zvx_audio_decode(bad, w10, &ai, dec,
+                               sizeof(pcm)) != 0,
+              "v11: segment-size code 7 rejected");
+        /* Wasted-bits form with an invalid waste byte:
+         * splice bit 7 + a waste byte into the payload. */
+        memcpy(bad, out10, 5);
+        bad[4] = (uint8_t)(out10[4] | 0x80u);
+        memcpy(bad + 6, out10 + 5, w10 - 5);
+        bad[5] = 0; /* waste 0 with bit 7 set */
+        CHECK(zvx_audio_decode(bad, w10 + 1, &ai, dec,
+                               sizeof(pcm)) != 0,
+              "v11: waste 0 with bit 7 set rejected");
+        bad[5] = 16; /* waste >= depth */
+        CHECK(zvx_audio_decode(bad, w10 + 1, &ai, dec,
+                               sizeof(pcm)) != 0,
+              "v11: waste >= depth rejected");
+        /* Bad first segment-header fields. */
+        memcpy(bad, out10, w10);
+        bad[5] = 5; /* constant predictor: not in segments */
+        CHECK(zvx_audio_decode(bad, w10, &ai, dec,
+                               sizeof(pcm)) != 0,
+              "v11: segment type 5 rejected");
+        bad[5] = 7;
+        CHECK(zvx_audio_decode(bad, w10, &ai, dec,
+                               sizeof(pcm)) != 0,
+              "v11: segment type 7 rejected");
+        bad[5] = 0x08; /* reserved bits 3..7 set */
+        CHECK(zvx_audio_decode(bad, w10, &ai, dec,
+                               sizeof(pcm)) != 0,
+              "v11: segment header reserved bits rejected");
+        bad[5] = 6; /* long LPC, order 65 > 64 */
+        bad[6] = 64;
+        bad[7] = 12;
+        CHECK(zvx_audio_decode(bad, w10, &ai, dec,
+                               sizeof(pcm)) != 0,
+              "v11: segment LPC order 65 rejected");
+        bad[6] = 0; /* order 1, shift 7 < 8 */
+        bad[7] = 7;
+        CHECK(zvx_audio_decode(bad, w10, &ai, dec,
+                               sizeof(pcm)) != 0,
+              "v11: segment LPC shift 7 rejected");
+        /* Coupling bits set on a mono stream. */
+        memcpy(bad, out10, w10);
+        bad[0] = (uint8_t)(out10[0] | 1u);
+        CHECK(zvx_audio_decode(bad, w10, &ai, dec,
+                               sizeof(pcm)) != 0,
+              "v11: coupling on mono rejected");
+        CHECK(zvx_audio_decode(out10, w10 / 2, &ai, dec,
+                               sizeof(pcm)) != 0,
+              "v11: truncated payload rejected");
+    }
+}
+
 /* Container v31 (v0.56): written only for streams with
  * audio, every video type (v24 payload codec for 8-bit
  * RGB, v3 payload codec for HDR/alpha, coded audio
@@ -10050,6 +10171,15 @@ static uint32_t v31_roundtrip(const char *name, int depth,
         } else if (rc == ZVX_OK && type == 'A') {
             static uint8_t out[4096 * 4];
             size_t out_len2 = 0;
+            /* Payload v11 / mode 11 header (bits 7+6 set,
+             * partition field 2, entropy field 2) may only
+             * appear in container v37. */
+            snprintf(label, sizeof(label),
+                     "v31 %s: mode 11 only in v37", name);
+            CHECK(payload_len == 0 ||
+                      (payload[0] & 0xfc) != 0xe8 ||
+                      expect_version >= 37,
+                  label);
             snprintf(label, sizeof(label),
                      "v31 %s: audio bit-exact", name);
             CHECK(rs.last_audio_coded == 1 &&
@@ -10085,15 +10215,23 @@ static uint32_t v31_roundtrip(const char *name, int depth,
 
 static void test_container_v31(void)
 {
-    uint32_t plen31, plen30, plen29;
+    uint32_t plen31, plen36, plen30, plen29;
     zvx_video_info vi;
     zvx_audio_info ai;
     int i;
 
-    plen31 = v31_roundtrip("RGB+audio", 8, 0, 0, 36);
-    v31_roundtrip("HDR10+audio", 10, 0, 0, 36);
-    v31_roundtrip("alpha+audio", 8, 1, 0, 36);
-    v31_roundtrip("HDR12+alpha+audio", 12, 1, 0, 36);
+    plen31 = v31_roundtrip("RGB+audio", 8, 0, 0, 37);
+    v31_roundtrip("HDR10+audio", 10, 0, 0, 37);
+    v31_roundtrip("alpha+audio", 8, 1, 0, 37);
+    v31_roundtrip("HDR12+alpha+audio", 12, 1, 0, 37);
+    /* Compatibility: v36 writing and decoding still work,
+     * and v37 audio never regresses against it. */
+    plen36 = v31_roundtrip("RGB+audio v36 compat", 8, 0, 36,
+                           36);
+    v31_roundtrip("HDR10+audio v36 compat", 10, 0, 36, 36);
+    v31_roundtrip("alpha+audio v36 compat", 8, 1, 36, 36);
+    CHECK(plen31 > 0 && plen31 <= plen36,
+          "v37: audio payload never regresses vs v36");
     /* Compatibility: v32 (RGB) / v31 (HDR, alpha) writing
      * and decoding still work. */
     v31_roundtrip("RGB+audio v32 compat", 8, 0, 32, 32);
@@ -10368,6 +10506,7 @@ int main(void)
     test_audio_v8();
     test_audio_v9();
     test_audio_v10();
+    test_audio_v11();
     test_container_v31();
     test_v20_backward_compat();
     test_correlated_noise();

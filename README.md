@@ -11,7 +11,7 @@ decodes faster.
 
 | | |
 |---|---|
-| **Version** | v0.67 (container v36 with audio; v32/v3 video-only) |
+| **Version** | v0.68 (container v37 with audio; v32/v3 video-only) |
 | **Extension / magic** | `.zvx` / `ZVX1` |
 | **Implementation** | C11, no dependencies |
 | **License** | MIT |
@@ -255,6 +255,41 @@ ERR_BUFFER. Intra residuals are now wrapped modulo the
 alphabet size and unwrapped on decode (a no-op for every
 previously valid pixel, so bench output is unchanged);
 a correlated-noise regression test covers it.
+v0.68 adds container v37 for streams with audio (every
+video type; video-only files stay v32 8-bit RGB / v3
+HDR/alpha, byte-identical to v0.58; v1-v36 files still
+decode bit-exact): coded audio payload v11, entropy
+mode 11 (segmented-adaptive) at encode level 10,
+exact-chosen per frame against payload v10 and older,
+so no audio frame regresses and levels 0-9 are
+byte-identical to v0.67. Mode 11 combines what mode 6
+(segmented Rice) and modes 4/5 each had half of: the
+mode 6 segment predictor candidates (4096/8192-sample
+segments, per-segment predictor chosen by exact Rice
+costing, shared with the mode 6 trial) with residuals
+coded by one continuous mode 4 adaptive arithmetic
+stream -- context state and prediction history run
+across segment boundaries -- each variant also trialled
+wasted-bits-shifted when a channel has waste >= 1.
+On the 10 s audio suite vs level 9: piano 24-bit
+-0.54%, music 4-in-16-bit -0.39%, speech 8-in-16-bit
+-0.35%, music/speech/ambient 16-bit -0.05..-0.11%,
+stationary material (rock/electronic) identical;
+against FLAC-12 the level-10 payload totals are
+0.975x (music 16-bit), 0.971x (speech 16-bit),
+0.974x (piano 24-bit), 0.938x (ambient 16-bit).
+Trade-offs disclosed: level-10 encode 1.15-1.39x
+level 9 (two segment variants, each also
+wasted-shifted; worst where mode 11 never wins), and
+decode up to 1.29-1.31x on speech where mode 11
+replaces fast segmented-Rice frames (neutral where it
+replaces mode 4/5). Video is byte-identical speed
+recovery (adaptive-trial prob/update merge, sign8/7
+table contexts in the adaptive trial encoder): encode
+~0.5% faster on footage/texture, ~1% on pan/noise,
+ball neutral, single-thread interleaved A/B, decode
+untouched; bench sizes unchanged (footage 24,831,859
+bytes, 29.94% of raw, 0.85x FFV1, 0.53x x264rgb).
 v0.67 is speed recovery only, bitstream unchanged,
 every output byte-identical to v0.66 (bench sizes
 unchanged, footage still 29.94% of raw, 0.85x FFV1,
@@ -1124,9 +1159,18 @@ ideas that were measured and rejected, is in [SPEC.md](SPEC.md).
 
 ZVX is developed in small, measured, incremental releases
 (v0.2, v0.3, …), each one benchmarked against FFV1 and lossless
-x264rgb before it ships. Current state: **v0.67** — smaller than
+x264rgb before it ships. Current state: **v0.68** — smaller than
 FFV1 on real footage (0.85×), still slower; closing the speed
-gap is the active work. (v0.67 is byte-identical
+gap is the active work. (v0.68, container v37 with
+audio, adds segmented-adaptive audio payload v11
+(mode 11): piano 24-bit -0.54%, music 4-in-16-bit
+-0.39%, speech 8-in-16-bit -0.35%, music 16-bit
+-0.11% vs v0.67 level 9, beating FLAC-12 by
+2.5-6.2% on the quoted signals, level-10 encode
+1.15-1.39x and speech decode up to 1.29-1.31x
+disclosed; video byte-identical encode speed
+recovery (~0.5% footage/texture, ~1% pan/noise,
+ball neutral), sizes unchanged. v0.67 is byte-identical
 speed recovery: video encode 0.959x footage /
 0.913x texture single-thread (exact_cost swap-scan
 and split-search trims), audio encode 0.966-0.992x

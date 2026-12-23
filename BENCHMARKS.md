@@ -66,10 +66,18 @@ bit-exact (sha256 of the decoded raw matches the source).
 | FFV1 | 27.87 MiB | 35.23% | — | 2.08 s | 2.28 s |
 | x264rgb lossless | 44.76 MiB | 56.59% | 1.61x | 10.85 s | 8.47 s |
 
-(ZVX size unchanged in v0.59-v0.67 -- v0.59/v0.61/v0.63/
-v0.66 are audio container bumps (v33/v34/v35/v36) with
-video payloads unchanged, v0.60/v0.62/v0.64/v0.65/v0.67
-byte-identical speed recovery (v0.67: video encode
+(ZVX size unchanged in v0.59-v0.68 -- v0.59/v0.61/v0.63/
+v0.66/v0.68 are audio container bumps (v33/v34/v35/v36/
+v37) with video payloads unchanged,
+v0.60/v0.62/v0.64/v0.65/v0.67
+byte-identical speed recovery (v0.68: audio payload
+v11 mode 11 segmented-adaptive, piano 24-bit -0.54%,
+music 4-in-16-bit -0.39%, speech 8-in-16-bit -0.35%,
+music 16-bit -0.11% vs level 9, 0.938-0.975x FLAC-12
+on the quoted signals, level-10 encode 1.15-1.39x and
+speech decode up to 1.29-1.31x disclosed; video
+byte-identical encode ~0.5% faster footage/texture,
+~1% pan/noise, ball neutral single-thread; v0.67: video encode
 0.959x footage / 0.913x texture single-thread
 interleaved A/B (exact_cost trims), audio encode
 0.966-0.992x at levels 8-9 (level 4 neutral) and

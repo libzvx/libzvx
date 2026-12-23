@@ -4650,6 +4650,32 @@ static inline void fad_update_enc(fad_state_enc *st, int ctx,
     st->cnt[ctx] = pk;
 }
 
+/* v0.68 encode speed: prob + update in one pass over the
+ * packed counts (one load, shared c0/c1 extraction, one
+ * store) instead of fad_prob0_enc + fad_update_enc
+ * re-extracting both fields. q0 is computed from the
+ * pre-update counts and the stored counts are exactly
+ * fad_update_enc's, so the arithmetic stream is
+ * byte-identical. */
+static inline __attribute__((always_inline)) uint32_t
+fad_prob0_update_enc(fad_state_enc *st, int ctx, int bit)
+{
+    uint32_t pk = st->cnt[ctx];
+    uint32_t c0 = pk & 0x1fffu, c1 = pk >> 13;
+    uint32_t q = ((c0 + 1u) * fad_inv[c0 + c1 + 2u]) >> 6;
+    q = q < 1u ? 1u : q > 4095u ? 4095u : q;
+    if (bit)
+        c1++;
+    else
+        c0++;
+    if (c0 + c1 >= 4096u) {
+        c0 = (c0 + 1u) >> 1;
+        c1 = (c1 + 1u) >> 1;
+    }
+    st->cnt[ctx] = c0 | (c1 << 13);
+    return q;
+}
+
 /* p1 * 4096 for packed counts, tabled by packed count
  * pair (c0 | c1 << 6, each <= 63) in tables_init:
  * ((2*c1+1) / (2*(c0+c1+1))) * 4096 via reciprocal
@@ -4728,6 +4754,27 @@ static inline __attribute__((always_inline)) void sad_update_enc(sad_state_enc *
     int ps = pctx * (div + 1) + div;
     st->slot[cs] = sad_bump(st->slot[cs], bit);
     st->slot[ps] = sad_bump(st->slot[ps], bit);
+}
+
+/* v0.68 encode speed: prob + update sharing the child /
+ * parent slot loads (the split form reloads the parent
+ * slot after the child store, which may alias it in the
+ * compiler's view). q0 uses the pre-update slots and the
+ * stored slots are exactly sad_update_enc's bumps, so
+ * the arithmetic stream is byte-identical. */
+static inline __attribute__((always_inline)) uint32_t
+sad_prob0_update_enc(sad_state_enc *st, int ctx, int pctx,
+                     int div, int bit)
+{
+    int cs = ctx + pctx;
+    int ps = pctx * (div + 1) + div;
+    uint32_t cpk = st->slot[cs];
+    uint32_t ppk = st->slot[ps];
+    uint32_t q =
+        (3u * sad_prob_tab[cpk] + sad_prob_tab[ppk] + 2u) >> 2;
+    st->slot[cs] = sad_bump(cpk, bit);
+    st->slot[ps] = sad_bump(ppk, bit);
+    return q;
 }
 
 /* MV-difference zigzag value, stage binarisation shared by
@@ -9871,15 +9918,15 @@ sign_ad_encode_tile_impl(tile_enc_job *job, size_t n,
                 }
                 pctx = (ctx * mult) >> 16;
                 bound = (range >> 12) *
-                        sad_prob0_enc(st, ctx, pctx, div);
+                        sad_prob0_update_enc(
+                            st, ctx, pctx, div,
+                            (int)(sym & 1u));
                 if (sym & 1u) {
                     low += bound;
                     range -= bound;
                 } else {
                     range = bound;
                 }
-                sad_update_enc(st, ctx, pctx, div,
-                               (int)(sym & 1u));
                 if (range < 0x01000000u) {
                     range <<= 8;
                     SAD_SHIFT();
@@ -10009,14 +10056,14 @@ flag_ad_encode_tile_impl(tile_enc_job *job, size_t n,
                             (packed[i - 6] & 0xffffu) != 0,
                         ((ft >> 13) & 7u) != 0);
                 }
-                bound = (range >> 12) * fad_prob0_enc(st, ctx);
+                bound = (range >> 12) *
+                        fad_prob0_update_enc(st, ctx, bit);
                 if (bit) {
                     low += bound;
                     range -= bound;
                 } else {
                     range = bound;
                 }
-                fad_update_enc(st, ctx, bit);
                 if (range < 0x01000000u) {
                     range <<= 8;
                     FAD_SHIFT();
@@ -10175,14 +10222,13 @@ ad_encode_tile_both_impl(tile_enc_job *job, size_t n,
                         ((ft >> 13) & 7u) != 0);
                 }
                 bound = (f_range >> 12) *
-                        fad_prob0_enc(fst, fctx);
+                        fad_prob0_update_enc(fst, fctx, bit);
                 if (bit) {
                     f_low += bound;
                     f_range -= bound;
                 } else {
                     f_range = bound;
                 }
-                fad_update_enc(fst, fctx, bit);
                 if (f_range < 0x01000000u) {
                     f_range <<= 8;
                     AD_SHIFT(f);
@@ -10197,6 +10243,39 @@ ad_encode_tile_both_impl(tile_enc_job *job, size_t n,
                     int sctx, pctx;
                     if (SS == 3) {
                         sctx = sign3_tab[sr] + nnsign3;
+                    } else if (SS == 8) {
+                        /* v0.68: sign 8 via sign3_tab, as
+                         * in sign_ad_encode_tile_impl --
+                         * the generic sign_scheme_ctx_aux
+                         * form recomputes signrich / 12
+                         * and % 12 per nonzero symbol.
+                         * sign3_tab[sr] is exactly
+                         * (sr / 12) * 9 + ((sr % 12) / 4)
+                         * * 3, so sctx is identical. */
+                        int wwsign3 =
+                            lx >= 2 &&
+                                    (packed[i - 6] &
+                                     0xffffu) != 0
+                                ? 1 + (int)(packed[i - 6] &
+                                            1u)
+                                : 0;
+                        sctx = (sign3_tab[sr] + nnsign3) *
+                                   3 +
+                               wwsign3;
+                    } else if (SS == 7) {
+                        /* Same table form as the fused
+                         * encoder: sign7_tab[sr] =
+                         * (sr / 12) * 18, and the generic
+                         * scheme-7 context is
+                         * ((sr / 12) * 9 + nnsign3 * 3 +
+                         * wsign3) * 2 + nmag2. */
+                        int wsign3 = (int)((ft >> 3) & 3u);
+                        int nmag2 = ly > 0 &&
+                                    (packed[i - (size_t)tw *
+                                                    3] &
+                                     0xffffu) >= 3;
+                        sctx = sign7_tab[sr] + nnsign3 * 6 +
+                               wsign3 * 2 + nmag2;
                     } else {
                         int wsign3 = (int)((ft >> 3) & 3u);
                         int wwsign3 =
@@ -10216,16 +10295,15 @@ ad_encode_tile_both_impl(tile_enc_job *job, size_t n,
                     }
                     pctx = (sctx * mult) >> 16;
                     bound = (s_range >> 12) *
-                            sad_prob0_enc(sst, sctx, pctx,
-                                          div);
+                            sad_prob0_update_enc(
+                                sst, sctx, pctx, div,
+                                (int)(sym & 1u));
                     if (sym & 1u) {
                         s_low += bound;
                         s_range -= bound;
                     } else {
                         s_range = bound;
                     }
-                    sad_update_enc(sst, sctx, pctx, div,
-                                   (int)(sym & 1u));
                     if (s_range < 0x01000000u) {
                         s_range <<= 8;
                         AD_SHIFT(s);

@@ -2,7 +2,8 @@
  * v25 payload v1, v26 payload v2, v27 payload v3,
  * v28 payload v4, v29 payload v5, v31 payload v6,
  * v33 payload v7, v34 payload v8, v35 payload v9,
- * v36 payload v10 at encode level 9).
+ * v36 payload v10 at encode level 9, v37 payload v11
+ * (segmented-adaptive) at encode level 10).
  *
  * A coded audio frame payload replaces raw interleaved PCM
  * (16/24-bit little-endian, as in the audio descriptor) with:
@@ -54,8 +55,12 @@
  *     entropy field 0 (entropy mode 10, the same with
  *     mode 4 contexts); a v9 decoder rejects each because
  *     at partition-order field 1 it requires entropy
- *     field 3.
- *     Payloads v3/v4/v5/v6/v7/v8/v9/v10 must only be written
+ *     field 3. Payload v11 is bits 7+6 set,
+ *     partition-order field 2, entropy field 2 (entropy
+ *     mode 11, segmented-adaptive, below); a v10 decoder
+ *     rejects it because at partition-order field 2 it
+ *     requires entropy field 3.
+ *     Payloads v3/v4/v5/v6/v7/v8/v9/v10/v11 must only be written
  *     into a container version that postdates them; the
  *     caller gates them via the encode level.
  *   uvarint nsamples (samples per channel, >= 1)
@@ -261,6 +266,31 @@
  * a level-9 frame never regresses against level 8. The
  * substream format is identical to modes 7/8; only the
  * header field values differ.
+ * Entropy mode 11 (payload v11) is segmented-adaptive:
+ * each channel substream is a u8 (type field 7,
+ * segment-size code 1024 << code samples in bits 3..5,
+ * bit 6 set for mode 5 contexts -- the encoder emits
+ * mode 4 contexts -- bit 7 set for the wasted-bits
+ * form, where a waste byte follows and segments code
+ * x >> waste at depth - waste), one predictor header
+ * per segment (u8 type 0..4/6, bits 3..7 zero, LPC
+ * header as in the adaptive substream, no Rice
+ * parameters), then a uvarint arithmetic-stream
+ * length, the first segment's warmup samples
+ * bit-packed and padded, and one continuous adaptive
+ * arithmetic stream coding every segment's residuals
+ * (prediction history and context state run across
+ * segment boundaries). The per-segment predictors are
+ * the mode 6 segment candidates (chosen per segment
+ * by exact Rice costing); the encoder trials 4096-
+ * and 8192-sample segments, each also wasted-bits-
+ * shifted when the channel has waste >= 1, at encode
+ * level 10, exact-chosen per frame against the level
+ * 9 result, so a level-10 frame never regresses.
+ * Payload v11 is bits 7+6 set, partition-order field
+ * 2, entropy field 2; a v10 decoder rejects it
+ * because at partition-order field 2 it requires
+ * entropy field 3.
  *
  * The encoder exact-costs every predictor (fixed 0..3, LPC
  * orders 4/8/12/16/24/32 at shifts 11/13/15, constant), the
@@ -303,8 +333,11 @@
  * regresses against level 7. At encode level 9 the
  * shifted-pool wasted-bits modes 9 and 10 are trialled
  * after mode 8 and exact-chosen, so a level-9 frame
- * never regresses against level 8. Levels 0-8 output is
- * byte-identical to v0.65. */
+ * never regresses against level 8. At encode level 10
+ * the segmented-adaptive mode 11 is trialled after
+ * mode 10 and exact-chosen, so a level-10 frame never
+ * regresses against level 9. Levels 0-9 output is
+ * byte-identical to v0.67. */
 #ifndef ZVX_AUDIO_H
 #define ZVX_AUDIO_H
 
@@ -333,8 +366,10 @@
  * v9 allowed (mode 8 wasted-bits adaptive with mode 4
  * contexts; exact choice against level 7), 9 = payload
  * v10 allowed (modes 9/10 shifted-pool wasted-bits
- * adaptive; exact choice against level 8). Levels 0-8
- * output is byte-identical to v0.65. The caller must
+ * adaptive; exact choice against level 8), 10 =
+ * payload v11 allowed (mode 11 segmented-adaptive;
+ * exact choice against level 9). Levels 0-9 output is
+ * byte-identical to v0.67. The caller must
  * pass the
  * level its container
  * version supports. */
