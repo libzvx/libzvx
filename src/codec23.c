@@ -6506,6 +6506,25 @@ typedef struct {
 } cost_abort;
 #define COST_ABORTED (UINT64_MAX - 1)
 
+/* v0.65 encode speed: magnitude-row memo for exact_cost.
+ * A mag row's chosen frequencies, qent and table bits are a
+ * pure function of its 9 counts plus (quant_shift, eg_order,
+ * set_kind, count_order) -- bits is always cost_bits -- and
+ * the same row is re-costed across quant passes, schemes
+ * (summation rows repeat) and frames. Direct-mapped
+ * thread-local cache; a hit returns exactly the values the
+ * full snap/swap computation produced for that row, a miss
+ * or eviction recomputes them, so costs, winners and bytes
+ * cannot change. ZVX_V065_MEMO=0 disables (measurement). */
+typedef struct {
+    uint32_t cnt[9];
+    uint16_t fr[9];
+    uint32_t params;
+    uint64_t qent, table;
+} v065_mag_memo_entry;
+static _Thread_local v065_mag_memo_entry
+    v065_mag_memo[16384];
+static _Thread_local int v065_memo_on = -1;
 #if ZVX_HAVE_AVX2_RT
 static uint64_t exact_cost_counts_avx2(const uint32_t *, int, int,
     int, const uint32_t *, uint16_t *, uint32_t *,
@@ -6566,6 +6585,13 @@ static uint64_t exact_cost_counts_scalar(const uint32_t *counts, int nctx,
     int c, s;
     uint16_t freq_row[ZVX_SYMS_YCOCG];
     uint16_t opt_row[ZVX_SYMS_YCOCG];
+    v065_mag_memo_entry *v065_slot = NULL;
+    uint64_t v065_q0 = 0, v065_t0 = 0;
+    int v065_memo = nsyms == 9 && stride == 9 &&
+                    derive60 == NULL;
+    if (v065_memo && v065_memo_on < 0)
+        v065_memo_on = getenv("ZVX_V065_MEMO") == NULL;
+    v065_memo = v065_memo && v065_memo_on;
     /* Boundary-snap candidate values (largest freq with a
      * given EGk length: (1<<k) * (2^(j+1) - 1)) with their
      * qent/table terms, built once per call. */
@@ -6726,6 +6752,35 @@ static uint64_t exact_cost_counts_scalar(const uint32_t *counts, int nctx,
         const uint32_t *cc = counts + (size_t)c * stride;
         uint16_t *frow = freq_out ? freq_out + (size_t)c * nsyms
                                   : freq_row;
+        v065_slot = NULL;
+        if (v065_memo) {
+            uint64_t h = (uint64_t)cc[0] * 0x9e3779b97f4a7c15ull;
+            int j9;
+            uint32_t params =
+                (uint32_t)quant_shift |
+                ((uint32_t)eg_order << 4) |
+                ((uint32_t)set_kind << 8) |
+                ((uint32_t)count_order << 12);
+            for (j9 = 1; j9 < 9; j9++)
+                h = (h ^ (uint64_t)cc[j9] *
+                             0xbf58476d1ce4e5b9ull) *
+                    0x94d049bb133111ebull;
+            v065_slot =
+                &v065_mag_memo[(h >> 32) & 16383u];
+            if (v065_slot->params == params &&
+                memcmp(v065_slot->cnt, cc,
+                       9 * sizeof(uint32_t)) == 0 &&
+                (cc[0] | cc[1] | cc[2] | cc[3] | cc[4] |
+                 cc[5] | cc[6] | cc[7] | cc[8]) != 0) {
+                memcpy(frow, v065_slot->fr,
+                       9 * sizeof(uint16_t));
+                qent_tot += v065_slot->qent;
+                table_tot += v065_slot->table;
+                continue;
+            }
+            v065_q0 = qent_tot;
+            v065_t0 = table_tot;
+        }
         if (nsyms == 2 && derive60 == NULL) {
             /* Binary context (flag/sign schemes): the whole
              * computation is the normalized split vs the
@@ -7308,6 +7363,23 @@ static uint64_t exact_cost_counts_scalar(const uint32_t *counts, int nctx,
             for (j = 0; j < npresent; j++)
                 frow[present[j]] =
                     (uint16_t)(frow[present[j]] << quant_shift);
+        if (v065_slot != NULL) {
+            int j9;
+            memcpy(v065_slot->cnt, cc,
+                   9 * sizeof(uint32_t));
+            for (j9 = 0; j9 < 9; j9++)
+                v065_slot->fr[j9] = 0;
+            for (j = 0; j < npresent; j++)
+                v065_slot->fr[present[j]] =
+                    frow[present[j]];
+            v065_slot->params =
+                (uint32_t)quant_shift |
+                ((uint32_t)eg_order << 4) |
+                ((uint32_t)set_kind << 8) |
+                ((uint32_t)count_order << 12);
+            v065_slot->qent = qent_tot - v065_q0;
+            v065_slot->table = table_tot - v065_t0;
+        }
         }
         }
     }
@@ -7353,13 +7425,15 @@ static inline uint64_t exact_cost_counts(const uint32_t *counts,
 {
 #if ZVX_HAVE_AVX2_RT
     if (zvx_cpu_avx2_bmi2_enc())
-        return exact_cost_counts_avx2(counts, nctx, nsyms, stride,
-            bits, freq_out, derive60, ctxmap, qent_out, table_out,
-            set_kind, eg_order, count_order, quant_shift, order, ab);
+        return exact_cost_counts_avx2(counts, nctx, nsyms,
+            stride, bits, freq_out, derive60, ctxmap, qent_out,
+            table_out, set_kind, eg_order, count_order,
+            quant_shift, order, ab);
 #endif
-    return exact_cost_counts_scalar(counts, nctx, nsyms, stride,
-        bits, freq_out, derive60, ctxmap, qent_out, table_out,
-        set_kind, eg_order, count_order, quant_shift, order, ab);
+    return exact_cost_counts_scalar(counts, nctx, nsyms,
+        stride, bits, freq_out, derive60, ctxmap, qent_out,
+        table_out, set_kind, eg_order, count_order,
+        quant_shift, order, ab);
 }
 
 /* Transform gate (proto-v018 sampled estimate): histogram the
@@ -10126,6 +10200,13 @@ static void ad_encode_tile_both(tile_enc_job *job, size_t n,
     if (job->win_scheme[2] == 3 && job->win_scheme[0] == 4)
         ad_encode_tile_both_impl(job, n, s_out, s_cap, s_len,
                                  f_out, f_cap, f_len, 3, 4);
+    else if (job->win_scheme[2] == 8 &&
+             job->win_scheme[0] == 4)
+        /* v0.65: sign 8 is the footage winner on most
+         * frames; its pair with flag 4 gets the combined
+         * trial too (the impl's generic sign path). */
+        ad_encode_tile_both_impl(job, n, s_out, s_cap, s_len,
+                                 f_out, f_cap, f_len, 8, 4);
     else if (job->win_scheme[2] == 7 &&
              job->win_scheme[0] == 6)
         ad_encode_tile_both_impl(job, n, s_out, s_cap, s_len,
@@ -10199,7 +10280,29 @@ static void tile_phase_b(void *arg)
             size_t fad_len = 1;
 #if ZVX_CODEC25
             skip_flag = job->flag_skip && job->flag_trial;
-            if (skip_sign && skip_flag)
+            /* v0.65 encode speed: when both adaptive
+             * streams are trialled but only one rANS
+             * stream is skipped (the footage shape: sign
+             * skip proved, flag skip not armed), run the
+             * combined sign+flag trial before the fused
+             * pass instead of the sign trial before and
+             * the flag trial after it -- one forward walk
+             * of packed/aux/feat instead of two. The flag
+             * stream lands in the counts slot, which the
+             * fused pass does not touch; on any failure
+             * the pristine path below re-trials both, so
+             * streams and lengths are byte-identical.
+             * ZVX_V065_AD=0 restores the split trials
+             * (measurement switch). */
+            /* Combined only when the sign stream is
+             * skipped: assembly reads the sign stream
+             * from staging only under sign_skipped, and
+             * from job->tmp otherwise, so a flag-skip-
+             * only tile must keep the split trials. */
+            int v065_combined = skip_sign &&
+                job->flag_trial &&
+                getenv("ZVX_V065_AD") == NULL;
+            if (v065_combined)
                 ad_encode_tile_both(
                     job, n, staging_ad, 48 + 2 * n, &ad_len,
                     (uint8_t *)job->counts,
@@ -10247,6 +10350,8 @@ static void tile_phase_b(void *arg)
                     if (skip_flag) {
                         job->flag_ad_len = fad_len;
                         job->flag_skipped = 1;
+                    } else if (v065_combined) {
+                        job->flag_ad_len = fad_len;
                     } else if (job->flag_trial) {
                         job->flag_ad_len =
                             flag_ad_encode_tile(
@@ -20676,6 +20781,13 @@ static uint64_t __attribute__((aligned(64), hot,
     int c, s;
     uint16_t freq_row[ZVX_SYMS_YCOCG];
     uint16_t opt_row[ZVX_SYMS_YCOCG];
+    v065_mag_memo_entry *v065_slot = NULL;
+    uint64_t v065_q0 = 0, v065_t0 = 0;
+    int v065_memo = nsyms == 9 && stride == 9 &&
+                    derive60 == NULL;
+    if (v065_memo && v065_memo_on < 0)
+        v065_memo_on = getenv("ZVX_V065_MEMO") == NULL;
+    v065_memo = v065_memo && v065_memo_on;
     /* Boundary-snap candidate values (largest freq with a
      * given EGk length: (1<<k) * (2^(j+1) - 1)) with their
      * qent/table terms, built once per call. */
@@ -20836,6 +20948,35 @@ static uint64_t __attribute__((aligned(64), hot,
         const uint32_t *cc = counts + (size_t)c * stride;
         uint16_t *frow = freq_out ? freq_out + (size_t)c * nsyms
                                   : freq_row;
+        v065_slot = NULL;
+        if (v065_memo) {
+            uint64_t h = (uint64_t)cc[0] * 0x9e3779b97f4a7c15ull;
+            int j9;
+            uint32_t params =
+                (uint32_t)quant_shift |
+                ((uint32_t)eg_order << 4) |
+                ((uint32_t)set_kind << 8) |
+                ((uint32_t)count_order << 12);
+            for (j9 = 1; j9 < 9; j9++)
+                h = (h ^ (uint64_t)cc[j9] *
+                             0xbf58476d1ce4e5b9ull) *
+                    0x94d049bb133111ebull;
+            v065_slot =
+                &v065_mag_memo[(h >> 32) & 16383u];
+            if (v065_slot->params == params &&
+                memcmp(v065_slot->cnt, cc,
+                       9 * sizeof(uint32_t)) == 0 &&
+                (cc[0] | cc[1] | cc[2] | cc[3] | cc[4] |
+                 cc[5] | cc[6] | cc[7] | cc[8]) != 0) {
+                memcpy(frow, v065_slot->fr,
+                       9 * sizeof(uint16_t));
+                qent_tot += v065_slot->qent;
+                table_tot += v065_slot->table;
+                continue;
+            }
+            v065_q0 = qent_tot;
+            v065_t0 = table_tot;
+        }
         if (nsyms == 2 && derive60 == NULL) {
             /* Binary context (flag/sign schemes): the whole
              * computation is the normalized split vs the
@@ -21418,6 +21559,23 @@ static uint64_t __attribute__((aligned(64), hot,
             for (j = 0; j < npresent; j++)
                 frow[present[j]] =
                     (uint16_t)(frow[present[j]] << quant_shift);
+        if (v065_slot != NULL) {
+            int j9;
+            memcpy(v065_slot->cnt, cc,
+                   9 * sizeof(uint32_t));
+            for (j9 = 0; j9 < 9; j9++)
+                v065_slot->fr[j9] = 0;
+            for (j = 0; j < npresent; j++)
+                v065_slot->fr[present[j]] =
+                    frow[present[j]];
+            v065_slot->params =
+                (uint32_t)quant_shift |
+                ((uint32_t)eg_order << 4) |
+                ((uint32_t)set_kind << 8) |
+                ((uint32_t)count_order << 12);
+            v065_slot->qent = qent_tot - v065_q0;
+            v065_slot->table = table_tot - v065_t0;
+        }
         }
         }
     }

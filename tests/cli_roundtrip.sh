@@ -180,3 +180,33 @@ PYEOF
 cmp "$TMP/alpha.raw" "$TMP/alphaa-out.raw"
 cmp "$TMP/test.pcm" "$TMP/alphaa-out.pcm"
 echo "cli alpha+audio ok: container v35 round-trip bit-exact"
+
+# Flag-skip-only adaptive shape (v0.65 review regression):
+# forcing flag skip without sign skip must produce the
+# identical, decodable file as the default encode.
+python3 - "$TMP/tex.raw" <<'PYEOF'
+import sys
+w, h, frames = 640, 480, 6
+state = 123456789
+def rnd():
+    global state
+    state = (state * 1103515245 + 12345) & 0x7fffffff
+    return state >> 16
+with open(sys.argv[1], "wb") as f:
+    for n in range(frames):
+        for y in range(h):
+            row = bytearray()
+            for x in range(w):
+                base = (x * 3 + y * 5 + n * 7) % 256
+                row += bytes(((base + rnd() % 17) % 256,
+                              (base // 2 + rnd() % 13) % 256,
+                              (255 - base + rnd() % 11) % 256))
+            f.write(row)
+PYEOF
+ZVX_THREADS=1 "$ZVXENC" -w 640 -h 480 -r 30 -o "$TMP/tex.zvx" "$TMP/tex.raw"
+ZVX_THREADS=1 ZVX_FLAG_AD_SKIP=1 ZVX_SIGN_AD_SKIP=0 \
+    "$ZVXENC" -w 640 -h 480 -r 30 -o "$TMP/tex-flagskip.zvx" "$TMP/tex.raw"
+cmp "$TMP/tex.zvx" "$TMP/tex-flagskip.zvx"
+"$ZVXDEC" -o "$TMP/tex-out.raw" "$TMP/tex-flagskip.zvx"
+cmp "$TMP/tex.raw" "$TMP/tex-out.raw"
+echo "cli flag-skip-only ok: identical to default, round-trip bit-exact"

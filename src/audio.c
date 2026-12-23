@@ -3311,6 +3311,85 @@ ADAPT_DEC_FN(adapt_dec5, 5)
 #undef AD_BIT_LOCAL
 
 
+
+#if AUDIO_HAVE_AVX2_RT
+/* AVX2/FMA block residuals for the adaptive encode/costing
+ * trial loops (v0.65 encode speed only). Fills prim[0..bn)
+ * with residuals x[idx] - pred(idx) for idx = first_idx..,
+ * pred rounded iff round_prim, and, when sec is non-NULL,
+ * sec[0..bn) with the rounded residuals (the mode >= 4
+ * cache when prim holds the unrounded mode < 4 residuals,
+ * or a second copy of the rounded residuals). Prediction
+ * sums are exact integers in double (int16 coef, |x| < 2^25,
+ * order <= 64: every product below 2^39 and every partial
+ * sum below 2^45), so each residual is identical to the
+ * scalar predict_r / predict_both result, as in
+ * lpc_hist_avx2. Blocks bound the waste when a trial
+ * aborts early: at most one block of residuals past the
+ * abort point is computed, into the same cache arrays the
+ * scalar loop would have filled (done flags are only set
+ * after a complete loop, exactly as before). */
+static __attribute__((target("avx2,fma"))) void
+adapt_resid_block_avx2(const int32_t *x, size_t first_idx,
+                       size_t bn, const int16_t *coef, int order,
+                       int shift, int round_prim, int64_t *prim,
+                       int64_t *sec)
+{
+    double sums[256];
+    size_t i;
+    int j;
+    for (i = 0; i < bn; i++)
+        sums[i] = 0;
+    for (j = 0; j < order; j++) {
+        __m256d cd = _mm256_set1_pd((double)coef[j]);
+        const int32_t *xp = x + first_idx - 1 - (size_t)j;
+        i = 0;
+        for (; i + 4 <= bn; i += 4) {
+            __m256d xv = _mm256_cvtepi32_pd(
+                _mm_loadu_si128((const __m128i *)(xp + i)));
+            _mm256_storeu_pd(sums + i,
+                             _mm256_fmadd_pd(
+                                 cd, xv,
+                                 _mm256_loadu_pd(sums + i)));
+        }
+        for (; i < bn; i++)
+            sums[i] += (double)coef[j] * (double)xp[i];
+    }
+    for (i = 0; i < bn; i++) {
+        int64_t sum = (int64_t)sums[i];
+        int64_t xv = x[first_idx + i];
+        int64_t rr = xv - floor_shift(
+            shift > 0 ? sum + (1ll << (shift - 1)) : sum,
+            shift);
+        prim[i] = round_prim ? rr
+                             : xv - floor_shift(sum, shift);
+        if (sec != NULL)
+            sec[i] = rr;
+    }
+}
+static int adapt_resid_avx_ok(int type, int order)
+{
+    return type >= 4 && order >= 8 && audio_cpu_avx2_fma();
+}
+#else
+static int adapt_resid_avx_ok(int type, int order)
+{
+    (void)type;
+    (void)order;
+    return 0;
+}
+static void adapt_resid_block_avx2(const int32_t *x,
+                                   size_t first_idx, size_t bn,
+                                   const int16_t *coef, int order,
+                                   int shift, int round_prim,
+                                   int64_t *prim, int64_t *sec)
+{
+    (void)x; (void)first_idx; (void)bn; (void)coef;
+    (void)order; (void)shift; (void)round_prim;
+    (void)prim; (void)sec; /* never called: gate is AVX2-only */
+}
+#endif
+
 /* Encode one channel substream in entropy mode 2, 3 or 4
  * using a predictor candidate. Returns bytes written
  * or 0. w_max is a provable win bound from the caller:
@@ -3434,13 +3513,35 @@ static size_t encode_channel_adaptive(const int32_t *x, size_t n,
                          *resid4_done;                               \
         int fill4 = MODE < 4 && resid4 != NULL && !*resid4_done &&   \
                     !use_resid;                                      \
-        for (i = 0; i < rn; i++) {                                   \
+        int64_t rbuf[256];                                           \
+        int64_t *prim = resid != NULL ? resid                        \
+                        : MODE >= 4 && resid4 != NULL ? resid4       \
+                                                      : rbuf;        \
+        int64_t *sec = fill4 ? resid4                                \
+                       : MODE >= 4 && resid != NULL &&               \
+                                 resid4 != NULL                      \
+                             ? resid4                                \
+                             : NULL;                                 \
+        int use_avx = !use_resid && !use_resid4 &&                   \
+                      adapt_resid_avx_ok(ch->type, ch->order);       \
+        size_t bs;                                                   \
+        for (bs = 0; bs < rn; bs += 256) {                           \
+          size_t be = bs + 256 < rn ? bs + 256 : rn;                 \
+          if (use_avx)                                               \
+            adapt_resid_block_avx2(                                  \
+                x, (size_t)ch->order + bs, be - bs, ch->coef,        \
+                ch->order, ch->shift, MODE >= 4,                     \
+                prim == rbuf ? rbuf : prim + bs,                     \
+                sec != NULL ? sec + bs : NULL);                      \
+          for (i = bs; i < be; i++) {                                \
             int64_t r;                                               \
             int pc_next = 0;                                         \
             if (use_resid4) {                                        \
                 r = resid4[i];                                       \
             } else if (use_resid) {                                  \
                 r = resid[i];                                        \
+            } else if (use_avx) {                                    \
+                r = prim == rbuf ? rbuf[i - bs] : prim[i];           \
             } else {                                                 \
                 size_t idx = (size_t)ch->order + i;                  \
                 if (fill4) {                                         \
@@ -3489,24 +3590,28 @@ static size_t encode_channel_adaptive(const int32_t *x, size_t n,
                                  : 128 + ((pc * 3 + s1) * 3 + s2) * 3 \
                                        + s3,                         \
                        r > 0);                                       \
-                for (j = 0; j < bl - 1; j++)                         \
-                    AE_BIT(&ae, &st, cbase + (j > 11 ? 11 : j) * cstep, 1);  \
-                AE_BIT(&ae, &st,                                     \
-                       cbase + (bl - 1 > 11 ? 11 : bl - 1) * cstep, 0);      \
-                for (j = bl - 2; j >= 0; j--) {                      \
-                    int dist = bl - 2 - j;                           \
-                    int hi = (int)((m >> (j + 1)) & 1u);             \
-                    if (dist > 6)                                    \
-                        dist = 6;                                    \
-                    AE_BIT(&ae, &st,                                 \
-                           MODE == 2                                 \
-                               ? lbase + (dist * 2 + hi)             \
-                               : MODE >= 4                           \
-                               ? lbase + ((dist * 2 + hi) * 5 +      \
-                                          (j > 4 ? 4 : j))   \
-                               : lbase + (dist * 2 + hi) * 3         \
-                                     + (j > 2 ? 2 : j),              \
-                           (int)((m >> j) & 1u));                    \
+                {                                                    \
+                    int cctx = cbase, dist = 0;                      \
+                    for (j = 0; j < bl - 1; j++) {                   \
+                        AE_BIT(&ae, &st, cctx, 1);                   \
+                        if (j < 11)                                  \
+                            cctx += cstep;                           \
+                    }                                                \
+                    AE_BIT(&ae, &st, cctx, 0);                       \
+                    for (j = bl - 2; j >= 0; j--) {                  \
+                        int hi = (int)((m >> (j + 1)) & 1u);         \
+                        AE_BIT(&ae, &st,                             \
+                               MODE == 2                             \
+                                   ? lbase + (dist * 2 + hi)         \
+                                   : MODE >= 4                       \
+                                   ? lbase + ((dist * 2 + hi) * 5 +  \
+                                              (j > 4 ? 4 : j))       \
+                                   : lbase + (dist * 2 + hi) * 3     \
+                                         + (j > 2 ? 2 : j),          \
+                               (int)((m >> j) & 1u));                \
+                        if (dist < 6)                                \
+                            dist++;                                  \
+                    }                                                \
                 }                                                    \
             }                                                        \
             if (ae.err)                                              \
@@ -3549,6 +3654,7 @@ static size_t encode_channel_adaptive(const int32_t *x, size_t n,
             s3 = s2;                                                 \
             s2 = s1;                                                 \
             s1 = r < 0 ? 0 : r == 0 ? 1 : 2;                         \
+        }                                                            \
         }                                                            \
         filled4 = fill4 || MODE >= 4;                                \
     } while (0)

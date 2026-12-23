@@ -11,7 +11,7 @@ decodes faster.
 
 | | |
 |---|---|
-| **Version** | v0.64 (container v35 with audio; v32/v3 video-only) |
+| **Version** | v0.65 (container v35 with audio; v32/v3 video-only) |
 | **Extension / magic** | `.zvx` / `ZVX1` |
 | **Implementation** | C11, no dependencies |
 | **License** | MIT |
@@ -255,6 +255,22 @@ ERR_BUFFER. Intra residuals are now wrapped modulo the
 alphabet size and unwrapped on decode (a no-op for every
 previously valid pixel, so bench output is unchanged);
 a correlated-noise regression test covers it.
+v0.65 is speed recovery only, bitstream unchanged
+(containers v35/v32/v3, every output byte-identical to
+v0.64, bench sizes unchanged: footage 24,831,859 bytes,
+29.94% of raw, 0.85x FFV1). Audio encode is ~5-11%
+faster at levels 4-8 (interleaved A/B median of 5:
+music16 level 4 0.915x, speech16 level 4 0.891x, music
+wasted24 level 8 0.911x v0.64): adaptive trial/costing
+residuals now use exact AVX2/FMA 256-sample block
+prediction (same exactness argument as v0.64 decode,
+scalar fallback), and the magnitude-class context walk
+is incremental. Video encode is ~0.7-1.4% faster
+single-thread on footage/texture: magnitude-row results
+in exact_cost are memoised (a pure function of the 9
+counts + quant/eg/kind; ~20% hit rate on footage), and
+the sign/flag adaptive trial runs combined in the skip
+path. Decode untouched.
 v0.64 is speed recovery only, bitstream unchanged
 (containers v35/v32/v3, every output byte-identical to
 v0.63, bench sizes unchanged: footage 24,831,859 bytes,
@@ -1045,13 +1061,17 @@ ideas that were measured and rejected, is in [SPEC.md](SPEC.md).
 
 ZVX is developed in small, measured, incremental releases
 (v0.2, v0.3, …), each one benchmarked against FFV1 and lossless
-x264rgb before it ships. Current state: **v0.64** — smaller than
+x264rgb before it ships. Current state: **v0.65** — smaller than
 FFV1 on real footage (0.85×), still slower; closing the speed
-gap is the active work. (v0.64 is byte-identical speed
-recovery: adaptive audio decode 0.943-0.982x v0.63 by
-per-mode residual loops + exact AVX2/FMA LPC prediction,
-sizes unchanged; video present-row tracking measured
-slower and rejected. v0.63, container v35 with
+gap is the active work. (v0.65 is byte-identical speed
+recovery: audio encode 0.89-0.95x v0.64 at levels 4-8
+(exact AVX2/FMA adaptive-trial residuals), video encode
+~0.7-1.4% faster on footage/texture (exact_cost
+magnitude-row memo), sizes unchanged. v0.64 is
+byte-identical speed recovery: adaptive audio decode
+0.943-0.982x v0.63 by per-mode residual loops + exact
+AVX2/FMA LPC prediction, sizes unchanged; video
+present-row tracking measured slower and rejected. v0.63, container v35 with
 audio, adds mode-4-context wasted-bits audio payload
 v9: 16-in-24-bit material -0.29% aggregate vs v0.62,
 beating FLAC-12 on the wasted suite, encode +9-19%
