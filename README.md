@@ -11,7 +11,7 @@ decodes faster.
 
 | | |
 |---|---|
-| **Version** | v0.66 (container v36 with audio; v32/v3 video-only) |
+| **Version** | v0.67 (container v36 with audio; v32/v3 video-only) |
 | **Extension / magic** | `.zvx` / `ZVX1` |
 | **Implementation** | C11, no dependencies |
 | **License** | MIT |
@@ -255,6 +255,30 @@ ERR_BUFFER. Intra residuals are now wrapped modulo the
 alphabet size and unwrapped on decode (a no-op for every
 previously valid pixel, so bench output is unchanged);
 a correlated-noise regression test covers it.
+v0.67 is speed recovery only, bitstream unchanged,
+every output byte-identical to v0.66 (bench sizes
+unchanged, footage still 29.94% of raw, 0.85x FFV1,
+0.53x x264rgb). Video encode is faster: exact_cost
+(20.7% of footage encode, 45.7% of texture encode;
+snap+swap ~60-70% of it) now tracks only best
+gain/loss in the swap scan and rescans runner-ups
+only when needed, prunes the binary split search
+with a one-multiply bound, and reads Exp-Golomb
+marginals from a difference table -- footage encode
+0.959x, texture 0.913x, pan/noise 0.986x, ball
+neutral, single-thread interleaved A/B; decode
+untouched. Audio encode is 0.966-0.992x at levels
+8-9 (level 4 neutral) and decode
+0.942-0.980x v0.66: the mode 4/5 parent-context and
+rate-bump tables became closed forms passed from
+the call sites (both 2,544-entry tables deleted,
+formulas verified entry-by-entry, exact even on
+corrupt streams), plus a defensive extra_std
+shifted-pool consistency guard (the fallback it
+covers proved unreachable; byte-identical). The
+union pool (unshifted + shifted extras at level 9)
+was measured at -0.19% best (speech 8-in-16) for
++3-9% level-9 encode and rejected.
 v0.66 adds container v36 for streams with audio (every
 video type; video-only files stay v32 8-bit RGB / v3
 HDR/alpha, byte-identical to v0.58; v1-v35 files still
@@ -1100,9 +1124,15 @@ ideas that were measured and rejected, is in [SPEC.md](SPEC.md).
 
 ZVX is developed in small, measured, incremental releases
 (v0.2, v0.3, …), each one benchmarked against FFV1 and lossless
-x264rgb before it ships. Current state: **v0.66** — smaller than
+x264rgb before it ships. Current state: **v0.67** — smaller than
 FFV1 on real footage (0.85×), still slower; closing the speed
-gap is the active work. (v0.66, container v36 with
+gap is the active work. (v0.67 is byte-identical
+speed recovery: video encode 0.959x footage /
+0.913x texture single-thread (exact_cost swap-scan
+and split-search trims), audio encode 0.966-0.992x
+at levels 8-9 (level 4 neutral) and decode
+0.942-0.980x v0.66 (parent-context
+closed forms), sizes unchanged. v0.66, container v36 with
 audio, adds shifted-stream standard-candidate audio
 payload v10 (modes 9/10): 8-in-16-bit music -6.10%,
 piano -7.11%, ambient -6.58% vs v0.65 level 8,

@@ -6264,6 +6264,14 @@ static void tile_residuals(const uint8_t *rgb, const uint8_t *ref,
  * formulas computed. exact_cost_counts is only ever
  * called with bits == cost_bits. */
 static int32_t cost_dbits[8][4097];
+/* eg_dtab[order][f] = eg<order>_tab[f] - eg<order>_tab[f - 1]
+ * for f >= 1, built in tables_init (v0.67 encode speed):
+ * the freq-opt gain/loss marginals read one difference
+ * instead of two eg_tab entries and a subtraction; the loss
+ * EG term eg_tab[f - 2] - eg_tab[f - 1] is -eg_dtab[f - 1].
+ * Values are exactly the differences the marginal formulas
+ * computed. */
+static int8_t eg_dtab[11][4098];
 
 #if ZVX_HAVE_AVX2_RT
 /* AVX2 present scan (v0.45 encode speed): 32 counts per
@@ -6580,6 +6588,17 @@ static uint64_t exact_cost_counts_scalar(const uint32_t *counts, int nctx,
                             : eg_order == 9 ? eg9_tab
                             : eg_order == 10 ? eg10_tab
                                              : eg4_tab;
+    const int8_t *eg_d = eg_order == 0 ? eg_dtab[0]
+                         : eg_order == 1 ? eg_dtab[1]
+                         : eg_order == 2 ? eg_dtab[2]
+                         : eg_order == 3 ? eg_dtab[3]
+                         : eg_order == 5 ? eg_dtab[5]
+                         : eg_order == 6 ? eg_dtab[6]
+                         : eg_order == 7 ? eg_dtab[7]
+                         : eg_order == 8 ? eg_dtab[8]
+                         : eg_order == 9 ? eg_dtab[9]
+                         : eg_order == 10 ? eg_dtab[10]
+                                          : eg_dtab[4];
     const int psize = 4096 >> quant_shift;
     uint64_t qent_tot = 0, table_tot = 0;
     int c, s;
@@ -6884,27 +6903,55 @@ static uint64_t exact_cost_counts_scalar(const uint32_t *counts, int nctx,
                  * v of each EG length: (1 << eg_order) *
                  * (2^m - 1) + 1. */
                 int bi, d;
+                /* v0.67 encode speed: track the winning
+                 * candidate's table bits (the fstar loop
+                 * and the precomputed bcand_tab already
+                 * evaluate them) instead of recomputing
+                 * BIN_TB_Q(f1_best) afterwards; and prune
+                 * boundary candidates whose larger-count
+                 * qent term alone reaches best -- the
+                 * remaining terms are nonnegative, so such
+                 * a candidate cannot strictly improve and
+                 * ties never replace. Same best/f1_best/
+                 * table_opt. */
+                const uint32_t *b_big =
+                    c1 >= c0 ? bcand_b1 : bcand_b0;
+                const uint32_t *b_small =
+                    c1 >= c0 ? bcand_b0 : bcand_b1;
+                uint32_t c_big = c1 >= c0 ? c1 : c0;
+                uint32_t c_small = c1 >= c0 ? c0 : c1;
                 best = UINT64_MAX;
                 f1_best = f1_norm;
+                table_opt = 0;
                 for (d = -2; d <= 2; d++) {
                     int f1 = fstar + d, f0;
                     uint64_t cost;
+                    size_t tab_q;
                     if (f1 < 1 || f1 > psize - 1)
                         continue;
                     f0 = psize - f1;
-                    cost = (uint64_t)c0 *
-                               bits[f0 << quant_shift] +
-                           (uint64_t)c1 *
-                               bits[f1 << quant_shift] +
-                           (uint64_t)BIN_TB_Q(f1) *
-                               COST_SCALE;
+                    {
+                        uint64_t part =
+                            (uint64_t)c_big *
+                            bits[(c1 >= c0 ? f1 : f0)
+                                 << quant_shift];
+                        if (part >= best)
+                            continue;
+                        tab_q = (size_t)BIN_TB_Q(f1);
+                        cost = part +
+                               (uint64_t)c_small *
+                                   bits[(c1 >= c0 ? f0 : f1)
+                                        << quant_shift] +
+                               (uint64_t)tab_q * COST_SCALE;
+                    }
                     if (cost < best) {
                         best = cost;
                         f1_best = f1;
+                        table_opt = tab_q;
                     }
                 }
                 for (bi = 0; bi < nbcand; bi++) {
-                    uint64_t cost;
+                    uint64_t cost, part;
                     if (bcand_tab[bi] == UINT64_MAX)
                         continue;
                     /* Already evaluated in the fstar +- 2
@@ -6913,16 +6960,20 @@ static uint64_t exact_cost_counts_scalar(const uint32_t *counts, int nctx,
                     if (bcand[bi] >= fstar - 2 &&
                         bcand[bi] <= fstar + 2)
                         continue;
-                    cost = (uint64_t)c0 * bcand_b0[bi] +
-                           (uint64_t)c1 * bcand_b1[bi] +
+                    part = (uint64_t)c_big * b_big[bi];
+                    if (part >= best)
+                        continue;
+                    cost = part +
+                           (uint64_t)c_small * b_small[bi] +
                            bcand_tab[bi];
                     if (cost < best) {
                         best = cost;
                         f1_best = bcand[bi];
+                        table_opt = (size_t)(bcand_tab[bi] /
+                                             COST_SCALE);
                     }
                 }
             }
-            table_opt = (size_t)BIN_TB_Q(f1_best);
             qent_opt = best - (uint64_t)table_opt * COST_SCALE;
             if (qent_opt + (uint64_t)table_opt * COST_SCALE <
                 qent_norm + (uint64_t)table_norm * COST_SCALE) {
@@ -7227,10 +7278,8 @@ static uint64_t exact_cost_counts_scalar(const uint32_t *counts, int nctx,
                               : (int64_t)cc[s] *
                                         cost_dbits[quant_shift][f] -
                                     (int64_t)COST_SCALE *
-                                        (s == last_s
-                                             ? 0
-                                             : eg_tab[f] -
-                                                   eg_tab[f - 1]);
+                                        (s == last_s ? 0
+                                                     : eg_d[f]);
                 loss[j] = f <= 1
                               ? INT64_MAX / 4
                               : (int64_t)cc[s] *
@@ -7239,51 +7288,56 @@ static uint64_t exact_cost_counts_scalar(const uint32_t *counts, int nctx,
                                     (int64_t)COST_SCALE *
                                         (s == last_s
                                              ? 0
-                                             : eg_tab[f - 2] -
-                                                   eg_tab[f - 1]);
+                                             : -eg_d[f - 1]);
             }
             for (iter = 0; iter < 96; iter++) {
-                int bj = -1, bi2 = -1;
+                int bj, bi2;
                 int bj_pos = -1, bi_pos = -1;
-                int sg_pos = -1, sl_pos = -1;
                 int64_t best_gain = INT64_MIN / 4;
                 int64_t best_loss = INT64_MAX / 4;
-                int64_t second_gain = INT64_MIN / 4;
-                int64_t second_loss = INT64_MAX / 4;
-                /* Runner-up positions tracked during the
-                 * scan (first position attaining the
-                 * second value among positions other than
-                 * the winner's -- exactly what the former
-                 * runner-up rescan found), so the
-                 * bj == bi2 case needs no second pass. */
+                /* v0.67 encode speed: the per-iteration
+                 * scan tracks only the best gain/loss
+                 * (first position attaining each, as
+                 * before). The runner-ups are needed only
+                 * when bj == bi2; they are rescanned then
+                 * (first position other than the winner
+                 * attaining the runner-up value -- exactly
+                 * what tracking them during the scan
+                 * found), so every swap choice, tie rule
+                 * and frequency is identical. */
                 for (j = 0; j < npresent; j++) {
                     if (gain[j] > best_gain) {
-                        second_gain = best_gain;
-                        sg_pos = bj_pos;
                         best_gain = gain[j];
-                        bj = present[j];
                         bj_pos = j;
-                    } else if (gain[j] > second_gain) {
-                        second_gain = gain[j];
-                        sg_pos = j;
                     }
                     if (loss[j] < best_loss) {
-                        second_loss = best_loss;
-                        sl_pos = bi_pos;
                         best_loss = loss[j];
-                        bi2 = present[j];
                         bi_pos = j;
-                    } else if (loss[j] < second_loss) {
-                        second_loss = loss[j];
-                        sl_pos = j;
                     }
                 }
-                if (bj < 0 || bi2 < 0)
+                if (bj_pos < 0 || bi_pos < 0)
                     break;
+                bj = present[bj_pos];
+                bi2 = present[bi_pos];
                 if (bj == bi2) {
                     /* Same symbol cannot swap with itself;
                      * take the better of the two runner-up
                      * pairings. */
+                    int sg_pos = -1, sl_pos = -1;
+                    int64_t second_gain = INT64_MIN / 4;
+                    int64_t second_loss = INT64_MAX / 4;
+                    for (j = 0; j < npresent; j++) {
+                        if (j != bj_pos &&
+                            gain[j] > second_gain) {
+                            second_gain = gain[j];
+                            sg_pos = j;
+                        }
+                        if (j != bi_pos &&
+                            loss[j] < second_loss) {
+                            second_loss = loss[j];
+                            sl_pos = j;
+                        }
+                    }
                     if (best_gain - second_loss >=
                         second_gain - best_loss) {
                         best_loss = second_loss;
@@ -7337,14 +7391,14 @@ static uint64_t exact_cost_counts_scalar(const uint32_t *counts, int nctx,
                                 : (int64_t)cc[s] *
                                           cost_dbits[quant_shift][f] -
                                       (int64_t)COST_SCALE *
-                                          (s == last_s ? 0 : eg_tab[f] - eg_tab[f - 1]);
+                                          (s == last_s ? 0 : eg_d[f]);
                         loss[pos2[t2]] =
                             f <= 1
                                 ? INT64_MAX / 4
                                 : (int64_t)cc[s] *
                                           cost_dbits[quant_shift][f - 1] +
                                       (int64_t)COST_SCALE *
-                                          (s == last_s ? 0 : eg_tab[f - 2] - eg_tab[f - 1]);
+                                          (s == last_s ? 0 : -eg_d[f - 1]);
                     }
                 }
             }
@@ -16254,6 +16308,20 @@ static void tables_init(void)
         eg10_tab[f] = (uint8_t)egk_bits((uint32_t)f, 10);
         bin_tb16_tab[f] = (uint8_t)bin_table_bits(f);
     }
+    {
+        static const uint8_t *const eg_tabs[11] = {
+            eg0_tab, eg1_tab, eg2_tab, eg3_tab, eg4_tab,
+            eg5_tab, eg6_tab, eg7_tab, eg8_tab, eg9_tab,
+            eg10_tab
+        };
+        int o;
+        for (o = 0; o < 11; o++) {
+            eg_dtab[o][0] = 0;
+            for (f = 1; f <= 4096; f++)
+                eg_dtab[o][f] = (int8_t)(eg_tabs[o][f] -
+                                         eg_tabs[o][f - 1]);
+        }
+    }
     for (f = 0; f < 378; f++) {
         mag3_tab[f] = (uint16_t)(mag_s0_tab[f] * 15);
         mag4_tab[f] = (uint16_t)(mag_s0_tab[f] * 21);
@@ -20776,6 +20844,17 @@ static uint64_t __attribute__((aligned(64), hot,
                             : eg_order == 9 ? eg9_tab
                             : eg_order == 10 ? eg10_tab
                                              : eg4_tab;
+    const int8_t *eg_d = eg_order == 0 ? eg_dtab[0]
+                         : eg_order == 1 ? eg_dtab[1]
+                         : eg_order == 2 ? eg_dtab[2]
+                         : eg_order == 3 ? eg_dtab[3]
+                         : eg_order == 5 ? eg_dtab[5]
+                         : eg_order == 6 ? eg_dtab[6]
+                         : eg_order == 7 ? eg_dtab[7]
+                         : eg_order == 8 ? eg_dtab[8]
+                         : eg_order == 9 ? eg_dtab[9]
+                         : eg_order == 10 ? eg_dtab[10]
+                                          : eg_dtab[4];
     const int psize = 4096 >> quant_shift;
     uint64_t qent_tot = 0, table_tot = 0;
     int c, s;
@@ -21080,27 +21159,55 @@ static uint64_t __attribute__((aligned(64), hot,
                  * v of each EG length: (1 << eg_order) *
                  * (2^m - 1) + 1. */
                 int bi, d;
+                /* v0.67 encode speed: track the winning
+                 * candidate's table bits (the fstar loop
+                 * and the precomputed bcand_tab already
+                 * evaluate them) instead of recomputing
+                 * BIN_TB_Q(f1_best) afterwards; and prune
+                 * boundary candidates whose larger-count
+                 * qent term alone reaches best -- the
+                 * remaining terms are nonnegative, so such
+                 * a candidate cannot strictly improve and
+                 * ties never replace. Same best/f1_best/
+                 * table_opt. */
+                const uint32_t *b_big =
+                    c1 >= c0 ? bcand_b1 : bcand_b0;
+                const uint32_t *b_small =
+                    c1 >= c0 ? bcand_b0 : bcand_b1;
+                uint32_t c_big = c1 >= c0 ? c1 : c0;
+                uint32_t c_small = c1 >= c0 ? c0 : c1;
                 best = UINT64_MAX;
                 f1_best = f1_norm;
+                table_opt = 0;
                 for (d = -2; d <= 2; d++) {
                     int f1 = fstar + d, f0;
                     uint64_t cost;
+                    size_t tab_q;
                     if (f1 < 1 || f1 > psize - 1)
                         continue;
                     f0 = psize - f1;
-                    cost = (uint64_t)c0 *
-                               bits[f0 << quant_shift] +
-                           (uint64_t)c1 *
-                               bits[f1 << quant_shift] +
-                           (uint64_t)BIN_TB_Q(f1) *
-                               COST_SCALE;
+                    {
+                        uint64_t part =
+                            (uint64_t)c_big *
+                            bits[(c1 >= c0 ? f1 : f0)
+                                 << quant_shift];
+                        if (part >= best)
+                            continue;
+                        tab_q = (size_t)BIN_TB_Q(f1);
+                        cost = part +
+                               (uint64_t)c_small *
+                                   bits[(c1 >= c0 ? f0 : f1)
+                                        << quant_shift] +
+                               (uint64_t)tab_q * COST_SCALE;
+                    }
                     if (cost < best) {
                         best = cost;
                         f1_best = f1;
+                        table_opt = tab_q;
                     }
                 }
                 for (bi = 0; bi < nbcand; bi++) {
-                    uint64_t cost;
+                    uint64_t cost, part;
                     if (bcand_tab[bi] == UINT64_MAX)
                         continue;
                     /* Already evaluated in the fstar +- 2
@@ -21109,16 +21216,20 @@ static uint64_t __attribute__((aligned(64), hot,
                     if (bcand[bi] >= fstar - 2 &&
                         bcand[bi] <= fstar + 2)
                         continue;
-                    cost = (uint64_t)c0 * bcand_b0[bi] +
-                           (uint64_t)c1 * bcand_b1[bi] +
+                    part = (uint64_t)c_big * b_big[bi];
+                    if (part >= best)
+                        continue;
+                    cost = part +
+                           (uint64_t)c_small * b_small[bi] +
                            bcand_tab[bi];
                     if (cost < best) {
                         best = cost;
                         f1_best = bcand[bi];
+                        table_opt = (size_t)(bcand_tab[bi] /
+                                             COST_SCALE);
                     }
                 }
             }
-            table_opt = (size_t)BIN_TB_Q(f1_best);
             qent_opt = best - (uint64_t)table_opt * COST_SCALE;
             if (qent_opt + (uint64_t)table_opt * COST_SCALE <
                 qent_norm + (uint64_t)table_norm * COST_SCALE) {
@@ -21423,10 +21534,8 @@ static uint64_t __attribute__((aligned(64), hot,
                               : (int64_t)cc[s] *
                                         cost_dbits[quant_shift][f] -
                                     (int64_t)COST_SCALE *
-                                        (s == last_s
-                                             ? 0
-                                             : eg_tab[f] -
-                                                   eg_tab[f - 1]);
+                                        (s == last_s ? 0
+                                                     : eg_d[f]);
                 loss[j] = f <= 1
                               ? INT64_MAX / 4
                               : (int64_t)cc[s] *
@@ -21435,51 +21544,56 @@ static uint64_t __attribute__((aligned(64), hot,
                                     (int64_t)COST_SCALE *
                                         (s == last_s
                                              ? 0
-                                             : eg_tab[f - 2] -
-                                                   eg_tab[f - 1]);
+                                             : -eg_d[f - 1]);
             }
             for (iter = 0; iter < 96; iter++) {
-                int bj = -1, bi2 = -1;
+                int bj, bi2;
                 int bj_pos = -1, bi_pos = -1;
-                int sg_pos = -1, sl_pos = -1;
                 int64_t best_gain = INT64_MIN / 4;
                 int64_t best_loss = INT64_MAX / 4;
-                int64_t second_gain = INT64_MIN / 4;
-                int64_t second_loss = INT64_MAX / 4;
-                /* Runner-up positions tracked during the
-                 * scan (first position attaining the
-                 * second value among positions other than
-                 * the winner's -- exactly what the former
-                 * runner-up rescan found), so the
-                 * bj == bi2 case needs no second pass. */
+                /* v0.67 encode speed: the per-iteration
+                 * scan tracks only the best gain/loss
+                 * (first position attaining each, as
+                 * before). The runner-ups are needed only
+                 * when bj == bi2; they are rescanned then
+                 * (first position other than the winner
+                 * attaining the runner-up value -- exactly
+                 * what tracking them during the scan
+                 * found), so every swap choice, tie rule
+                 * and frequency is identical. */
                 for (j = 0; j < npresent; j++) {
                     if (gain[j] > best_gain) {
-                        second_gain = best_gain;
-                        sg_pos = bj_pos;
                         best_gain = gain[j];
-                        bj = present[j];
                         bj_pos = j;
-                    } else if (gain[j] > second_gain) {
-                        second_gain = gain[j];
-                        sg_pos = j;
                     }
                     if (loss[j] < best_loss) {
-                        second_loss = best_loss;
-                        sl_pos = bi_pos;
                         best_loss = loss[j];
-                        bi2 = present[j];
                         bi_pos = j;
-                    } else if (loss[j] < second_loss) {
-                        second_loss = loss[j];
-                        sl_pos = j;
                     }
                 }
-                if (bj < 0 || bi2 < 0)
+                if (bj_pos < 0 || bi_pos < 0)
                     break;
+                bj = present[bj_pos];
+                bi2 = present[bi_pos];
                 if (bj == bi2) {
                     /* Same symbol cannot swap with itself;
                      * take the better of the two runner-up
                      * pairings. */
+                    int sg_pos = -1, sl_pos = -1;
+                    int64_t second_gain = INT64_MIN / 4;
+                    int64_t second_loss = INT64_MAX / 4;
+                    for (j = 0; j < npresent; j++) {
+                        if (j != bj_pos &&
+                            gain[j] > second_gain) {
+                            second_gain = gain[j];
+                            sg_pos = j;
+                        }
+                        if (j != bi_pos &&
+                            loss[j] < second_loss) {
+                            second_loss = loss[j];
+                            sl_pos = j;
+                        }
+                    }
                     if (best_gain - second_loss >=
                         second_gain - best_loss) {
                         best_loss = second_loss;
@@ -21533,14 +21647,14 @@ static uint64_t __attribute__((aligned(64), hot,
                                 : (int64_t)cc[s] *
                                           cost_dbits[quant_shift][f] -
                                       (int64_t)COST_SCALE *
-                                          (s == last_s ? 0 : eg_tab[f] - eg_tab[f - 1]);
+                                          (s == last_s ? 0 : eg_d[f]);
                         loss[pos2[t2]] =
                             f <= 1
                                 ? INT64_MAX / 4
                                 : (int64_t)cc[s] *
                                           cost_dbits[quant_shift][f - 1] +
                                       (int64_t)COST_SCALE *
-                                          (s == last_s ? 0 : eg_tab[f - 2] - eg_tab[f - 1]);
+                                          (s == last_s ? 0 : -eg_d[f - 1]);
                     }
                 }
             }
