@@ -1,7 +1,8 @@
 /* audio.h - lossless coded audio payload (container
  * v25 payload v1, v26 payload v2, v27 payload v3,
  * v28 payload v4, v29 payload v5, v31 payload v6,
- * v33 payload v7, v34 payload v8, v35 payload v9).
+ * v33 payload v7, v34 payload v8, v35 payload v9,
+ * v36 payload v10 at encode level 9).
  *
  * A coded audio frame payload replaces raw interleaved PCM
  * (16/24-bit little-endian, as in the audio descriptor) with:
@@ -46,8 +47,15 @@
  *     wasted-bits adaptive with mode 4 contexts, below);
  *     a v8 decoder rejects it because with bit 6 set at
  *     partition-order field 0 it requires entropy field
- *     1, 2 or 3.
- *     Payloads v3/v4/v5/v6/v7/v8/v9 must only be written
+ *     1, 2 or 3. Payload v10 is bits 7+6 set,
+ *     partition-order field 1, entropy field 1 (entropy
+ *     mode 9, wasted-bits adaptive with mode 5 contexts
+ *     and shifted-stream standard candidates, below) or
+ *     entropy field 0 (entropy mode 10, the same with
+ *     mode 4 contexts); a v9 decoder rejects each because
+ *     at partition-order field 1 it requires entropy
+ *     field 3.
+ *     Payloads v3/v4/v5/v6/v7/v8/v9/v10 must only be written
  *     into a container version that postdates them; the
  *     caller gates them via the encode level.
  *   uvarint nsamples (samples per channel, >= 1)
@@ -212,7 +220,9 @@
  * mode 5 candidate pool from the unshifted costing
  * (LPC coefficients are scale-invariant; costing or
  * generating candidates on the shifted stream was
- * measured and rejected -- no size gain, more CPU),
+ * measured and rejected at shifted depth 16 -- no size
+ * gain, more CPU; at shifted depth <= 8 the shifted
+ * standard candidates do win, see modes 9/10),
  * exact-chosen per frame against the
  * level 6 result, so a level-7 frame never regresses
  * against level 6. This is the adaptive counterpart of
@@ -230,6 +240,27 @@
  * candidate pool, exact-chosen per frame against the
  * level 7 result, so a level-8 frame never regresses
  * against level 7.
+ * Entropy modes 9 and 10 (payload v10) are the mode 7
+ * and mode 8 substreams with one encoder-side change:
+ * for a channel whose shifted depth (depth - waste) is
+ * at most 8, the two standard predictor candidates are
+ * the best context-Rice and best partitioned-Rice
+ * predictors costed on the shifted stream x >> waste
+ * instead of the unshifted stream (the extra candidates
+ * stay the unshifted ones; other channels keep the
+ * unshifted pool). At shifted depth <= 8 the unshifted
+ * Rice costing ranks predictors badly -- measured
+ * -6..-7% on 8-in-16-bit material from the shifted
+ * standard candidates, ~0 at shifted depth 10 and
+ * above, where the modes are not trialled -- while at
+ * larger shifted depths the unshifted pool is as good
+ * (see mode 7). The encoder trials mode 9 then mode 10
+ * at encode level 9, only for couplings where some
+ * channel has waste >= 1 at shifted depth <= 8,
+ * exact-chosen per frame against the level 8 result, so
+ * a level-9 frame never regresses against level 8. The
+ * substream format is identical to modes 7/8; only the
+ * header field values differ.
  *
  * The encoder exact-costs every predictor (fixed 0..3, LPC
  * orders 4/8/12/16/24/32 at shifts 11/13/15, constant), the
@@ -269,8 +300,11 @@
  * regresses against level 6. At encode level 8 the
  * mode-4-context wasted-bits mode 8 is trialled after
  * mode 7 and exact-chosen, so a level-8 frame never
- * regresses against level 7. Levels 0-7 output is
- * byte-identical to v0.62. */
+ * regresses against level 7. At encode level 9 the
+ * shifted-pool wasted-bits modes 9 and 10 are trialled
+ * after mode 8 and exact-chosen, so a level-9 frame
+ * never regresses against level 8. Levels 0-8 output is
+ * byte-identical to v0.65. */
 #ifndef ZVX_AUDIO_H
 #define ZVX_AUDIO_H
 
@@ -297,8 +331,10 @@
  * 5), 7 = payload v8 allowed (mode 7 wasted-bits
  * adaptive; exact choice against level 6), 8 = payload
  * v9 allowed (mode 8 wasted-bits adaptive with mode 4
- * contexts; exact choice against level 7). Levels 0-7
- * output is byte-identical to v0.62. The caller must
+ * contexts; exact choice against level 7), 9 = payload
+ * v10 allowed (modes 9/10 shifted-pool wasted-bits
+ * adaptive; exact choice against level 8). Levels 0-8
+ * output is byte-identical to v0.65. The caller must
  * pass the
  * level its container
  * version supports. */

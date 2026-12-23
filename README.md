@@ -11,7 +11,7 @@ decodes faster.
 
 | | |
 |---|---|
-| **Version** | v0.65 (container v35 with audio; v32/v3 video-only) |
+| **Version** | v0.66 (container v36 with audio; v32/v3 video-only) |
 | **Extension / magic** | `.zvx` / `ZVX1` |
 | **Implementation** | C11, no dependencies |
 | **License** | MIT |
@@ -255,6 +255,45 @@ ERR_BUFFER. Intra residuals are now wrapped modulo the
 alphabet size and unwrapped on decode (a no-op for every
 previously valid pixel, so bench output is unchanged);
 a correlated-noise regression test covers it.
+v0.66 adds container v36 for streams with audio (every
+video type; video-only files stay v32 8-bit RGB / v3
+HDR/alpha, byte-identical to v0.58; v1-v35 files still
+decode bit-exact): coded audio payload v10, entropy
+modes 9/10 at encode level 9, exact-chosen per frame
+against payload v9 and older, so no audio frame
+regresses and levels 0-8 are byte-identical to v0.65.
+Modes 9/10 are an encoder-pool variant of modes 7/8:
+the channel substream format is identical (u8 waste,
+then a mode 5 (mode 9) or mode 4 (mode 10) adaptive
+substream coding x >> waste at depth - waste), but
+when a channel has waste >= 1 and shifted depth <= 8
+-- 8-bit audio upconverted to 16-bit is the common
+case -- the two standard predictor candidates are
+costed on the shifted stream instead of the unshifted
+one, whose Rice costing pays the waste bits on every
+residual and ranks predictors by a criterion too
+distorted to pick the adaptive-optimal candidates at
+that depth. On realistic generated 8-in-16-bit
+material (10 s, 44.1 kHz) vs level 8: music -6.10%,
+piano -7.11%, ambient -6.58%, electronic -0.89%,
+speech -0.16%, rock identical, beating FLAC-12 by
+31.8-72.1% on that suite; 16-in-24-bit the same
+(music -6.10%, piano -7.11%); gated-off material
+(shifted depth > 8: 4/6-in-16-bit, 8-in-24-bit wasted,
+non-wasted) is byte-identical to level 8. Trade-off
+disclosed: level-9 encode 1.07-1.12x level 8 on
+qualifying material (two extra trial costing passes
+plus one shifted costing per distinct stream), gated-
+off material ~neutral; decode mostly faster where
+mode 9 displaces mode 8 (0.88-0.97x), mono speech
++1% disclosed. Video unchanged: a tail/old-mode row
+memo in exact_cost was implemented three ways and
+measured slower on footage/texture/pan (paired
+medians 0.96-0.99x; exact row repeats are only 4-7%
+on realistic content and the memo's presence costs
+more than the hits save), so it was rejected; bench
+sizes unchanged (footage 24,831,859 bytes, 29.94% of
+raw, 0.85x FFV1).
 v0.65 is speed recovery only, bitstream unchanged
 (containers v35/v32/v3, every output byte-identical to
 v0.64, bench sizes unchanged: footage 24,831,859 bytes,
@@ -1061,9 +1100,16 @@ ideas that were measured and rejected, is in [SPEC.md](SPEC.md).
 
 ZVX is developed in small, measured, incremental releases
 (v0.2, v0.3, …), each one benchmarked against FFV1 and lossless
-x264rgb before it ships. Current state: **v0.65** — smaller than
+x264rgb before it ships. Current state: **v0.66** — smaller than
 FFV1 on real footage (0.85×), still slower; closing the speed
-gap is the active work. (v0.65 is byte-identical speed
+gap is the active work. (v0.66, container v36 with
+audio, adds shifted-stream standard-candidate audio
+payload v10 (modes 9/10): 8-in-16-bit music -6.10%,
+piano -7.11%, ambient -6.58% vs v0.65 level 8,
+gated-off material identical, level-9 encode
+1.07-1.12x on qualifying material disclosed; video
+tail/old-mode row memo measured slower and rejected,
+sizes unchanged. v0.65 is byte-identical speed
 recovery: audio encode 0.89-0.95x v0.64 at levels 4-8
 (exact AVX2/FMA adaptive-trial residuals), video encode
 ~0.7-1.4% faster on footage/texture (exact_cost

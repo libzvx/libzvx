@@ -248,8 +248,8 @@ int main(int argc, char **argv)
         fprintf(stderr, "zvxenc: cannot write %s\n", out_path);
         goto done;
     }
-    /* Container v35 when the stream has audio (coded audio
-     * payload v9, every video type); video-only stays
+    /* Container v36 when the stream has audio (coded audio
+     * payload v10, every video type); video-only stays
      * byte-identical v32 (8-bit RGB) / v3 (HDR/alpha). */
     zvx_container_state_init(
         &cstate, zvx_container_version_for_stream(
@@ -372,7 +372,7 @@ int main(int argc, char **argv)
     }
 
     if (pcm != NULL && cstate.version >= 26) {
-        /* Coded audio (v35): 16384 samples per channel per
+        /* Coded audio (v36): 16384 samples per channel per
          * frame, exact-choice coded vs PCM per frame. The
          * segmented-Rice mode refreshes predictors inside
          * the frame, so large frames no longer lose the
