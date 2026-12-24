@@ -1236,6 +1236,7 @@ static int cost_channel_all(const int32_t *x, size_t n,
                     continue;
                 if (seg_mode) {
                     uint64_t lim, hlim;
+                    memset(ctx, 0, sizeof(ctx));
                     seg_prune_limits(cc, pmax, cand, 1, cand,
                                      depth, n - (size_t)cand,
                                      &lim, &hlim);
@@ -1275,6 +1276,7 @@ static int cost_channel_all(const int32_t *x, size_t n,
                     continue;
                 if (seg_mode) {
                     uint64_t lim[3], hlim[3];
+                    memset(ctx, 0, sizeof(ctx));
                     int pruned[3] = { 0, 0, 0 };
                     int any = 0;
                     for (v = 0; v < nv; v++) {
@@ -3828,7 +3830,7 @@ static size_t encode_channel_seg_adaptive(const int32_t *x,
     ae.acc = 0;
     ae.nbits = 0;
     ae.err = 0;
-#define SEG_ADAPT_LOOP(MODE, AE_BIT)                                  \
+#define SEG_ADAPT_LOOP(MODE, AE_BIT, COST)                                  \
     do {                                                              \
         int pc = 0, pc2 = 0, zpat = 15, s1 = 1, s2 = 1, s3 = 1;      \
         size_t si3, bs, idx;                                          \
@@ -3916,15 +3918,29 @@ static size_t encode_channel_seg_adaptive(const int32_t *x,
             if (ae.err)                                               \
                 return 0;                                             \
             if ((idx & 31) == 31) {                                   \
-                size_t alen_lb =                                      \
-                    (size_t)((8 * (ae.pos - bw.pos) +                 \
-                              (size_t)ae.nbits +                      \
-                              (size_t)ae.pending + 2 + 7) /           \
-                             8);                                      \
-                if (len_pos + uvarint_len((uint32_t)alen_lb) +        \
-                        warm_bytes + alen_lb >                        \
-                    w_max)                                            \
-                    return 0;                                         \
+                size_t alen_lb;                                       \
+                if (COST) {                                           \
+                    uint64_t acc_lo = ae.acc > ae.pending             \
+                                          ? ae.acc - ae.pending       \
+                                          : 0;                        \
+                    acc_lo = acc_lo > (4ull << 20)                    \
+                                 ? acc_lo - (4ull << 20)              \
+                                 : 0;                                 \
+                    alen_lb = (size_t)((acc_lo + (8ull << 20) - 1) /  \
+                                       (8ull << 20));                 \
+                    if (len_pos + 1 + warm_bytes + alen_lb > w_max)   \
+                        return 0;                                     \
+                } else {                                              \
+                    alen_lb =                                         \
+                        (size_t)((8 * (ae.pos - bw.pos) +             \
+                                  (size_t)ae.nbits +                  \
+                                  (size_t)ae.pending + 2 + 7) /       \
+                                 8);                                  \
+                    if (len_pos + uvarint_len((uint32_t)alen_lb) +    \
+                            warm_bytes + alen_lb >                    \
+                        w_max)                                        \
+                        return 0;                                     \
+                }                                                     \
             }                                                         \
             pc2 = pc;                                                 \
             pc = pc_next;                                             \
@@ -3937,10 +3953,9 @@ static size_t encode_channel_seg_adaptive(const int32_t *x,
         }                                                             \
     } while (0)
     if (ctx_mode == 5)
-        SEG_ADAPT_LOOP(5, ae_bit5);
+        SEG_ADAPT_LOOP(5, ae_bit5, 0);
     else
-        SEG_ADAPT_LOOP(4, ae_bit4);
-#undef SEG_ADAPT_LOOP
+        SEG_ADAPT_LOOP(4, ae_bit4, 0);
     if (ae_finish(&ae) == 0)
         return 0;
     {
@@ -3954,6 +3969,89 @@ static size_t encode_channel_seg_adaptive(const int32_t *x,
         return len_pos + total;
     }
 }
+
+/* Cost one segmented-adaptive substream (v0.69, encode
+ * speed only): the identical residual/context/probability
+ * sequence as encode_channel_seg_adaptive (same
+ * SEG_ADAPT_LOOP macro) accumulating the ideal code
+ * length instead of running the arithmetic coder, giving
+ * the proven finished-length interval of the v0.62
+ * costing (see adapt_logtab) for the mode 11 substream
+ * layout: len_pos covers the type/waste bytes and the
+ * per-segment predictor headers. Returns 1 with the
+ * interval and delta range, 0 when the finished length
+ * provably exceeds w_max, or -1 when costing does not
+ * apply (caller falls back to trial encodes). */
+static int cost_channel_seg_adaptive(const int32_t *x,
+                                     size_t n, int depth,
+                                     const seg_cands *seg,
+                                     int ctx_mode, int waste,
+                                     size_t w_max,
+                                     size_t *lo_out,
+                                     size_t *hi_out,
+                                     int *delta_lo_out,
+                                     int *delta_hi_out)
+{
+    size_t si2, len_pos, warm_bytes;
+    size_t seg_len = seg->seg_len;
+    size_t nseg = (n + seg_len - 1) / seg_len;
+    adapt_state st;
+    arith_enc ae;
+    bit_writer bw;
+    uint64_t acc_lo, acc_hi;
+    size_t alen_lo, alen_hi;
+    if ((size_t)seg->cand[0].order > n)
+        return -1;
+    len_pos = 1 + (waste > 0 ? 1 : 0);
+    for (si2 = 0; si2 < nseg; si2++) {
+        const adapt_cand *sc = &seg->cand[si2];
+        len_pos += 1 + (sc->type == 4
+                            ? 1 + 2 * (size_t)sc->order
+                            : sc->type == 6
+                                  ? 2 + 2 * (size_t)sc->order
+                                  : 0);
+    }
+    warm_bytes = ((size_t)seg->cand[0].order *
+                      (size_t)depth +
+                  7) /
+                 8;
+    if (len_pos + 1 + warm_bytes + 1 > w_max)
+        return 0;
+    bw.pos = len_pos + 5 + warm_bytes; /* macro dummy */
+    adapt_init(&st, ctx_mode);
+    ae.low = 0;
+    ae.high = 0xffffffffu;
+    ae.pending = 0; /* coded-bit count while costing */
+    ae.out = NULL;
+    ae.cap = 0;
+    ae.pos = bw.pos;
+    ae.acc = 0; /* fixed-point ideal length */
+    ae.nbits = 0;
+    ae.err = 0;
+    if (ctx_mode == 5)
+        SEG_ADAPT_LOOP(5, cost_bit5, 1);
+    else
+        SEG_ADAPT_LOOP(4, cost_bit4, 1);
+    acc_lo = ae.acc > ae.pending ? ae.acc - ae.pending : 0;
+    acc_lo = acc_lo > (4ull << 20) ? acc_lo - (4ull << 20) : 0;
+    acc_hi = ae.acc + ae.pending + (4ull << 20);
+    alen_lo = (size_t)((acc_lo + (8ull << 20) - 1) / (8ull << 20));
+    if (alen_lo < 1)
+        alen_lo = 1;
+    alen_hi = (size_t)((acc_hi + (8ull << 20) - 1) / (8ull << 20));
+    if (alen_hi < 1)
+        alen_hi = 1;
+    *lo_out = len_pos + uvarint_len((uint32_t)alen_lo) +
+              warm_bytes + alen_lo;
+    *hi_out = len_pos + uvarint_len((uint32_t)alen_hi) +
+              warm_bytes + alen_hi;
+    *delta_lo_out = 5 - (int)uvarint_len((uint32_t)alen_hi);
+    *delta_hi_out = 5 - (int)uvarint_len((uint32_t)alen_lo);
+    if (*lo_out > w_max)
+        return 0;
+    return 1;
+}
+#undef SEG_ADAPT_LOOP
 
 /* Coupling modes (2 channels): 0 = independent, 1 = mid/side
  * (mid = floor((L+R)/2), side = L-R), 2 = left/side
@@ -4027,6 +4125,8 @@ typedef struct {
     size_t w;     /* exact substream length, 0 if unknown */
     int delta;    /* write-through excess when w is exact */
     size_t lb;    /* proven lower bound: true length > lb */
+    size_t clo, chi; /* proven length interval, 0 if none */
+    int cdelta_lo, cdelta_hi;
     uint8_t *bytes;
 } adapt_cache_entry;
 
@@ -4071,6 +4171,8 @@ static adapt_cache_entry *adapt_cache_entry_for(
     ce->w = 0;
     ce->delta = 0;
     ce->lb = 0;
+    ce->clo = ce->chi = 0;
+    ce->cdelta_lo = ce->cdelta_hi = 0;
     ce->bytes = NULL;
     return ce;
 }
@@ -4108,6 +4210,42 @@ static void adapt_cache_store_exact(adapt_cache_entry *acache,
     } else if (w > 0 && w - 1 > ce->lb) {
         ce->lb = w - 1;
     }
+}
+
+/* Variant-keyed adaptive-cache entry (mode 6/11 segment
+ * variants): find, or create when create is set. */
+static adapt_cache_entry *adapt_cache_entry_variant(
+    adapt_cache_entry *acache, int *nacache, int data_id,
+    int mode, int variant, const adapt_cand *cand, int create)
+{
+    int ei;
+    adapt_cache_entry *ce;
+    for (ei = 0; ei < *nacache; ei++) {
+        ce = &acache[ei];
+        if (ce->data_id == data_id && ce->mode == mode &&
+            ce->variant == variant && ce->type == cand->type &&
+            ce->order == cand->order &&
+            ce->shift == cand->shift &&
+            memcmp(ce->coef, cand->coef, sizeof(ce->coef)) == 0)
+            return ce;
+    }
+    if (!create || *nacache >= ADAPT_CACHE_MAX)
+        return NULL;
+    ce = &acache[(*nacache)++];
+    ce->data_id = data_id;
+    ce->mode = mode;
+    ce->variant = variant;
+    ce->type = cand->type;
+    ce->order = cand->order;
+    ce->shift = cand->shift;
+    memcpy(ce->coef, cand->coef, sizeof(ce->coef));
+    ce->w = 0;
+    ce->delta = 0;
+    ce->lb = 0;
+    ce->clo = ce->chi = 0;
+    ce->cdelta_lo = ce->cdelta_hi = 0;
+    ce->bytes = NULL;
+    return ce;
 }
 
 static void free_encode_caches(adapt_cache_entry *acache,
@@ -5133,7 +5271,15 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                     cand[3] = &candv[10];
                     ncand = 4;
                     for (v = 0; v < 4; v++) {
-                        while (n / seg_len_v[v] > AUDIO_SEG_MAX)
+                        /* Segment count is ceil(n / seg_len);
+                         * floor division let n = 262145 keep
+                         * seg_len 4096 -> 65 segments into
+                         * 64-entry arrays (pre-existing OOB,
+                         * fixed v0.69; output changes only
+                         * where it previously crashed). */
+                        while ((n + seg_len_v[v] - 1) /
+                                   seg_len_v[v] >
+                               AUDIO_SEG_MAX)
                             seg_len_v[v] *= 2;
                         if (v < 2)
                             seg_valid[v] =
@@ -5526,6 +5672,393 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                         cand[ci], clo[ci] - 1);
                     }
                 }
+                /* Exact trial costing for mode 11 (v0.69):
+                 * cost every segment variant's ideal length,
+                 * then encode only variants that could still
+                 * win (see cost_channel_seg_adaptive).
+                 * Selection rules are the encode-everything
+                 * ones below: finished length below bound
+                 * (w_max_bound here), write-through delta
+                 * rejection against trial_cap, strictly
+                 * smallest wins with the earliest variant on
+                 * ties, so the payload is byte-identical.
+                 * Segment candidate generation is the same
+                 * cached generation the encode loop uses. */
+                if (trial_mode == 11 && n <= 262144) {
+                    size_t slo[4], shi[4], sw_exact[4];
+                    int sdelta_lo[4], sdelta_hi[4];
+                    int sdelta_exact[4], sstate[4];
+                    int slo_known[4], sgen_failed[4];
+                    seg_cands *sentry[4];
+                    adapt_cache_entry *sce[4];
+                    int data_id = ch_count == 2
+                                      ? stereo_data_id(coupling,
+                                                       c)
+                                      : -1;
+                    size_t rem_min =
+                        3 * (size_t)(ch_count - c - 1);
+                    size_t w_max_bound = 0;
+                    size_t gbest_hi = 0;
+                    int gbest_ci = -1;
+                    int fallback = 0;
+                    costed_done = 1;
+                    if (bound >= tpos + rem_min + 4)
+                        w_max_bound =
+                            bound - 1 - tpos - rem_min;
+                    for (ci = 0; ci < ncand && !fallback; ci++) {
+                        size_t limit;
+                        int rc, waste;
+                        const int32_t *sx;
+                        int sdepth;
+                        slo[ci] = shi[ci] = sw_exact[ci] = 0;
+                        sdelta_lo[ci] = sdelta_hi[ci] = 0;
+                        sdelta_exact[ci] = 0;
+                        sstate[ci] = 0;
+                        slo_known[ci] = 0;
+                        sgen_failed[ci] = 0;
+                        sentry[ci] = NULL;
+                        sce[ci] = NULL;
+                        if (!seg_valid[ci] || w_max_bound < 3)
+                            continue;
+                        if (acache != NULL && data_id >= 0) {
+                            sce[ci] =
+                                adapt_cache_entry_variant(
+                                    acache, &nacache, data_id,
+                                    acache_mode, ci, cand[ci],
+                                    0);
+                            if (sce[ci] != NULL &&
+                                sce[ci]->w != 0) {
+                                slo[ci] = shi[ci] =
+                                    sw_exact[ci] = sce[ci]->w;
+                                sdelta_lo[ci] =
+                                    sdelta_hi[ci] =
+                                        sdelta_exact[ci] =
+                                            sce[ci]->delta;
+                                slo_known[ci] = 1;
+                                sstate[ci] =
+                                    sw_exact[ci] <= w_max_bound
+                                        ? 2
+                                        : 0;
+                                goto seg_have_interval;
+                            }
+                            if (sce[ci] != NULL &&
+                                w_max_bound <= sce[ci]->lb)
+                                continue;
+                            if (sce[ci] != NULL &&
+                                sce[ci]->clo != 0) {
+                                /* Interval proven for this
+                                 * stream in an earlier
+                                 * coupling; segment
+                                 * candidates are generated
+                                 * only if this variant is
+                                 * picked for encoding. */
+                                slo[ci] = sce[ci]->clo;
+                                shi[ci] = sce[ci]->chi;
+                                sdelta_lo[ci] =
+                                    sce[ci]->cdelta_lo;
+                                sdelta_hi[ci] =
+                                    sce[ci]->cdelta_hi;
+                                slo_known[ci] = 1;
+                                sstate[ci] =
+                                    slo[ci] <= w_max_bound
+                                        ? 1
+                                        : 0;
+                                goto seg_have_interval;
+                            }
+                        }
+                        /* Segment candidates, as in the
+                         * encode loop below. */
+                        if (data_id >= 0) {
+                            if (seg_cache[data_id][ci] == NULL)
+                                seg_cache[data_id][ci] =
+                                    (seg_cands *)calloc(
+                                        1, sizeof(seg_cands));
+                            sentry[ci] =
+                                seg_cache[data_id][ci];
+                        } else if (ch_count == 1) {
+                            sentry[ci] = &mono_seg[ci];
+                        } else {
+                            sentry[ci] = &seg_local[ci];
+                            sentry[ci]->done = 0;
+                        }
+                        sx = work + (size_t)c * n;
+                        sdepth = depth;
+                        waste = ci >= 2 ? seg_waste : 0;
+                        if (waste > 0) {
+                            size_t ii;
+                            if (seg_shifted == NULL)
+                                seg_shifted =
+                                    (int32_t *)malloc(
+                                        n * sizeof(int32_t));
+                            if (seg_shifted == NULL) {
+                                sgen_failed[ci] = 1;
+                            } else {
+                                for (ii = 0; ii < n; ii++)
+                                    seg_shifted[ii] =
+                                        sx[ii] >> waste;
+                                sx = seg_shifted;
+                                sdepth = depth - waste;
+                            }
+                        }
+                        if (sentry[ci] == NULL ||
+                            (!sgen_failed[ci] &&
+                             !sentry[ci]->done &&
+                             gen_seg_candidates(
+                                 sx, n, sdepth,
+                                 seg_len_v[ci], sentry[ci],
+                                 &seg_wins) != 0))
+                            sgen_failed[ci] = 1;
+                        if (sgen_failed[ci])
+                            continue;
+                        limit = w_max_bound;
+                        if (gbest_ci >= 0) {
+                            size_t glimit =
+                                gbest_hi -
+                                (ci > gbest_ci ? 1 : 0);
+                            if (glimit < limit)
+                                limit = glimit;
+                        }
+                        if (limit < 3)
+                            continue;
+                        rc = cost_channel_seg_adaptive(
+                            sx, n, sdepth, sentry[ci], 4,
+                            waste, limit, &slo[ci],
+                            &shi[ci], &sdelta_lo[ci],
+                            &sdelta_hi[ci]);
+                        if (rc < 0) {
+                            fallback = 1;
+                            break;
+                        }
+                        if (rc == 0) {
+                            if (acache != NULL &&
+                                data_id >= 0) {
+                                adapt_cache_entry *ce =
+                                    adapt_cache_entry_variant(
+                                        acache, &nacache,
+                                        data_id, acache_mode,
+                                        ci, cand[ci], 1);
+                                if (ce != NULL && ce->w == 0 &&
+                                    limit > ce->lb)
+                                    ce->lb = limit;
+                            }
+                            continue;
+                        }
+                        slo_known[ci] = 1;
+                        sstate[ci] = 1;
+                        if (acache != NULL && data_id >= 0) {
+                            adapt_cache_entry *ce =
+                                adapt_cache_entry_variant(
+                                    acache, &nacache, data_id,
+                                    acache_mode, ci, cand[ci],
+                                    1);
+                            if (ce != NULL && ce->clo == 0) {
+                                ce->clo = slo[ci];
+                                ce->chi = shi[ci];
+                                ce->cdelta_lo = sdelta_lo[ci];
+                                ce->cdelta_hi = sdelta_hi[ci];
+                            }
+                        }
+                    seg_have_interval:
+                        if (tpos + slo[ci] +
+                                (size_t)sdelta_lo[ci] >
+                            trial_cap)
+                            sstate[ci] = 0;
+                        if (sstate[ci] != 0 &&
+                            shi[ci] <= w_max_bound &&
+                            tpos + shi[ci] +
+                                    (size_t)sdelta_hi[ci] <=
+                                trial_cap &&
+                            (gbest_ci < 0 ||
+                             shi[ci] < gbest_hi ||
+                             (shi[ci] == gbest_hi &&
+                              ci < gbest_ci))) {
+                            gbest_hi = shi[ci];
+                            gbest_ci = ci;
+                        }
+                    }
+                    if (fallback) {
+                        costed_done = 0;
+                    } else {
+                        size_t best_exact = 0;
+                        int best_exact_ci = -1;
+                        for (;;) {
+                            int pick = -1;
+                            size_t w;
+                            int delta = 0;
+                            int gen_ok = 0;
+                            for (ci = 0; ci < ncand; ci++) {
+                                if (sstate[ci] != 1 &&
+                                    sstate[ci] != 2)
+                                    continue;
+                                if (best_exact != 0 &&
+                                    !(slo[ci] < best_exact ||
+                                      (slo[ci] == best_exact &&
+                                       ci < best_exact_ci)))
+                                    continue;
+                                if (pick < 0 ||
+                                    slo[ci] < slo[pick] ||
+                                    (slo[ci] == slo[pick] &&
+                                     ci < pick))
+                                    pick = ci;
+                            }
+                            if (pick < 0)
+                                break;
+                            ci = pick;
+                            if (sstate[ci] == 2) {
+                                w = sw_exact[ci];
+                                delta = sdelta_exact[ci];
+                                sstate[ci] = 3;
+                                if (w <= w_max_bound &&
+                                    tpos + w + (size_t)delta <=
+                                        trial_cap &&
+                                    (best_exact == 0 ||
+                                     w < best_exact ||
+                                     (w == best_exact &&
+                                      ci < best_exact_ci))) {
+                                    memcpy(adapt_trial + tpos,
+                                           sce[ci]->bytes, w);
+                                    best_exact = w;
+                                    best_exact_ci = ci;
+                                }
+                                continue;
+                            }
+                            {
+                                const int32_t *sx =
+                                    work + (size_t)c * n;
+                                int sdepth = depth;
+                                int waste = ci >= 2
+                                                ? seg_waste
+                                                : 0;
+                                if (waste > 0) {
+                                    size_t ii;
+                                    if (seg_shifted == NULL)
+                                        seg_shifted =
+                                            (int32_t *)malloc(
+                                                n *
+                                                sizeof(int32_t));
+                                    if (seg_shifted != NULL) {
+                                        for (ii = 0; ii < n;
+                                             ii++)
+                                            seg_shifted[ii] =
+                                                sx[ii] >> waste;
+                                        sx = seg_shifted;
+                                    }
+                                    sdepth = depth - waste;
+                                }
+                                if (sentry[ci] == NULL &&
+                                    data_id >= 0) {
+                                    /* Cached interval: segment
+                                     * candidates not yet
+                                     * generated for this
+                                     * channel. */
+                                    if (seg_cache[data_id][ci] ==
+                                        NULL)
+                                        seg_cache[data_id][ci] =
+                                            (seg_cands *)calloc(
+                                                1,
+                                                sizeof(seg_cands));
+                                    sentry[ci] =
+                                        seg_cache[data_id][ci];
+                                    if (sentry[ci] != NULL &&
+                                        (waste == 0 ||
+                                         seg_shifted != NULL) &&
+                                        !sentry[ci]->done &&
+                                        gen_seg_candidates(
+                                            sx, n, sdepth,
+                                            seg_len_v[ci],
+                                            sentry[ci],
+                                            &seg_wins) != 0)
+                                        sentry[ci] = NULL;
+                                }
+                                gen_ok = sentry[ci] != NULL &&
+                                         (waste == 0 ||
+                                          seg_shifted != NULL);
+                                w = !gen_ok
+                                        ? 0
+                                        : encode_channel_seg_adaptive(
+                                    sx, n, sdepth,
+                                    sentry[ci], 4, waste,
+                                    adapt_chan,
+                                    w_max_bound + 4,
+                                    w_max_bound, &delta);
+                            }
+                            sstate[ci] = 3;
+                            if (w == 0) {
+                                /* Only a genuine encode abort
+                                 * proves the lb bound; a
+                                 * generation/OOM failure does
+                                 * not (matches the old loop's
+                                 * !gen_failed guard). */
+                                if (gen_ok &&
+                                    acache != NULL &&
+                                    data_id >= 0) {
+                                    adapt_cache_entry *ce =
+                                        adapt_cache_entry_variant(
+                                            acache, &nacache,
+                                            data_id,
+                                            acache_mode, ci,
+                                            cand[ci], 1);
+                                    if (ce != NULL &&
+                                        ce->w == 0 &&
+                                        w_max_bound > ce->lb)
+                                        ce->lb = w_max_bound;
+                                }
+                                continue;
+                            }
+                            sw_exact[ci] = w;
+                            sdelta_exact[ci] = delta;
+                            if (acache != NULL &&
+                                data_id >= 0) {
+                                adapt_cache_entry *ce =
+                                    adapt_cache_entry_variant(
+                                        acache, &nacache,
+                                        data_id, acache_mode,
+                                        ci, cand[ci], 1);
+                                if (ce != NULL && ce->w == 0) {
+                                    ce->bytes =
+                                        (uint8_t *)malloc(w);
+                                    if (ce->bytes != NULL) {
+                                        memcpy(ce->bytes,
+                                               adapt_chan, w);
+                                        ce->w = w;
+                                        ce->delta = delta;
+                                    } else if (w > 0 &&
+                                               w - 1 > ce->lb) {
+                                        ce->lb = w - 1;
+                                    }
+                                }
+                            }
+                            if (tpos + w + (size_t)delta <=
+                                    trial_cap &&
+                                (best_exact == 0 ||
+                                 w < best_exact ||
+                                 (w == best_exact &&
+                                  ci < best_exact_ci))) {
+                                memcpy(adapt_trial + tpos,
+                                       adapt_chan, w);
+                                best_exact = w;
+                                best_exact_ci = ci;
+                            }
+                        }
+                        best_w = best_exact;
+                        if (acache != NULL && data_id >= 0)
+                            for (ci = 0; ci < ncand; ci++)
+                                if (slo_known[ci] &&
+                                    sstate[ci] != 3 &&
+                                    slo[ci] > 0) {
+                                    adapt_cache_entry *ce =
+                                        adapt_cache_entry_variant(
+                                            acache, &nacache,
+                                            data_id,
+                                            acache_mode, ci,
+                                            cand[ci], 1);
+                                    if (ce != NULL &&
+                                        ce->w == 0 &&
+                                        slo[ci] - 1 > ce->lb)
+                                        ce->lb = slo[ci] - 1;
+                                }
+                    }
+                }
                 if (!costed_done)
                 for (ci = 0; ci < ncand; ci++) {
                     size_t w, w_max, rem_min;
@@ -5780,6 +6313,8 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                             ce->w = 0;
                             ce->delta = 0;
                             ce->lb = 0;
+                            ce->clo = ce->chi = 0;
+                            ce->cdelta_lo = ce->cdelta_hi = 0;
                             ce->bytes = NULL;
                         }
                         if (ce != NULL) {

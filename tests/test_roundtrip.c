@@ -10312,6 +10312,49 @@ static void test_container_v31(void)
     }
 }
 
+
+/* Regression (v0.69 review): audio frames just over
+ * 262144 samples kept seg_len 4096 under floor division,
+ * giving 65 segments into 64-entry arrays (OOB). Levels
+ * 9/10 (segmented trials) must roundtrip bit-exact. */
+static void test_audio_big_frame(void)
+{
+    const size_t n = 262145;
+    uint8_t *pcm = (uint8_t *)malloc(n * 2);
+    uint8_t *out = (uint8_t *)malloc(n * 2 + 4096);
+    uint8_t *dec = (uint8_t *)malloc(n * 2);
+    zvx_audio_info ai;
+    size_t i, w, need;
+    int level;
+    CHECK(pcm != NULL && out != NULL && dec != NULL,
+          "big-frame: alloc");
+    if (pcm == NULL || out == NULL || dec == NULL) {
+        free(pcm); free(out); free(dec);
+        return;
+    }
+    memset(&ai, 0, sizeof(ai));
+    ai.sample_rate = 44100; ai.channels = 1;
+    ai.bits_per_sample = 16;
+    for (i = 0; i < n; i++) {
+        double t = (double)i / 44100.0;
+        double f = 180 + (double)((i / 4096) % 8) * 140;
+        int32_t v = (int32_t)(sin(6.283185307 * f * t) *
+                              12000);
+        v26_put_sample(pcm, i, 1, 2, 0, v);
+    }
+    for (level = 9; level <= 10; level++) {
+        w = zvx_audio_encode_ex(pcm, n * 2, &ai, out,
+                                n * 2 + 4096, level);
+        need = w ? zvx_audio_decoded_size(out, w, &ai) : 0;
+        CHECK(w != 0 && need == n * 2 &&
+                  zvx_audio_decode(out, w, &ai, dec,
+                                   need) == 0 &&
+                  memcmp(dec, pcm, n * 2) == 0,
+              "big-frame: 262145-sample roundtrip");
+    }
+    free(pcm); free(out); free(dec);
+}
+
 int main(void)
 {
     const uint8_t good[4] = { 'Z', 'V', 'X', '1' };
@@ -10507,6 +10550,7 @@ int main(void)
     test_audio_v9();
     test_audio_v10();
     test_audio_v11();
+    test_audio_big_frame();
     test_container_v31();
     test_v20_backward_compat();
     test_correlated_noise();

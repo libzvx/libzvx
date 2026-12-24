@@ -5605,6 +5605,21 @@ static _Thread_local uint8_t enc_curmag5[TILE_SIZE * 3];
         int wz[3] = { 0, 0, 0 }; /* W residual zero (v0.29) */                 \
         int wwz[3] = { 0, 0, 0 }; /* WW residual zero */                       \
         int pnz[3] = { 0, 0, 0 }; /* NW residual zero */                       \
+        /* v0.69 encode speed: rolling W/WW magnitude/sign                     \
+         * classes (HIST & 2 only), replacing the pp[-4]/pp[-7]                \
+         * packed-symbol reloads in the new_mode_emit arguments.               \
+         * wm7/ws3 hold the class of the previous pixel's symbol               \
+         * in this channel (0 at lx == 0, exactly the lx > 0                   \
+         * guard's value); wws3 the sign class two pixels back                 \
+         * (0 at lx < 2 by the same shift). wwnz/nwnz derive from              \
+         * the existing wwz/pnz zero registers: wwz is the zero                \
+         * flag of the symbol two pixels back, pnz of the NW                   \
+         * symbol, so their negations under the same lx/ly guards              \
+         * are the pp[-7] / pp[-4 - tw*3] nonzero tests. Same                  \
+         * argument values, same contexts, same bytes. */                      \
+        int wm7[3] = { 0, 0, 0 };                                              \
+        int ws3[3] = { 0, 0, 0 };                                              \
+        int wws3[3] = { 0, 0, 0 };                                             \
         uint8_t *prevzero = enc_prevzero;                                       \
         uint8_t *prevprevzero = enc_prevprevzero;                                   \
         uint8_t *curzero = enc_curzero;                                        \
@@ -5623,6 +5638,7 @@ static _Thread_local uint8_t enc_curmag5[TILE_SIZE * 3];
         (void)pair_ctxstep; (void)pair_auxbase; (void)have_pair;               \
         (void)pair_pos; (void)use_avx2;                                        \
         (void)sp; (void)wz; (void)wwz; (void)pnz;                              \
+        (void)wm7; (void)ws3; (void)wws3;                                      \
         (void)prevzero; (void)prevprevzero; (void)curzero;                     \
         (void)prevmag3; (void)curmag3;                                         \
         (void)prevprevsign3; (void)prevsign3; (void)cursign3;                  \
@@ -5684,6 +5700,9 @@ static _Thread_local uint8_t enc_curmag5[TILE_SIZE * 3];
             wz[0] = wz[1] = wz[2] = 0;                                         \
             wwz[0] = wwz[1] = wwz[2] = 0;                                      \
             pnz[0] = pnz[1] = pnz[2] = 0;                                         \
+            wm7[0] = wm7[1] = wm7[2] = 0;                                      \
+            ws3[0] = ws3[1] = ws3[2] = 0;                                      \
+            wws3[0] = wws3[1] = wws3[2] = 0;                                   \
             have_pair = 0;                                                     \
             for (lx = 0; lx < tw; lx++) {                                      \
                 uint32_t x = tx0 + lx;                                         \
@@ -5795,15 +5814,17 @@ static _Thread_local uint8_t enc_curmag5[TILE_SIZE * 3];
                                                    : 1)                 \
                                         : ch == 1 ? prev_sign3          \
                                                   : prev2_sign3,        \
-                                    lx > 0 ? (MODE == 1                   \
-                                        ? wmag7_of_sym(pp[-4] & 0xffffu)  \
-                                        : wmag7_class((int)(              \
-                                              ((pp[-4] & 0xffffu) + 1)    \
-                                              >> 1)))                     \
-                                           : 0,                           \
-                                    lx > 0 && (pp[-4] & 0xffffu) != 0     \
-                                        ? 1 + (int)(pp[-4] & 1u)          \
-                                        : 0,                              \
+                                    (HIST & 2) ? wm7[ch]                       \
+                                    : lx > 0 ? (MODE == 1                      \
+                                        ? wmag7_of_sym(pp[-4] & 0xffffu)       \
+                                        : wmag7_class((int)(                   \
+                                              ((pp[-4] & 0xffffu) + 1)         \
+                                              >> 1)))                          \
+                                           : 0,                                \
+                                    (HIST & 2) ? ws3[ch]                       \
+                                    : lx > 0 && (pp[-4] & 0xffffu) != 0        \
+                                        ? 1 + (int)(pp[-4] & 1u)               \
+                                        : 0,                                   \
                                     (HIST & 2) ? pm3r[ch]                     \
                                     : ly > 0 ? mag3_of_sym(                    \
                                         pp[-1 - (ptrdiff_t)tw * 3] &           \
@@ -5818,14 +5839,11 @@ static _Thread_local uint8_t enc_curmag5[TILE_SIZE * 3];
                                     (HIST & 2) ? pm5r[ch] : 0,                \
                                     (HIST & 2) && lx + 1 < tw                 \
                                         ? pm5r[3 + ch] : 0,                    \
-                                    (HIST & 2) && lx > 1                       \
-                                        ? (pp[-7] & 0xffffu) != 0              \
-                                        : 0,                                   \
-                                    (HIST & 2) && lx > 0 && ly > 0             \
-                                        ? (pp[-4 - (ptrdiff_t)tw * 3] &        \
-                                           0xffffu) != 0                       \
-                                        : 0,                                   \
-                                    lx > 1 && (pp[-7] & 0xffffu) != 0          \
+                                    (HIST & 2) && lx > 1 && !wwz[ch],          \
+                                    (HIST & 2) && lx > 0 && ly > 0 &&          \
+                                        !pnz[ch],                              \
+                                    (HIST & 2) ? wws3[ch]                      \
+                                    : lx > 1 && (pp[-7] & 0xffffu) != 0        \
                                         ? 1 + (int)(pp[-7] & 1u) : 0,          \
                                     (HIST & 2) ? ap                            \
                                         : HIST == 5 ? sp + 1 : &dummy_aux,     \
@@ -5853,6 +5871,9 @@ static _Thread_local uint8_t enc_curmag5[TILE_SIZE * 3];
                             wwz[ch] = wz[ch];                                  \
                             wz[ch] = sym == 0;                                 \
                             pnz[ch] = pz[ch];                                  \
+                            wws3[ch] = ws3[ch];                                \
+                            ws3[ch] = sign3_of_sym(sym);                       \
+                            wm7[ch] = wmag7_of_sym(sym);                       \
                             *cz++ = (uint8_t)(sym == 0);                       \
                             cm3r[ch] = (uint8_t)mag3_of_sym(sym);              \
                             cs3r[ch] = (uint8_t)sign3_of_sym(sym);             \
@@ -6016,15 +6037,17 @@ static _Thread_local uint8_t enc_curmag5[TILE_SIZE * 3];
                                                    : 1)                 \
                                         : ch == 1 ? prev_sign3          \
                                                   : prev2_sign3,        \
-                                    lx > 0 ? (MODE == 1                   \
-                                        ? wmag7_of_sym(pp[-4] & 0xffffu)  \
-                                        : wmag7_class((int)(              \
-                                              ((pp[-4] & 0xffffu) + 1)    \
-                                              >> 1)))                     \
-                                           : 0,                           \
-                                    lx > 0 && (pp[-4] & 0xffffu) != 0     \
-                                        ? 1 + (int)(pp[-4] & 1u)          \
-                                        : 0,                              \
+                                    (HIST & 2) ? wm7[ch]                       \
+                                    : lx > 0 ? (MODE == 1                      \
+                                        ? wmag7_of_sym(pp[-4] & 0xffffu)       \
+                                        : wmag7_class((int)(                   \
+                                              ((pp[-4] & 0xffffu) + 1)         \
+                                              >> 1)))                          \
+                                           : 0,                                \
+                                    (HIST & 2) ? ws3[ch]                       \
+                                    : lx > 0 && (pp[-4] & 0xffffu) != 0        \
+                                        ? 1 + (int)(pp[-4] & 1u)               \
+                                        : 0,                                   \
                                     (HIST & 2) ? pm3r[ch]                     \
                                     : ly > 0 ? mag3_of_sym(                    \
                                         pp[-1 - (ptrdiff_t)tw * 3] &           \
@@ -6039,14 +6062,11 @@ static _Thread_local uint8_t enc_curmag5[TILE_SIZE * 3];
                                     (HIST & 2) ? pm5r[ch] : 0,                \
                                     (HIST & 2) && lx + 1 < tw                 \
                                         ? pm5r[3 + ch] : 0,                    \
-                                    (HIST & 2) && lx > 1                       \
-                                        ? (pp[-7] & 0xffffu) != 0              \
-                                        : 0,                                   \
-                                    (HIST & 2) && lx > 0 && ly > 0             \
-                                        ? (pp[-4 - (ptrdiff_t)tw * 3] &        \
-                                           0xffffu) != 0                       \
-                                        : 0,                                   \
-                                    lx > 1 && (pp[-7] & 0xffffu) != 0          \
+                                    (HIST & 2) && lx > 1 && !wwz[ch],          \
+                                    (HIST & 2) && lx > 0 && ly > 0 &&          \
+                                        !pnz[ch],                              \
+                                    (HIST & 2) ? wws3[ch]                      \
+                                    : lx > 1 && (pp[-7] & 0xffffu) != 0        \
                                         ? 1 + (int)(pp[-7] & 1u) : 0,          \
                                     (HIST & 2) ? ap                            \
                                         : HIST == 5 ? sp + 1 : &dummy_aux,     \
@@ -6074,6 +6094,9 @@ static _Thread_local uint8_t enc_curmag5[TILE_SIZE * 3];
                             wwz[ch] = wz[ch];                                  \
                             wz[ch] = sym == 0;                                 \
                             pnz[ch] = pz[ch];                                  \
+                            wws3[ch] = ws3[ch];                                \
+                            ws3[ch] = sign3_of_sym(sym);                       \
+                            wm7[ch] = wmag7_of_sym(sym);                       \
                             *cz++ = (uint8_t)(sym == 0);                       \
                             cm3r[ch] = (uint8_t)mag3_of_sym(sym);              \
                             cs3r[ch] = (uint8_t)sign3_of_sym(sym);             \
@@ -10188,10 +10211,18 @@ ad_encode_tile_both_impl(tile_enc_job *job, size_t n,
     uint8_t s_cache = 0, f_cache = 0;
     int s_skip_first = 1, s_overflow = 0;
     int f_skip_first = 1, f_overflow = 0;
+    /* v0.69 encode speed: rolling WW-sign class per channel.
+     * feat's wsign3 field is the sign class of the W symbol
+     * (0 at lx == 0), so shifting it per pixel gives the
+     * sign class of the symbol two pixels back -- exactly
+     * the lx >= 2 packed[i - 6] test's value (0 at lx < 2
+     * by the shift). Same contexts, same streams. */
+    int ww3[3] = { 0, 0, 0 };
     (void)n;
     sad_state_enc_init(sst, SS);
     fad_state_enc_init(fst, FS);
     for (ly = 0; ly < th; ly++) {
+        ww3[0] = ww3[1] = ww3[2] = 0;
         for (lx = 0; lx < tw; lx++) {
             int ch;
             for (ch = 0; ch < 3; ch++, i++) {
@@ -10200,7 +10231,7 @@ ad_encode_tile_both_impl(tile_enc_job *job, size_t n,
                 uint32_t ft = feat[i];
                 int bit = sym != 0;
                 int fr = (int)(ax & 0xfffu);
-                int fctx;
+                int fctx, cur_ww3;
                 uint32_t bound;
                 if (FS == 4) {
                     fctx = fr < 2304
@@ -10237,6 +10268,8 @@ ad_encode_tile_both_impl(tile_enc_job *job, size_t n,
                         AD_SHIFT(f);
                     }
                 }
+                cur_ww3 = ww3[ch];
+                ww3[ch] = (int)((ft >> 3) & 3u);
                 if (sym != 0) {
                     int sr = (int)((ax >> 12) & 0xfffu);
                     int nnsign3 = (int)((ft >> 7) & 3u);
@@ -10252,16 +10285,9 @@ ad_encode_tile_both_impl(tile_enc_job *job, size_t n,
                          * sign3_tab[sr] is exactly
                          * (sr / 12) * 9 + ((sr % 12) / 4)
                          * * 3, so sctx is identical. */
-                        int wwsign3 =
-                            lx >= 2 &&
-                                    (packed[i - 6] &
-                                     0xffffu) != 0
-                                ? 1 + (int)(packed[i - 6] &
-                                            1u)
-                                : 0;
                         sctx = (sign3_tab[sr] + nnsign3) *
                                    3 +
-                               wwsign3;
+                               cur_ww3;
                     } else if (SS == 7) {
                         /* Same table form as the fused
                          * encoder: sign7_tab[sr] =
@@ -10278,20 +10304,13 @@ ad_encode_tile_both_impl(tile_enc_job *job, size_t n,
                                wsign3 * 2 + nmag2;
                     } else {
                         int wsign3 = (int)((ft >> 3) & 3u);
-                        int wwsign3 =
-                            lx >= 2 &&
-                                    (packed[i - 6] &
-                                     0xffffu) != 0
-                                ? 1 + (int)(packed[i - 6] &
-                                            1u)
-                                : 0;
                         int nmag2 = ly > 0 &&
                                     (packed[i - (size_t)tw *
                                                     3] &
                                      0xffffu) >= 3;
                         sctx = sign_scheme_ctx_aux(
                             sr, wsign3, nnsign3, SS, nmag2,
-                            wwsign3);
+                            cur_ww3);
                     }
                     pctx = (sctx * mult) >> 16;
                     bound = (s_range >> 12) *

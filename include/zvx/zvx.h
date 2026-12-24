@@ -11,7 +11,7 @@ extern "C" {
 #endif
 
 #define ZVX_VERSION_MAJOR 0
-#define ZVX_VERSION_MINOR 68
+#define ZVX_VERSION_MINOR 69
 #define ZVX_VERSION_PATCH 0
 
 /* Magic bytes at the start of every .zvx file: "ZVX1" */
@@ -95,10 +95,24 @@ typedef struct {
 typedef struct zvx_encoder zvx_encoder;
 typedef struct zvx_decoder zvx_decoder;
 
-/* Library version as "0.68.0". */
+/* Library version as "0.69.0". */
 const char *zvx_version_string(void);
 
-/* --- Encoder (v0.68: container v37 for streams with
+/* --- Encoder (v0.69: speed recovery only, bitstream
+ * unchanged, every output byte-identical to v0.68 --
+ * audio level-10 encode 0.944-0.980x v0.68 (mode 11
+ * segmented-adaptive variants costed by proven
+ * ideal-length interval, only possible winners
+ * trial-encoded; level 9 and decode neutral); video
+ * encode ~1% faster footage/texture, ~1.5% pan/noise
+ * single-thread, ball neutral (rolling neighbour-class
+ * registers in tile residuals and the adaptive trial
+ * encoder, decode untouched). Also fixed
+ * (pre-existing): segment-count OOB on audio frames
+ * over 262144 samples; output changes only where the
+ * encoder previously crashed. Container stays v37
+ * with audio, v32/v3 video-only.
+ * v0.68: container v37 for streams with
  * audio -- coded audio payload v11 (entropy mode 11,
  * segmented-adaptive) exact-chosen at encode level 10,
  * so no audio frame regresses vs v0.67 and levels 0-9

@@ -1,4 +1,8 @@
-/* zvx.c - libzvx implementation (v0.68: container v37
+/* zvx.c - libzvx implementation (v0.69: speed recovery
+ * only, bitstream unchanged -- audio level-10 encode
+ * ideal-length-interval costing of mode 11 variants,
+ * video rolling neighbour-class registers; containers
+ * v37/v32/v3. v0.68: container v37
  * for streams with audio, coded audio payload v11 /
  * entropy mode 11 (segmented-adaptive: mode 6 segment
  * predictors with one continuous mode 4 adaptive

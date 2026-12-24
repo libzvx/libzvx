@@ -11,7 +11,7 @@ decodes faster.
 
 | | |
 |---|---|
-| **Version** | v0.68 (container v37 with audio; v32/v3 video-only) |
+| **Version** | v0.69 (container v37 with audio; v32/v3 video-only) |
 | **Extension / magic** | `.zvx` / `ZVX1` |
 | **Implementation** | C11, no dependencies |
 | **License** | MIT |
@@ -255,6 +255,29 @@ ERR_BUFFER. Intra residuals are now wrapped modulo the
 alphabet size and unwrapped on decode (a no-op for every
 previously valid pixel, so bench output is unchanged);
 a correlated-noise regression test covers it.
+v0.69 is speed recovery only, bitstream unchanged, every
+output byte-identical to v0.68 (containers stay v37 with
+audio, v32/v3 video-only; bench sizes unchanged, footage
+24,831,859 bytes, 29.94% of raw, 0.85x FFV1). Audio:
+level-10 encode 0.944-0.980x v0.68 across the suite --
+mode 11 segmented-adaptive variants are now costed by
+proven ideal-length interval (the v0.62 mechanism,
+extended to the one trial family it did not cover) and
+only possible winners are trial-encoded, with identical
+acceptance rules; that recovers roughly a fifth to a
+quarter of the v0.68 level-10/level-9 encode overhead.
+Level 9 and decode neutral. Video: rolling
+neighbour-class registers in tile residuals and the
+adaptive trial encoder remove packed-symbol reloads
+from the hot loops -- encode ~1% faster on
+footage/texture, ~1.5% on pan/noise, ball neutral,
+single-thread interleaved A/B, decode untouched. Also
+fixed (found in review, pre-existing): audio frames
+over 262144 samples could overrun the segment-candidate
+arrays (floor instead of ceiling segment count);
+output changes only where the encoder previously
+crashed, so every previously valid output is
+byte-identical.
 v0.68 adds container v37 for streams with audio (every
 video type; video-only files stay v32 8-bit RGB / v3
 HDR/alpha, byte-identical to v0.58; v1-v36 files still
@@ -1159,9 +1182,14 @@ ideas that were measured and rejected, is in [SPEC.md](SPEC.md).
 
 ZVX is developed in small, measured, incremental releases
 (v0.2, v0.3, …), each one benchmarked against FFV1 and lossless
-x264rgb before it ships. Current state: **v0.68** — smaller than
+x264rgb before it ships. Current state: **v0.69** — smaller than
 FFV1 on real footage (0.85×), still slower; closing the speed
-gap is the active work. (v0.68, container v37 with
+gap is the active work. (v0.69 is byte-identical speed
+recovery: audio level-10 encode 0.944-0.980x v0.68 by
+ideal-length-interval costing of mode 11 variants,
+video encode ~1% faster footage/texture and ~1.5%
+pan/noise single-thread (ball neutral), sizes
+unchanged. v0.68, container v37 with
 audio, adds segmented-adaptive audio payload v11
 (mode 11): piano 24-bit -0.54%, music 4-in-16-bit
 -0.39%, speech 8-in-16-bit -0.35%, music 16-bit
