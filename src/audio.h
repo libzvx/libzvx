@@ -4,7 +4,8 @@
  * v33 payload v7, v34 payload v8, v35 payload v9,
  * v36 payload v10 at encode level 9, v37 payload v11
  * (segmented-adaptive) at encode level 10, v38 payload
- * v12 (pitch-adaptive) at encode level 11).
+ * v12 (pitch-adaptive) at encode level 11, v39 payload
+ * v13 (3-tap pitch-adaptive) at encode level 12).
  *
  * A coded audio frame payload replaces raw interleaved PCM
  * (16/24-bit little-endian, as in the audio descriptor) with:
@@ -64,8 +65,13 @@
  *     set, partition-order field 3, entropy field 2
  *     (entropy mode 12, pitch-adaptive, below); a v11
  *     decoder rejects it because at partition-order
- *     field 3 it requires entropy field 3.
- *     Payloads v3/v4/v5/v6/v7/v8/v9/v10/v11/v12 must only be written
+ *     field 3 it requires entropy field 3. Payload v13
+ *     is bits 7+6 set, partition-order field 3, entropy
+ *     field 1 (entropy mode 13, 3-tap pitch-adaptive,
+ *     below); a v12 decoder rejects it because at
+ *     partition-order field 3 it requires entropy field
+ *     2 or 3.
+ *     Payloads v3/v4/v5/v6/v7/v8/v9/v10/v11/v12/v13 must only be written
  *     into a container version that postdates them; the
  *     caller gates them via the encode level.
  *   uvarint nsamples (samples per channel, >= 1)
@@ -320,6 +326,25 @@
  * the level 10 result, so a level-11 frame never
  * regresses.
  *
+ * Entropy mode 13 (payload v13) is 3-tap pitch-adaptive:
+ * as mode 12, but the per-segment header is a uvarint
+ * v (0 = no pitch; else lag = v >> 1, 1..4096, and
+ * v & 1 selects the form). The 1-tap form (v even) is
+ * one i8 gain q as mode 12. The 3-tap form (v odd,
+ * lag >= 2) is three i8 gains q0 q1 q2 with
+ * |q0|+|q1|+|q2| <= 31, not all zero, coding
+ * f[i] = e[i] - floor((q0*f[i-lag+1] + q1*f[i-lag] +
+ * q2*f[i-lag-1]) / 32) for i > lag and f[i] = e[i]
+ * before that. The encoder fits the three gains per
+ * segment by least squares on the unfiltered residuals
+ * (rounded to /32, sum capped at 31) and keeps the
+ * 3-tap form only when its residual proxy beats the
+ * unfiltered segment by its header and the best 1-tap
+ * segment by the two extra gain bytes; lags, candidate
+ * pool and frame-size gate are as mode 12, exact-chosen
+ * per frame against the level 11 result at encode
+ * level 12, so a level-12 frame never regresses.
+ *
  * The encoder exact-costs every predictor (fixed 0..3, LPC
  * orders 4/8/12/16/24/32 at shifts 11/13/15, constant), the
  * Rice parameter(s), the partition order, the coupling mode
@@ -367,8 +392,11 @@
  * regresses against level 9. At encode level 11 the
  * pitch-adaptive mode 12 is trialled after mode 11
  * and exact-chosen, so a level-11 frame never
- * regresses against level 10. Levels 0-10 output is
- * byte-identical to v0.69. */
+ * regresses against level 10. At encode level 12 the
+ * 3-tap pitch-adaptive mode 13 is trialled after
+ * mode 12 and exact-chosen, so a level-12 frame never
+ * regresses against level 11. Levels 0-11 output is
+ * byte-identical to v0.70. */
 #ifndef ZVX_AUDIO_H
 #define ZVX_AUDIO_H
 
@@ -401,8 +429,10 @@
  * payload v11 allowed (mode 11 segmented-adaptive;
  * exact choice against level 9), 11 = payload v12
  * allowed (mode 12 pitch-adaptive; exact choice
- * against level 10). Levels 0-10 output is
- * byte-identical to v0.69. The caller must
+ * against level 10), 12 = payload v13 allowed
+ * (mode 13 3-tap pitch-adaptive; exact choice
+ * against level 11). Levels 0-11 output is
+ * byte-identical to v0.70. The caller must
  * pass the
  * level its container
  * version supports. */

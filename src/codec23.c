@@ -5598,7 +5598,7 @@ static _Thread_local uint8_t enc_cursign3[TILE_SIZE * 3];
 static _Thread_local uint8_t enc_prevmag5[TILE_SIZE * 3];
 static _Thread_local uint8_t enc_curmag5[TILE_SIZE * 3];
 
-#define TILE_RESIDUALS_IMPL(NAME, IS_RGB, HIST, MODE)                          \
+#define TILE_RESIDUALS_IMPL(NAME, IS_RGB, HIST, MODE, UNI)                          \
     static void ZVX_ALIGNED64 NAME(const uint8_t *rgb, const uint8_t *ref,     \
                      const int16_t *tcur, int dom,                             \
                      const uint8_t *modes, const int16_t *mvs,                 \
@@ -5616,6 +5616,12 @@ static _Thread_local uint8_t enc_curmag5[TILE_SIZE * 3];
         uint32_t *pp = packed;                                                 \
         uint32_t *ap = aux;                                                    \
         uint16_t *fp = feat;                                                   \
+        /* v0.71 encode speed: UNI >= 0 clones fold the uni                    \
+         * histogram-layout branches in new_mode_emit (the                     \
+         * uni/non-uni index arithmetic both sat in the hot                    \
+         * loop); UNI == -1 keeps the runtime argument. Same                   \
+         * contexts, counts and bytes. */                                      \
+        const int uni_c = UNI >= 0 ? UNI : uni;                                \
         uint32_t *sp = HIST == 6 ? counts : aux;                               \
         int ch;                                                                \
         int prev_nz = 0; int prev_mag = 0, prev_sign3 = 0, prev2_sign3 = 0; /* v15/v16 */                    \
@@ -5866,7 +5872,7 @@ static _Thread_local uint8_t enc_curmag5[TILE_SIZE * 3];
                                         : HIST == 5 ? sp + 1 : &dummy_aux,     \
                                     (HIST & 2) ? newcounts : NULL,       \
                                     MODE == 1,                           \
-                                    (HIST & 2) ? fp : NULL, uni);        \
+                                    (HIST & 2) ? fp : NULL, uni_c);        \
                                 if (HIST & 2) {                                \
                                     ap++;                                      \
                                     fp++;                                      \
@@ -6089,7 +6095,7 @@ static _Thread_local uint8_t enc_curmag5[TILE_SIZE * 3];
                                         : HIST == 5 ? sp + 1 : &dummy_aux,     \
                                     (HIST & 2) ? newcounts : NULL,       \
                                     MODE == 1,                           \
-                                    (HIST & 2) ? fp : NULL, uni);        \
+                                    (HIST & 2) ? fp : NULL, uni_c);        \
                                 if (HIST & 2) {                                \
                                     ap++;                                      \
                                     fp++;                                      \
@@ -6158,9 +6164,9 @@ static _Thread_local uint8_t enc_curmag5[TILE_SIZE * 3];
     }                                                                          \
 
 #define TILE_RESIDUALS_SET(BASE, IS_RGB, HIST)                         \
-    TILE_RESIDUALS_IMPL(BASE, IS_RGB, HIST, 0)                         \
-    TILE_RESIDUALS_IMPL(BASE##_intra, IS_RGB, HIST, 1)                 \
-    TILE_RESIDUALS_IMPL(BASE##_inter, IS_RGB, HIST, 2)
+    TILE_RESIDUALS_IMPL(BASE, IS_RGB, HIST, 0, -1)                     \
+    TILE_RESIDUALS_IMPL(BASE##_intra, IS_RGB, HIST, 1, -1)             \
+    TILE_RESIDUALS_IMPL(BASE##_inter, IS_RGB, HIST, 2, -1)
 TILE_RESIDUALS_SET(tile_residuals_rgb_counts, 1, 3)
 TILE_RESIDUALS_SET(tile_residuals_rgb_old, 1, 1)
 TILE_RESIDUALS_SET(tile_residuals_rgb_new, 1, 2)
@@ -6174,6 +6180,13 @@ TILE_RESIDUALS_SET(tile_residuals_dom_oldchk, 0, 5)
 TILE_RESIDUALS_SET(tile_residuals_dom_newchk, 0, 6)
 TILE_RESIDUALS_SET(tile_residuals_dom, 0, 0)
 #undef TILE_RESIDUALS_SET
+/* v0.71: uni-layout clones of the all-intra new/newchk
+ * instantiations (footage/texture/pan frames are uni;
+ * small frames keep the runtime-uni instantiations). */
+TILE_RESIDUALS_IMPL(tile_residuals_dom_new_intra_uni, 0, 2, 1, 1)
+TILE_RESIDUALS_IMPL(tile_residuals_dom_newchk_intra_uni, 0, 6, 1, 1)
+TILE_RESIDUALS_IMPL(tile_residuals_rgb_new_intra_uni, 1, 2, 1, 1)
+TILE_RESIDUALS_IMPL(tile_residuals_rgb_newchk_intra_uni, 1, 6, 1, 1)
 
 /* v0.47: TILE_RESIDUALS_IMPL kept defined for the EOF
  * AVX2 intra clones; undef'd there. */
@@ -6227,6 +6240,16 @@ static void tile_residuals_dom_new_intra_avx2(const uint8_t *, const uint8_t *, 
     uint32_t, uint32_t, uint32_t, uint32_t, uint32_t *,
     uint32_t *, uint32_t *, uint32_t *, uint16_t *, int,
     int, int);
+static void tile_residuals_dom_newchk_intra_avx2_uni(const uint8_t *, const uint8_t *, const int16_t *, int,
+    const uint8_t *, const int16_t *, uint32_t, uint32_t,
+    uint32_t, uint32_t, uint32_t, uint32_t, uint32_t *,
+    uint32_t *, uint32_t *, uint32_t *, uint16_t *, int,
+    int, int);
+static void tile_residuals_dom_new_intra_avx2_uni(const uint8_t *, const uint8_t *, const int16_t *, int,
+    const uint8_t *, const int16_t *, uint32_t, uint32_t,
+    uint32_t, uint32_t, uint32_t, uint32_t, uint32_t *,
+    uint32_t *, uint32_t *, uint32_t *, uint16_t *, int,
+    int, int);
 #endif
 
 static void tile_residuals(const uint8_t *rgb, const uint8_t *ref,
@@ -6254,7 +6277,15 @@ static void tile_residuals(const uint8_t *rgb, const uint8_t *ref,
                  edge_variant, uni, b01);                    \
     } while (0)
     if (dom == DOM_RGB) {
-        switch (hist) {
+        if (uni && mode == 1 && hist == 6)
+            tile_residuals_rgb_newchk_intra_uni(rgb, ref, tcur, dom, modes, mvs, w, h,
+                 tx0, ty0, tw, th, packed, counts, aux, newcounts,
+                 feat, edge_variant, uni, b01);
+        else if (uni && mode == 1 && hist == 2)
+            tile_residuals_rgb_new_intra_uni(rgb, ref, tcur, dom, modes, mvs, w, h,
+                 tx0, ty0, tw, th, packed, counts, aux, newcounts,
+                 feat, edge_variant, uni, b01);
+        else switch (hist) {
         case 3: TR_CALL(tile_residuals_rgb_counts); break;
         case 1: TR_CALL(tile_residuals_rgb_old); break;
         case 2: TR_CALL(tile_residuals_rgb_new); break;
@@ -6267,7 +6298,15 @@ static void tile_residuals(const uint8_t *rgb, const uint8_t *ref,
         if (mode == 1 && zvx_cpu_avx2() &&
             (size_t)tw * th >= 100000 &&
             (hist == 6 || hist == 3 || hist == 2)) {
-            if (hist == 6)
+            if (uni && hist == 6)
+                tile_residuals_dom_newchk_intra_avx2_uni(rgb, ref, tcur, dom, modes, mvs, w, h, tx0, ty0,
+                 tw, th, packed, counts, aux, newcounts,
+                 feat, edge_variant, uni, b01);
+            else if (uni && hist == 2)
+                tile_residuals_dom_new_intra_avx2_uni(rgb, ref, tcur, dom, modes, mvs, w, h, tx0, ty0,
+                 tw, th, packed, counts, aux, newcounts,
+                 feat, edge_variant, uni, b01);
+            else if (hist == 6)
                 tile_residuals_dom_newchk_intra_avx2(rgb, ref, tcur, dom, modes, mvs, w, h, tx0, ty0,
                  tw, th, packed, counts, aux, newcounts,
                  feat, edge_variant, uni, b01);
@@ -6281,7 +6320,15 @@ static void tile_residuals(const uint8_t *rgb, const uint8_t *ref,
                  feat, edge_variant, uni, b01);
         } else
 #endif
-        switch (hist) {
+        if (uni && mode == 1 && hist == 6)
+            tile_residuals_dom_newchk_intra_uni(rgb, ref, tcur, dom, modes, mvs, w, h,
+                 tx0, ty0, tw, th, packed, counts, aux, newcounts,
+                 feat, edge_variant, uni, b01);
+        else if (uni && mode == 1 && hist == 2)
+            tile_residuals_dom_new_intra_uni(rgb, ref, tcur, dom, modes, mvs, w, h,
+                 tx0, ty0, tw, th, packed, counts, aux, newcounts,
+                 feat, edge_variant, uni, b01);
+        else switch (hist) {
         case 3: TR_CALL(tile_residuals_dom_counts); break;
         case 1: TR_CALL(tile_residuals_dom_old); break;
         case 2: TR_CALL(tile_residuals_dom_new); break;
@@ -7443,24 +7490,25 @@ static uint64_t exact_cost_counts_scalar(const uint32_t *counts, int nctx,
                 if (best_gain - best_loss <= 0)
                     break;
                 {
+                    /* v0.71 encode speed: the swap deltas
+                     * via the difference tables --
+                     * bits[(f+1)<<qs] - bits[f<<qs] is
+                     * -cost_dbits[qs][f], bits[(f-1)<<qs] -
+                     * bits[f<<qs] is cost_dbits[qs][f-1],
+                     * eg_tab[f] - eg_tab[f-1] is eg_d[f] and
+                     * eg_tab[f-2] - eg_tab[f-1] is
+                     * -eg_d[f-1] -- two table loads instead
+                     * of four. Identical integer deltas. */
                     int f_bj = opt_row[bj], f_bi = opt_row[bi2];
                     qent_opt += (uint64_t)(
-                        (int64_t)cc[bj] *
-                            ((int64_t)bits[(f_bj + 1)
-                                           << quant_shift] -
-                             bits[f_bj << quant_shift]) +
                         (int64_t)cc[bi2] *
-                            ((int64_t)bits[(f_bi - 1)
-                                           << quant_shift] -
-                             bits[f_bi << quant_shift]));
+                            cost_dbits[quant_shift][f_bi - 1] -
+                        (int64_t)cc[bj] *
+                            cost_dbits[quant_shift][f_bj]);
                     table_opt = (size_t)(
                         (int64_t)table_opt +
-                        (bj == last_s
-                             ? 0
-                             : eg_tab[f_bj] - eg_tab[f_bj - 1]) +
-                        (bi2 == last_s
-                             ? 0
-                             : eg_tab[f_bi - 2] - eg_tab[f_bi - 1]));
+                        (bj == last_s ? 0 : eg_d[f_bj]) +
+                        (bi2 == last_s ? 0 : -eg_d[f_bi - 1]));
                 }
                 opt_row[bi2]--;
                 opt_row[bj]++;
@@ -20895,9 +20943,11 @@ done:
 #undef ZVX_ALIGNED64
 #define ZVX_ALIGNED64 \
     __attribute__((aligned(64), hot, target("avx2")))
-TILE_RESIDUALS_IMPL(tile_residuals_dom_newchk_intra_avx2, 0, 6, 1)
-TILE_RESIDUALS_IMPL(tile_residuals_dom_counts_intra_avx2, 0, 3, 1)
-TILE_RESIDUALS_IMPL(tile_residuals_dom_new_intra_avx2, 0, 2, 1)
+TILE_RESIDUALS_IMPL(tile_residuals_dom_newchk_intra_avx2, 0, 6, 1, -1)
+TILE_RESIDUALS_IMPL(tile_residuals_dom_counts_intra_avx2, 0, 3, 1, -1)
+TILE_RESIDUALS_IMPL(tile_residuals_dom_new_intra_avx2, 0, 2, 1, -1)
+TILE_RESIDUALS_IMPL(tile_residuals_dom_newchk_intra_avx2_uni, 0, 6, 1, 1)
+TILE_RESIDUALS_IMPL(tile_residuals_dom_new_intra_avx2_uni, 0, 2, 1, 1)
 #undef ZVX_ALIGNED64
 #define ZVX_ALIGNED64 __attribute__((aligned(64)))
 #endif
@@ -21725,24 +21775,25 @@ static uint64_t __attribute__((aligned(64), hot,
                 if (best_gain - best_loss <= 0)
                     break;
                 {
+                    /* v0.71 encode speed: the swap deltas
+                     * via the difference tables --
+                     * bits[(f+1)<<qs] - bits[f<<qs] is
+                     * -cost_dbits[qs][f], bits[(f-1)<<qs] -
+                     * bits[f<<qs] is cost_dbits[qs][f-1],
+                     * eg_tab[f] - eg_tab[f-1] is eg_d[f] and
+                     * eg_tab[f-2] - eg_tab[f-1] is
+                     * -eg_d[f-1] -- two table loads instead
+                     * of four. Identical integer deltas. */
                     int f_bj = opt_row[bj], f_bi = opt_row[bi2];
                     qent_opt += (uint64_t)(
-                        (int64_t)cc[bj] *
-                            ((int64_t)bits[(f_bj + 1)
-                                           << quant_shift] -
-                             bits[f_bj << quant_shift]) +
                         (int64_t)cc[bi2] *
-                            ((int64_t)bits[(f_bi - 1)
-                                           << quant_shift] -
-                             bits[f_bi << quant_shift]));
+                            cost_dbits[quant_shift][f_bi - 1] -
+                        (int64_t)cc[bj] *
+                            cost_dbits[quant_shift][f_bj]);
                     table_opt = (size_t)(
                         (int64_t)table_opt +
-                        (bj == last_s
-                             ? 0
-                             : eg_tab[f_bj] - eg_tab[f_bj - 1]) +
-                        (bi2 == last_s
-                             ? 0
-                             : eg_tab[f_bi - 2] - eg_tab[f_bi - 1]));
+                        (bj == last_s ? 0 : eg_d[f_bj]) +
+                        (bi2 == last_s ? 0 : -eg_d[f_bi - 1]));
                 }
                 opt_row[bi2]--;
                 opt_row[bj]++;
