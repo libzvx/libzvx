@@ -4658,9 +4658,10 @@ static inline void fad_update_enc(fad_state_enc *st, int ctx,
  * fad_update_enc's, so the arithmetic stream is
  * byte-identical. */
 static inline __attribute__((always_inline)) uint32_t
-fad_prob0_update_enc(fad_state_enc *st, int ctx, int bit)
+fad_prob0_update_enc(uint32_t *__restrict__ cnt, int ctx,
+                     int bit)
 {
-    uint32_t pk = st->cnt[ctx];
+    uint32_t pk = cnt[ctx];
     uint32_t c0 = pk & 0x1fffu, c1 = pk >> 13;
     uint32_t q = ((c0 + 1u) * fad_inv[c0 + c1 + 2u]) >> 6;
     q = q < 1u ? 1u : q > 4095u ? 4095u : q;
@@ -4672,7 +4673,7 @@ fad_prob0_update_enc(fad_state_enc *st, int ctx, int bit)
         c0 = (c0 + 1u) >> 1;
         c1 = (c1 + 1u) >> 1;
     }
-    st->cnt[ctx] = c0 | (c1 << 13);
+    cnt[ctx] = c0 | (c1 << 13);
     return q;
 }
 
@@ -4763,17 +4764,17 @@ static inline __attribute__((always_inline)) void sad_update_enc(sad_state_enc *
  * stored slots are exactly sad_update_enc's bumps, so
  * the arithmetic stream is byte-identical. */
 static inline __attribute__((always_inline)) uint32_t
-sad_prob0_update_enc(sad_state_enc *st, int ctx, int pctx,
-                     int div, int bit)
+sad_prob0_update_enc(uint16_t *__restrict__ slot, int ctx,
+                     int pctx, int div, int bit)
 {
     int cs = ctx + pctx;
     int ps = pctx * (div + 1) + div;
-    uint32_t cpk = st->slot[cs];
-    uint32_t ppk = st->slot[ps];
+    uint32_t cpk = slot[cs];
+    uint32_t ppk = slot[ps];
     uint32_t q =
         (3u * sad_prob_tab[cpk] + sad_prob_tab[ppk] + 2u) >> 2;
-    st->slot[cs] = sad_bump(cpk, bit);
-    st->slot[ps] = sad_bump(ppk, bit);
+    slot[cs] = sad_bump(cpk, bit);
+    slot[ps] = sad_bump(ppk, bit);
     return q;
 }
 
@@ -5287,6 +5288,18 @@ static ZVX_ALWAYS_INLINE uint32_t motion_search(const uint8_t *cur, const uint8_
  * the pooled tail arrays. NULL keeps the dense path. */
 static _Thread_local uint32_t *enc_tail_ev;
 
+/* v0.70 encode speed: __restrict__ on the tile output
+ * arrays (packed/aux/newcounts/feat here and in
+ * TILE_RESIDUALS, packed/aux/feat in the adaptive-trial
+ * and fused encoders, the fad/sad state arrays in their
+ * prob+update helpers): every caller passes distinct
+ * allocations (the HIST=6 path stages through counts,
+ * which is deliberately not restrict-qualified; the
+ * HIST=5 sampled path stages (packed,aux) pairs through
+ * aux),
+ * so the histogram increments and aux/feat stores no
+ * longer alias each other in the compiler's view. Same
+ * contexts, same counts, same bytes. */
 static ZVX_ALWAYS_INLINE void new_mode_emit(uint32_t sym, uint32_t ctx234,
                                  int auxbase, int ch, int inter,
                                  int prev_nz, int wzero, int nzero,
@@ -5297,8 +5310,10 @@ static ZVX_ALWAYS_INLINE void new_mode_emit(uint32_t sym, uint32_t ctx234,
                                  int nmag3, int nnsign3,
                                  int phase, int nmag5, int nemag5,
                                  int wwnz, int nwnz, int wwsign3,
-                                 uint32_t *aux_out, uint32_t *nc,
-                                 int fast, uint16_t *feat_out,
+                                 uint32_t *__restrict__ aux_out,
+                                 uint32_t *__restrict__ nc,
+                                 int fast,
+                                 uint16_t *__restrict__ feat_out,
                                  int uni)
 {
     /* v15 contexts (v029-size exact costing): flag = channel/
@@ -5590,9 +5605,11 @@ static _Thread_local uint8_t enc_curmag5[TILE_SIZE * 3];
                      uint32_t w, uint32_t h,                                   \
                      uint32_t tx0, uint32_t ty0,                               \
                      uint32_t tw, uint32_t th,                                 \
-                     uint32_t *packed, uint32_t *counts,                       \
-                     uint32_t *aux, uint32_t *newcounts,                       \
-                     uint16_t *feat, int edge_variant, int uni, int b01)        \
+                     uint32_t *__restrict__ packed, uint32_t *counts,           \
+                     uint32_t *__restrict__ aux,                               \
+                     uint32_t *__restrict__ newcounts,                         \
+                     uint16_t *__restrict__ feat, int edge_variant,            \
+                     int uni, int b01)                                         \
     {                                                                          \
         uint32_t bw = (w + BLOCK_SIZE - 1) / BLOCK_SIZE;                       \
         uint32_t lx, ly;                                                       \
@@ -9311,6 +9328,12 @@ static void tile_qent(void *arg)
 static size_t encode_new_fused_avx2(tile_enc_job *, size_t,
                                     uint8_t *);
 #endif
+/* v0.70 encode speed: the WW sign class / nonzero test
+ * below read feat[i - 3]'s wsign3 field (the W symbol's
+ * sign class as packed for the previous pixel, 0 at
+ * lx == 1 by construction) instead of reloading
+ * packed[i - 6]; lx == 0 keeps the explicit 0. Same
+ * contexts, same streams. */
 static inline __attribute__((always_inline)) size_t
 encode_new_fused_impl(tile_enc_job *job, size_t n,
                       uint8_t *body, const int FS,
@@ -9367,9 +9390,9 @@ encode_new_fused_impl(tile_enc_job *job, size_t n,
          * loop outweighs the indexed lane load/store.) */
         uint8_t *fwpos = wpos[0];
         uint8_t *fbuf = buf[0];
-        const uint32_t *packed = job->packed;
-        const uint32_t *aux = job->aux;
-        const uint16_t *feat = job->feat;
+        const uint32_t *__restrict__ packed = job->packed;
+        const uint32_t *__restrict__ aux = job->aux;
+        const uint16_t *__restrict__ feat = job->feat;
         uint32_t jtw = job->tw;
         /* Align the rotation to the first visited symbol
          * (i = n - 1): rotate left by (n - 1) & 3. */
@@ -9450,9 +9473,8 @@ encode_new_fused_impl(tile_enc_job *job, size_t n,
                                                mag3_add[wmag7 * 3 +
                                                         nmag3]) *
                                                   2 +
-                                              (lx >= 2 &&
-                                               (packed[i - 6] &
-                                                0xffffu) != 0)) *
+                                              (lx > 0 &&
+                                               ((feat[i - 3] >> 3) & 3u) != 0)) *
                                                  2 +
                                              (int)((ft >> 12) &
                                                    1u))
@@ -9460,9 +9482,8 @@ encode_new_fused_impl(tile_enc_job *job, size_t n,
                                       fr, wmag7, nmag3,
                                       (int)((ft >> 12) & 1u),
                                       fscheme,
-                                      lx >= 2 &&
-                                          (packed[i - 6] &
-                                           0xffffu) != 0,
+                                      lx > 0 &&
+                                               ((feat[i - 3] >> 3) & 3u) != 0,
                                       ((ft >> 13) & 7u) != 0)) *
                                2 +
                            (sym != 0)]);
@@ -9547,12 +9568,7 @@ encode_new_fused_impl(tile_enc_job *job, size_t n,
                                             0xffffu) >= 3)
                                     : sscheme == 8
                                     ? (sign3_tab[sr] + nnsign3) * 3 +
-                                          (lx >= 2 &&
-                                                   (packed[i - 6] &
-                                                    0xffffu) != 0
-                                               ? 1 +
-                                                     (int)(packed[i - 6] &
-                                                           1u)
+                                          (lx > 0 ? (int)((feat[i - 3] >> 3) & 3u)
                                                : 0)
                                     : sign_scheme_ctx_aux(
                                           sr, wsign3, nnsign3,
@@ -9845,9 +9861,9 @@ sign_ad_encode_tile_impl(tile_enc_job *job, size_t n,
                          const int SCHEME)
 {
     sad_state_enc *st = &sad_tls_enc;
-    const uint32_t *packed = job->packed;
-    const uint32_t *aux = job->aux;
-    const uint16_t *feat = job->feat;
+    const uint32_t *__restrict__ packed = job->packed;
+    const uint32_t *__restrict__ aux = job->aux;
+    const uint16_t *__restrict__ feat = job->feat;
     const int mult = sad_parent_mult[SCHEME];
     const int div = sad_parent_div[SCHEME];
     uint32_t tw = job->tw, th = job->th, lx, ly;
@@ -9942,7 +9958,7 @@ sign_ad_encode_tile_impl(tile_enc_job *job, size_t n,
                 pctx = (ctx * mult) >> 16;
                 bound = (range >> 12) *
                         sad_prob0_update_enc(
-                            st, ctx, pctx, div,
+                            st->slot, ctx, pctx, div,
                             (int)(sym & 1u));
                 if (sym & 1u) {
                     low += bound;
@@ -10002,9 +10018,9 @@ flag_ad_encode_tile_impl(tile_enc_job *job, size_t n,
                          const int SCHEME)
 {
     fad_state_enc *st = &fad_tls_enc;
-    const uint32_t *packed = job->packed;
-    const uint32_t *aux = job->aux;
-    const uint16_t *feat = job->feat;
+    const uint32_t *__restrict__ packed = job->packed;
+    const uint32_t *__restrict__ aux = job->aux;
+    const uint16_t *__restrict__ feat = job->feat;
     uint32_t tw = job->tw, th = job->th, lx, ly;
     size_t i = 0, pos = 0;
     uint64_t low = 0, cache_len = 1;
@@ -10080,7 +10096,7 @@ flag_ad_encode_tile_impl(tile_enc_job *job, size_t n,
                         ((ft >> 13) & 7u) != 0);
                 }
                 bound = (range >> 12) *
-                        fad_prob0_update_enc(st, ctx, bit);
+                        fad_prob0_update_enc(st->cnt, ctx, bit);
                 if (bit) {
                     low += bound;
                     range -= bound;
@@ -10197,9 +10213,9 @@ ad_encode_tile_both_impl(tile_enc_job *job, size_t n,
 {
     sad_state_enc *sst = &sad_tls_enc;
     fad_state_enc *fst = &fad_tls_enc;
-    const uint32_t *packed = job->packed;
-    const uint32_t *aux = job->aux;
-    const uint16_t *feat = job->feat;
+    const uint32_t *__restrict__ packed = job->packed;
+    const uint32_t *__restrict__ aux = job->aux;
+    const uint16_t *__restrict__ feat = job->feat;
     const int mult = sad_parent_mult[SS];
     const int div = sad_parent_div[SS];
     uint32_t tw = job->tw, th = job->th, lx, ly;
@@ -10253,7 +10269,7 @@ ad_encode_tile_both_impl(tile_enc_job *job, size_t n,
                         ((ft >> 13) & 7u) != 0);
                 }
                 bound = (f_range >> 12) *
-                        fad_prob0_update_enc(fst, fctx, bit);
+                        fad_prob0_update_enc(fst->cnt, fctx, bit);
                 if (bit) {
                     f_low += bound;
                     f_range -= bound;
@@ -10315,7 +10331,7 @@ ad_encode_tile_both_impl(tile_enc_job *job, size_t n,
                     pctx = (sctx * mult) >> 16;
                     bound = (s_range >> 12) *
                             sad_prob0_update_enc(
-                                sst, sctx, pctx, div,
+                                sst->slot, sctx, pctx, div,
                                 (int)(sym & 1u));
                     if (sym & 1u) {
                         s_low += bound;
@@ -21864,9 +21880,9 @@ encode_new_fused_impl_avx2(tile_enc_job *job, size_t n,
          * loop outweighs the indexed lane load/store.) */
         uint8_t *fwpos = wpos[0];
         uint8_t *fbuf = buf[0];
-        const uint32_t *packed = job->packed;
-        const uint32_t *aux = job->aux;
-        const uint16_t *feat = job->feat;
+        const uint32_t *__restrict__ packed = job->packed;
+        const uint32_t *__restrict__ aux = job->aux;
+        const uint16_t *__restrict__ feat = job->feat;
         uint32_t jtw = job->tw;
         /* Align the rotation to the first visited symbol
          * (i = n - 1): rotate left by (n - 1) & 3. */
@@ -21947,9 +21963,8 @@ encode_new_fused_impl_avx2(tile_enc_job *job, size_t n,
                                                mag3_add[wmag7 * 3 +
                                                         nmag3]) *
                                                   2 +
-                                              (lx >= 2 &&
-                                               (packed[i - 6] &
-                                                0xffffu) != 0)) *
+                                              (lx > 0 &&
+                                               ((feat[i - 3] >> 3) & 3u) != 0)) *
                                                  2 +
                                              (int)((ft >> 12) &
                                                    1u))
@@ -21957,9 +21972,8 @@ encode_new_fused_impl_avx2(tile_enc_job *job, size_t n,
                                       fr, wmag7, nmag3,
                                       (int)((ft >> 12) & 1u),
                                       fscheme,
-                                      lx >= 2 &&
-                                          (packed[i - 6] &
-                                           0xffffu) != 0,
+                                      lx > 0 &&
+                                               ((feat[i - 3] >> 3) & 3u) != 0,
                                       ((ft >> 13) & 7u) != 0)) *
                                2 +
                            (sym != 0)]);
@@ -22044,12 +22058,7 @@ encode_new_fused_impl_avx2(tile_enc_job *job, size_t n,
                                             0xffffu) >= 3)
                                     : sscheme == 8
                                     ? (sign3_tab[sr] + nnsign3) * 3 +
-                                          (lx >= 2 &&
-                                                   (packed[i - 6] &
-                                                    0xffffu) != 0
-                                               ? 1 +
-                                                     (int)(packed[i - 6] &
-                                                           1u)
+                                          (lx > 0 ? (int)((feat[i - 3] >> 3) & 3u)
                                                : 0)
                                     : sign_scheme_ctx_aux(
                                           sr, wsign3, nnsign3,

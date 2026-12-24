@@ -1,6 +1,6 @@
 # ZVX — Zero-loss Video eXtended
 
-## Specification v0.69 (DRAFT)
+## Specification v0.70 (DRAFT)
 
 - **Format name:** ZVX — *Zero-loss Video eXtended*
 - **File extension:** `.zvx`
@@ -8,6 +8,36 @@
 - **Magic bytes:** `ZVX1` (`0x5A 0x56 0x58 0x31`) at offset 0
 - **License:** MIT (see LICENSE)
 - **Status:** DRAFT — open questions marked with [?]. libzvx
+  0.70.0 adds container v38 (written only for streams
+  with audio, every video type; video-only files stay
+  v32 8-bit RGB / v3 HDR/alpha, byte-identical to
+  0.58.0; v1-v37 files still decode bit-exact): coded
+  audio payload v12 (entropy mode 12 pitch-adaptive,
+  section 5) exact-chosen per frame at encode level 11
+  against payload
+  v11/v10/v9/v8/v7/v6/v5/v4/v3/v2/v1 and PCM, so no
+  audio frame regresses; levels 0-10 byte-identical to
+  0.69.0. Mode 12 filters the best standard and first
+  extra mode 4 candidate residuals per 4096-sample
+  segment by a pitch predictor
+  f[i] = e[i] - floor(q * f[i-lag] / 32), lag 20..1024,
+  |q| <= 31, f history continuous across segments, and
+  codes f with one continuous mode 4 adaptive
+  arithmetic stream (wasted-bits shift whenever
+  waste > 0; shifted candidate pool only at shifted
+  depth <= 8): on the 10 s audio suite vs
+  level 10, piano 24-bit -0.70%, electronic 16-bit
+  -0.55%, music 16-bit -0.16%, suite aggregate -0.15%,
+  rock and 8-in-16-bit material identical, beating
+  FLAC-12 by 2.6-6.3% on the quoted signals; level-11
+  encode +8..+34% and decode up to +43% on music where
+  mode 12 replaces segmented Rice, disclosed in
+  README. Video is byte-identical encode speed recovery
+  (WW sign/nonzero read from the neighbour-feature
+  array, __restrict__ tile arrays; footage encode
+  0.994x, texture 0.995x single-thread interleaved A/B,
+  decode untouched); bench sizes unchanged (footage
+  24,831,859 bytes, 29.94% of raw, 0.85x FFV1).
   0.69.0 is speed recovery only, bitstream unchanged,
   every output byte-identical to 0.68.0 (containers stay
   v37 with audio, v32/v3 video-only; bench sizes
@@ -601,7 +631,7 @@ All integers are little-endian. A `.zvx` file is:
 [ Frame ... ] [ Metadata (only if chapters exist) ] [ Index ] [ Footer ]
 ```
 
-Container v24-v37 pack the header/descriptors/frame headers/
+Container v24-v38 pack the header/descriptors/frame headers/
 index/footer (§3.1-3.5); containers <= v23 use the fixed
 8-byte header, 24-byte video descriptor and 8-byte audio
 descriptor described there.
@@ -611,7 +641,7 @@ and v0.3 files end after the last frame (no trailer).
 
 ### 3.1 File header
 
-Container v24-v37 header (6 bytes): magic (4), version (1),
+Container v24-v38 header (6 bytes): magic (4), version (1),
 flags (1; bit 0 has audio, other bits reserved and
 must be zero). Containers <= v23: 8 bytes (magic, version,
 flags, u16 header size = 8).
@@ -619,20 +649,20 @@ flags, u16 header size = 8).
 | Field | Size | Value |
 |---|---|---|
 | magic | 4 bytes | `ZVX1` |
-| version | 1 byte | `37` (files with audio written by v0.68/v0.69, any depth/alpha; `36` files with audio written by v0.66/v0.67, any depth/alpha; `35` files with audio written by v0.63/v0.64/v0.65, any depth/alpha; `34` files with audio written by v0.61/v0.62, any depth/alpha; `33` files with audio written by v0.59/v0.60, any depth/alpha; `32` 8-bit RGB files written by v0.58, with or without audio, and video-only 8-bit RGB written by v0.59-v0.69; `31` files with audio written by v0.56/v0.57, any depth/alpha, and HDR/alpha with audio written by v0.58; `30` 8-bit RGB files written by v0.55, with or without audio, and video-only 8-bit RGB written by v0.56; `29` files with audio written by v0.53/v0.54, any depth/alpha, and HDR/alpha with audio written by v0.55; `28` files with audio written by v0.51/v0.52; `27` files with audio written by v0.50; `26` files with audio written by v0.49; `25` 8-bit RGB files written by v0.47/v0.48 and video-only v0.49; `24` v0.45/v0.46; `23` v0.44, `22` v0.42/v0.43, `21` v0.40/v0.41, `20` v0.38/v0.39, `19` v0.36/v0.37, `18` v0.34/v0.35, `17` v0.31-v0.33, `16` v0.30, `15` v0.29, `14` v0.28, `13` v0.26/v0.27, `12` v0.19-v0.25, `11` v0.18, `10` v0.16/v0.17, `9` v0.15, `8` v0.13/v0.14, `7` v0.12, `6` v0.11, `5` v0.10, `4` v0.8/v0.9, `3` for HDR or alpha, `2` for v0.3 files, `1` for v0.2 files) |
+| version | 1 byte | `38` (files with audio written by v0.70, any depth/alpha; `37` files with audio written by v0.68/v0.69, any depth/alpha; `36` files with audio written by v0.66/v0.67, any depth/alpha; `35` files with audio written by v0.63/v0.64/v0.65, any depth/alpha; `34` files with audio written by v0.61/v0.62, any depth/alpha; `33` files with audio written by v0.59/v0.60, any depth/alpha; `32` 8-bit RGB files written by v0.58, with or without audio, and video-only 8-bit RGB written by v0.59-v0.70; `31` files with audio written by v0.56/v0.57, any depth/alpha, and HDR/alpha with audio written by v0.58; `30` 8-bit RGB files written by v0.55, with or without audio, and video-only 8-bit RGB written by v0.56; `29` files with audio written by v0.53/v0.54, any depth/alpha, and HDR/alpha with audio written by v0.55; `28` files with audio written by v0.51/v0.52; `27` files with audio written by v0.50; `26` files with audio written by v0.49; `25` 8-bit RGB files written by v0.47/v0.48 and video-only v0.49; `24` v0.45/v0.46; `23` v0.44, `22` v0.42/v0.43, `21` v0.40/v0.41, `20` v0.38/v0.39, `19` v0.36/v0.37, `18` v0.34/v0.35, `17` v0.31-v0.33, `16` v0.30, `15` v0.29, `14` v0.28, `13` v0.26/v0.27, `12` v0.19-v0.25, `11` v0.18, `10` v0.16/v0.17, `9` v0.15, `8` v0.13/v0.14, `7` v0.12, `6` v0.11, `5` v0.10, `4` v0.8/v0.9, `3` for HDR or alpha, `2` for v0.3 files, `1` for v0.2 files) |
 | flags | 1 byte | bit 0: has audio; other bits reserved, must be zero (v24). Containers <= v23: bit 1 has alpha, bit 2 has index |
 | header size | 2 bytes | `8` |
 
 ### 3.2 Stream descriptors
 
-Container v24-v37 video descriptor: uvarint width, height,
+Container v24-v38 video descriptor: uvarint width, height,
 fps_num, fps_den, then one packed byte (bits 0..1 colour,
 2..3 depth index 8/10/12/16, 4..5 transfer, 6 alpha,
 7 reserved zero). v24/v25 are defined only for 8-bit RGB
 without alpha (transfer <= 2; v30/v32 likewise); other
-combinations are corrupt. v26-v29, v31, v33, v34, v35, v36 and v37 carry every
-depth/alpha combination (colour must still be RGB,
-transfer <= 2). Container v24-v37 audio
+combinations are corrupt. v26-v29, v31, v33, v34, v35, v36, v37 and v38 carry
+every depth/alpha combination (colour must still be RGB,
+transfer <= 2). Container v24-v38 audio
 descriptor (audio flag set):
 uvarint sample_rate, then one packed byte (bits 0..5
 channels-1 for 1..63 channels, value 63 = escape followed
@@ -665,7 +695,7 @@ Audio descriptor (8 bytes, containers <= v23, present only when the audio flag i
 
 ### 3.3 Frame data
 
-In container v24-v37 each frame starts with a packed header:
+In container v24-v38 each frame starts with a packed header:
 one uvarint `(payload_len << 2) | tag` (tag bit 0 = audio,
 bit 1 = explicit frame number), followed by a uvarint
 frame_no only when tag bit 1 is set. Frame numbers are
@@ -711,11 +741,13 @@ for every video type, written only for streams with
 audio: the v25 payload codec for 8-bit RGB, the v3
 payload codec for HDR/alpha, and coded audio payload
 v8 (section 5); video-only streams stay v32/v3.
-Container v37 is the same framing for every video
+Container v38 is the same framing for every video
 type, written only for streams with audio: the v25
 payload codec for 8-bit RGB, the v3 payload codec for
-HDR/alpha, and coded audio payload v11 (section 5);
-video-only streams stay v32/v3. Container v36 is the
+HDR/alpha, and coded audio payload v12 (section 5);
+video-only streams stay v32/v3. Container v37 is the
+same framing with coded audio payload v11 (section 5),
+likewise audio-only. Container v36 is the
 same framing with coded audio payload v10 (section 5),
 likewise audio-only. Container v35 is the
 same framing with coded audio payload v9 (section 5),
@@ -921,7 +953,7 @@ layout is:
 [ Frame ... ] [ Metadata (only if chapters exist) ] [ Index ] [ Footer ]
 ```
 
-Packed index + footer (container v24-v37): entries tile the
+Packed index + footer (container v24-v38): entries tile the
 frame region exactly (first entry at the first frame, each
 next entry where the previous frame ended, last frame
 ending at the trailer; no entries only when the frame
@@ -938,7 +970,7 @@ length. The reader validates exact tiling, exact region
 consumption and cross-checks every entry against its frame
 header. Entries that cannot tile (or a write-only stream,
 where the frame-region start cannot be peeked) fall back
-to the legacy `ZVXI` index/footer inside the v24-v37 file;
+to the legacy `ZVXI` index/footer inside the v24-v38 file;
 the reader tells it apart by the magic plus the legacy
 index region ending exactly at EOF-16. A structurally
 plausible packed footer whose index/metadata then fails
@@ -985,7 +1017,7 @@ Legacy index (footer magic `ZVXI`): `u32 count`, then
 A player seeks by reading the footer, loading the index, finding
 the last video keyframe at or before the wanted frame, and decoding
 forward from there. A file without an index trailer (no
-`ZVXJ`/`ZVXI` footer, and for v24-v37 no plausible packed
+`ZVXJ`/`ZVXI` footer, and for v24-v38 no plausible packed
 footer) has no index (older files); that is not an error.
 Readers must validate the offsets and counts (index_count
 <= 10,000,000, every entry must point at a frame inside
@@ -1904,6 +1936,34 @@ u32 tile_w, u32 tile_h, u8 tile_flags, then pixel data
   finished payload, so a v37 frame never regresses
   against payload v10 either; encode levels 0-9 are
   byte-identical to v0.67.
+
+- Container v38: payload v12 header (bits 7 and 6 set,
+  partition-order field 3, entropy field 2; a v11
+  decoder rejects it, requiring entropy field 3 at
+  partition-order field 3). Entropy mode 12 is
+  pitch-adaptive: each channel substream is a u8 waste
+  (0 <= waste < depth), then per 4096-sample segment a
+  uvarint pitch lag (0 = no pitch in this segment, else
+  1..4096) plus an i8 gain q (-31..31, nonzero) when
+  lag > 0, then a mode 4 adaptive substream (predictor
+  type 0..4/6, not 5) coding the pitch-filtered
+  residuals f[i] = e[i] - floor(q * f[i-lag] / 32) on
+  x >> waste at depth - waste, where e is the base
+  predictor residual, i indexes residuals (the segment
+  of residual i is (order + i) / 4096) and f history
+  runs across segments with f[<0] = 0. The encoder
+  trials the best standard candidate and the first
+  extra candidate from the mode 4 pool (shifted-stream
+  standard candidates at shifted depth <= 8, as in
+  mode 10), with lags searched once per channel stream
+  by normalised autocorrelation of the first
+  candidate's clipped residuals (lags 20..1024) and
+  gains refit per candidate and segment, only for
+  frames of 2048..262144 samples, at encode level 11,
+  runs the payload-v11 trials first, and emits the
+  smallest finished payload, so a v38 frame never
+  regresses against payload v11 either; encode levels
+  0-10 are byte-identical to v0.69.
 
 ## 6. Tools
 

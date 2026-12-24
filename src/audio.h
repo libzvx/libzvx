@@ -3,7 +3,8 @@
  * v28 payload v4, v29 payload v5, v31 payload v6,
  * v33 payload v7, v34 payload v8, v35 payload v9,
  * v36 payload v10 at encode level 9, v37 payload v11
- * (segmented-adaptive) at encode level 10).
+ * (segmented-adaptive) at encode level 10, v38 payload
+ * v12 (pitch-adaptive) at encode level 11).
  *
  * A coded audio frame payload replaces raw interleaved PCM
  * (16/24-bit little-endian, as in the audio descriptor) with:
@@ -59,8 +60,12 @@
  *     partition-order field 2, entropy field 2 (entropy
  *     mode 11, segmented-adaptive, below); a v10 decoder
  *     rejects it because at partition-order field 2 it
- *     requires entropy field 3.
- *     Payloads v3/v4/v5/v6/v7/v8/v9/v10/v11 must only be written
+ *     requires entropy field 3. Payload v12 is bits 7+6
+ *     set, partition-order field 3, entropy field 2
+ *     (entropy mode 12, pitch-adaptive, below); a v11
+ *     decoder rejects it because at partition-order
+ *     field 3 it requires entropy field 3.
+ *     Payloads v3/v4/v5/v6/v7/v8/v9/v10/v11/v12 must only be written
  *     into a container version that postdates them; the
  *     caller gates them via the encode level.
  *   uvarint nsamples (samples per channel, >= 1)
@@ -292,6 +297,29 @@
  * because at partition-order field 2 it requires
  * entropy field 3.
  *
+ * Entropy mode 12 (payload v12) is pitch-adaptive:
+ * each channel substream is a u8 waste (0 <= waste <
+ * depth), then per 4096-sample segment a uvarint pitch
+ * lag (0 = no pitch in this segment, else 1..4096)
+ * plus an i8 gain q (-31..31, nonzero) when lag > 0,
+ * then a mode 4 adaptive substream (predictor type
+ * 0..4/6, not 5) coding the pitch-filtered residuals
+ * f[i] = e[i] - floor(q * f[i-lag] / 32) on x >> waste
+ * at depth - waste, where e is the base predictor
+ * residual, i indexes residuals (segment of residual i
+ * is (order + i) / 4096) and f history runs across
+ * segments with f[<0] = 0. The encoder trials the best
+ * standard candidate and the first extra candidate
+ * from the mode 4 pool (shifted-stream standard
+ * candidates at shifted depth <= 8, as in mode 10),
+ * with lags searched once per channel stream by
+ * normalised autocorrelation of the first candidate's
+ * clipped residuals (lags 20..1024) and gains refit
+ * per candidate and segment, only for frames of
+ * 2048..262144 samples, exact-chosen per frame against
+ * the level 10 result, so a level-11 frame never
+ * regresses.
+ *
  * The encoder exact-costs every predictor (fixed 0..3, LPC
  * orders 4/8/12/16/24/32 at shifts 11/13/15, constant), the
  * Rice parameter(s), the partition order, the coupling mode
@@ -336,8 +364,11 @@
  * never regresses against level 8. At encode level 10
  * the segmented-adaptive mode 11 is trialled after
  * mode 10 and exact-chosen, so a level-10 frame never
- * regresses against level 9. Levels 0-9 output is
- * byte-identical to v0.67. */
+ * regresses against level 9. At encode level 11 the
+ * pitch-adaptive mode 12 is trialled after mode 11
+ * and exact-chosen, so a level-11 frame never
+ * regresses against level 10. Levels 0-10 output is
+ * byte-identical to v0.69. */
 #ifndef ZVX_AUDIO_H
 #define ZVX_AUDIO_H
 
@@ -368,8 +399,10 @@
  * v10 allowed (modes 9/10 shifted-pool wasted-bits
  * adaptive; exact choice against level 8), 10 =
  * payload v11 allowed (mode 11 segmented-adaptive;
- * exact choice against level 9). Levels 0-9 output is
- * byte-identical to v0.67. The caller must
+ * exact choice against level 9), 11 = payload v12
+ * allowed (mode 12 pitch-adaptive; exact choice
+ * against level 10). Levels 0-10 output is
+ * byte-identical to v0.69. The caller must
  * pass the
  * level its container
  * version supports. */
