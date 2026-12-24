@@ -1,4 +1,8 @@
-/* zvx.c - libzvx implementation (v0.71: container v39
+/* zvx.c - libzvx implementation (v0.72: speed recovery
+ * only, bitstream unchanged -- audio level-12 encode
+ * shared pitch-trial preparation + mode-13 splice,
+ * video binary-row memo in exact_cost; containers
+ * v39/v32/v3. v0.71: container v39
  * for streams with audio, coded audio payload v13 /
  * entropy mode 13 (3-tap pitch-adaptive: mode 12 pitch
  * predictor extended to three taps per 4096-sample

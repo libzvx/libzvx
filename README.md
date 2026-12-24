@@ -11,7 +11,7 @@ decodes faster.
 
 | | |
 |---|---|
-| **Version** | v0.71 (container v39 with audio; v32/v3 video-only) |
+| **Version** | v0.72 (container v39 with audio; v32/v3 video-only) |
 | **Extension / magic** | `.zvx` / `ZVX1` |
 | **Implementation** | C11, no dependencies |
 | **License** | MIT |
@@ -255,6 +255,36 @@ ERR_BUFFER. Intra residuals are now wrapped modulo the
 alphabet size and unwrapped on decode (a no-op for every
 previously valid pixel, so bench output is unchanged);
 a correlated-noise regression test covers it.
+v0.72 is speed recovery only, bitstream unchanged, every
+output byte-identical to v0.71 (containers stay v39 with
+audio, v32/v3 video-only; bench sizes unchanged, footage
+24,831,859 bytes, 29.94% of raw, 0.85x FFV1). Audio:
+level-12 encode 0.921-0.965x v0.71 across the suite
+(paired-median interleaved A/B; music 0.921x, electronic
+0.928x, ambient 0.933x, speech 0.956x, rock 0.960x,
+piano 24-bit 0.965x) -- the mode 12 and mode 13 pitch
+trials of a channel stream now share their preparation
+(base residuals, segment proxies, 1-tap and 3-tap gain
+fits, the 1-tap gain search) through an exact cache, and
+a mode 13 trial that keeps no 3-tap segment splices the
+cached mode 12 substream with rewritten segment headers
+instead of re-running the adaptive costing and encode
+passes. That recovers roughly a third to a half of the
+v0.71 level-12/level-11 encode overhead (music 1.164x
+level 11 becomes ~1.07x); level 11 neutral (0.991-1.005x
+spot check), decode untouched. Video: a binary-row memo
+in exact_cost (the v0.65 magnitude-row memo's sibling; a
+binary row's chosen split and costs are a pure function
+of its two counts plus costing parameters, cached
+direct-mapped per thread), plus two exact trims (a
+provably unreachable lower clamp in the adaptive
+flag/sign encoder, a sampled-counter hoist in
+gate_sample) -- encode paired-median 0.991x footage
+(4/5 pairs faster) and 0.978x noise single-thread
+interleaved A/B, pan ~0.99-1.00x, texture and ball
+neutral pooled (forward/reversed sets disagreed in
+sign, disclosed; same-binary memo attribution footage
+0.987x, pan 0.979x, texture 0.994x), decode untouched.
 v0.71 adds container v39 for streams with audio
 (v1-v38 files still decode bit-exact): audio payload
 v13 (entropy mode 13, 3-tap pitch-adaptive) at encode level 12, exact-chosen per
@@ -1259,9 +1289,18 @@ ideas that were measured and rejected, is in [SPEC.md](SPEC.md).
 
 ZVX is developed in small, measured, incremental releases
 (v0.2, v0.3, …), each one benchmarked against FFV1 and lossless
-x264rgb before it ships. Current state: **v0.71** — smaller than
+x264rgb before it ships. Current state: **v0.72** — smaller than
 FFV1 on real footage (0.85×), still slower; closing the speed
-gap is the active work. (v0.71, container v39 with
+gap is the active work. (v0.72 is byte-identical speed
+recovery: audio level-12 encode 0.921-0.965x v0.71
+(shared pitch-trial preparation + mode-13 splice;
+recovers roughly a third to a half of the
+level-12/level-11 overhead), level 11 neutral, decode
+untouched; video encode paired 0.991x footage / 0.978x
+noise single-thread (binary-row memo in exact_cost;
+texture/ball neutral pooled, disclosed), decode
+untouched, sizes unchanged.
+v0.71, container v39 with
 audio, adds 3-tap pitch-adaptive audio payload v13
 (mode 13): piano 24-bit -0.60%, ambient -0.20%,
 suite aggregate -0.077% vs v0.70 level 11, beating

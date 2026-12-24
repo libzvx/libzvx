@@ -4499,12 +4499,74 @@ static void pitch_search_lags(const int64_t *e, size_t rn,
     free(clip);
     free(prefix);
 }
+/* Shared pitch-trial preparation (v0.72, encode speed
+ * only): the mode 12 and mode 13 trials of one channel
+ * stream with one candidate recompute the same base
+ * residuals, per-segment base proxies, 1-tap gain fits
+ * and (mode 13) 3-tap least-squares fits, and the 1-tap
+ * gain search itself whenever the filtered history so
+ * far is the mode 12 history (always true in mode 12;
+ * in mode 13 until the first 3-tap segment is kept).
+ * All cached values are exactly the recomputed ones --
+ * the segment decisions, gates and emitted bytes are
+ * unchanged at every level. Lag-dependent entries are
+ * invalidated if a trial arrives with different lags
+ * (the lag search may have run on the other candidate);
+ * residuals and base proxies do not depend on the lags.
+ * Slots are keyed by channel stream (data_id, mono = 5)
+ * and candidate role (best standard / first extra) and
+ * validated against the full candidate, waste, depth
+ * and frame length before use. */
+typedef struct {
+    adapt_cand key;
+    int valid;
+    int waste, depth;
+    size_t n, rn;
+    int64_t *e, *f;
+    int lags[64];
+    int lags_valid;
+    double base_proxy[64];
+    int base_done[64];
+    int q0[64];
+    int q0_done[64];
+    int q3[64][3];
+    int ok3[64];
+    int ls_done[64];
+    int best_q[64];
+    double best_proxy[64];
+    int seg_done[64];
+    /* Finished mode 12 substream for this stream and
+     * candidate, when a mode 12 trial encoded one. A
+     * mode 13 trial that keeps no 3-tap segment has the
+     * identical filtered residuals and gains, so its
+     * substream is this one with the segment headers
+     * rewritten in the mode 13 form; splicing it skips
+     * the costing and encode passes exactly. */
+    uint8_t *bytes12;
+    size_t w12, prefix12;
+    int delta12;
+    int gains12[64][3];
+    int have12;
+} pitch_prep;
+static void free_pitch_preps(pitch_prep *preps[6][2])
+{
+    int a, b;
+    for (a = 0; a < 6; a++)
+        for (b = 0; b < 2; b++)
+            if (preps[a][b] != NULL) {
+                free(preps[a][b]->e);
+                free(preps[a][b]->f);
+                free(preps[a][b]->bytes12);
+                free(preps[a][b]);
+            }
+}
 static size_t pitch_trial_channel(const int32_t *x, size_t n,
                                   int depth, int waste,
                                   const adapt_cand *cand,
                                   size_t w_max, uint8_t *out,
                                   int *lags, int *lags_done,
-                                  int taps3, int *delta_out)
+                                  int taps3, int *delta_out,
+                                  pitch_prep *prep)
 {
     size_t rn, nseg, s, i, prefix;
     int64_t *e, *f;
@@ -4514,18 +4576,53 @@ static size_t pitch_trial_channel(const int32_t *x, size_t n,
     double tot_base = 0, tot_best = 0;
     size_t lo, hi, w;
     int dlo, dhi, rc;
+    int hist12 = 1; /* filtered history == mode 12's */
     if (cand->type == 5 || (size_t)cand->order >= n ||
         n < 2048 || n > 262144 || w_max < 8)
         return 0;
     rn = n - (size_t)cand->order;
     nseg = (n + PITCH_SEG - 1) / PITCH_SEG;
-    e = (int64_t *)malloc(rn * sizeof(int64_t));
-    f = (int64_t *)malloc(rn * sizeof(int64_t));
+    if (prep != NULL &&
+        (!prep->valid || prep->waste != waste ||
+         prep->depth != depth || prep->n != n ||
+         prep->rn != rn || prep->key.type != cand->type ||
+         prep->key.order != cand->order ||
+         prep->key.shift != cand->shift ||
+         memcmp(prep->key.coef, cand->coef,
+                sizeof(prep->key.coef)) != 0)) {
+        free(prep->e);
+        free(prep->f);
+        free(prep->bytes12);
+        memset(prep, 0, sizeof(*prep));
+        prep->key = *cand;
+        prep->waste = waste;
+        prep->depth = depth;
+        prep->n = n;
+        prep->rn = rn;
+        prep->valid = 1;
+    }
+    e = prep != NULL ? prep->e : NULL;
+    f = prep != NULL ? prep->f : NULL;
+    if (e == NULL)
+        e = (int64_t *)malloc(rn * sizeof(int64_t));
+    if (f == NULL)
+        f = (int64_t *)malloc(rn * sizeof(int64_t));
     if (e == NULL || f == NULL) {
-        free(e);
-        free(f);
+        if (prep == NULL || prep->e != e)
+            free(e);
+        if (prep == NULL || prep->f != f)
+            free(f);
         return 0;
     }
+    if (prep != NULL && prep->e == NULL) {
+        prep->e = e;
+        prep->f = f;
+    } else if (prep != NULL && prep->e == e &&
+               prep->f == NULL) {
+        prep->f = f;
+    }
+    if (prep != NULL && prep->e == e && prep->base_done[0])
+        goto have_e;
     if (adapt_resid_avx_ok(cand->type, cand->order)) {
         size_t bs;
         for (bs = 0; bs < rn; bs += 256) {
@@ -4545,9 +4642,22 @@ static size_t pitch_trial_channel(const int32_t *x, size_t n,
                              cand->shift, 1);
         }
     }
+have_e:
     if (!*lags_done) {
         pitch_search_lags(e, rn, cand->order, n, lags);
         *lags_done = 1;
+    }
+    if (prep != NULL) {
+        if (!prep->lags_valid ||
+            memcmp(prep->lags, lags, sizeof(prep->lags)) != 0) {
+            memcpy(prep->lags, lags, sizeof(prep->lags));
+            prep->lags_valid = 1;
+            memset(prep->q0_done, 0, sizeof(prep->q0_done));
+            memset(prep->ls_done, 0, sizeof(prep->ls_done));
+            memset(prep->seg_done, 0,
+                   sizeof(prep->seg_done));
+            prep->have12 = 0;
+        }
     }
     for (s = 0; s < nseg; s++) {
         size_t rs = s * PITCH_SEG > (size_t)cand->order
@@ -4559,15 +4669,26 @@ static size_t pitch_trial_channel(const int32_t *x, size_t n,
             re = rn;
         gains[s][0] = gains[s][1] = gains[s][2] = 0;
         seg3[s] = 0;
-        for (i = rs; i < re; i++) {
-            f[i] = e[i];
-            base_proxy += pitch_proxy(e[i]);
+        if (prep != NULL && prep->base_done[s]) {
+            base_proxy = prep->base_proxy[s];
+        } else {
+            for (i = rs; i < re; i++)
+                base_proxy += pitch_proxy(e[i]);
+            if (prep != NULL) {
+                prep->base_proxy[s] = base_proxy;
+                prep->base_done[s] = 1;
+            }
         }
         tot_base += base_proxy;
         tot_best += base_proxy;
-        if (lag <= 0)
+        if (lag <= 0) {
+            for (i = rs; i < re; i++)
+                f[i] = e[i];
             continue;
-        {
+        }
+        if (prep != NULL && prep->q0_done[s]) {
+            q0 = prep->q0[s];
+        } else {
             double num = 0, den = 0;
             for (i = rs; i < re; i++) {
                 if (i >= (size_t)lag) {
@@ -4585,12 +4706,20 @@ static size_t pitch_trial_channel(const int32_t *x, size_t n,
                      : g < -31.0 ? -31
                      : (int)(g >= 0 ? g + 0.5 : g - 0.5);
             }
+            if (prep != NULL) {
+                prep->q0[s] = q0;
+                prep->q0_done[s] = 1;
+            }
         }
         best_proxy = base_proxy;
         /* q0 is fit on e[i-lag]; the recurrence optimum is
          * typically larger, so search upward as well. The
          * try writes f sequentially so the proxy sees the
          * true recurrence history. */
+        if (prep != NULL && hist12 && prep->seg_done[s]) {
+            best_q = prep->best_q[s];
+            best_proxy = prep->best_proxy[s];
+        } else
         for (dq = -2; dq <= 12; dq += dq < 2 ? 1 : 2) {
             int q = q0 + dq;
             double proxy = 0;
@@ -4611,8 +4740,11 @@ static size_t pitch_trial_channel(const int32_t *x, size_t n,
                 best_q = q;
             }
         }
-        for (i = rs; i < re; i++)
-            f[i] = e[i];
+        if (prep != NULL && hist12 && !prep->seg_done[s]) {
+            prep->best_q[s] = best_q;
+            prep->best_proxy[s] = best_proxy;
+            prep->seg_done[s] = 1;
+        }
         if (taps3 && lag >= 2) {
             /* 3-tap fit: least squares of e[i] on
              * (e[i-lag+1], e[i-lag], e[i-lag-1]) over the
@@ -4628,6 +4760,13 @@ static size_t pitch_trial_channel(const int32_t *x, size_t n,
             double proxy3 = 0;
             size_t is = rs > (size_t)lag ? rs
                                          : (size_t)lag + 1;
+            if (prep != NULL && prep->ls_done[s]) {
+                q3[0] = prep->q3[s][0];
+                q3[1] = prep->q3[s][1];
+                q3[2] = prep->q3[s][2];
+                ok3 = prep->ok3[s];
+                goto have_ls;
+            }
             for (a = 0; a < 3; a++)
                 for (b = 0; b < 4; b++)
                     m[a][b] = 0;
@@ -4714,6 +4853,14 @@ static size_t pitch_trial_channel(const int32_t *x, size_t n,
                 if (q3[0] == 0 && q3[1] == 0 && q3[2] == 0)
                     ok3 = 0;
             }
+            if (prep != NULL) {
+                prep->q3[s][0] = q3[0];
+                prep->q3[s][1] = q3[1];
+                prep->q3[s][2] = q3[2];
+                prep->ok3[s] = ok3;
+                prep->ls_done[s] = 1;
+            }
+        have_ls:
             if (ok3) {
                 for (i = rs; i < re; i++) {
                     int64_t fv = e[i];
@@ -4740,10 +4887,9 @@ static size_t pitch_trial_channel(const int32_t *x, size_t n,
                     gains[s][2] = q3[2];
                     seg3[s] = 1;
                     any = 1;
+                    hist12 = 0;
                     continue;
                 }
-                for (i = rs; i < re; i++)
-                    f[i] = e[i];
             }
         }
         /* Header (lag uvarint + gain) plus proxy slack:
@@ -4759,11 +4905,16 @@ static size_t pitch_trial_channel(const int32_t *x, size_t n,
                                       f[i - (size_t)lag], 5);
                 f[i] = fv;
             }
+        } else {
+            for (i = rs; i < re; i++)
+                f[i] = e[i];
         }
     }
     if (!any || tot_best > tot_base * 0.9985) {
-        free(e);
-        free(f);
+        if (prep == NULL) {
+            free(e);
+            free(f);
+        }
         return 0;
     }
     prefix = 1;
@@ -4777,16 +4928,54 @@ static size_t pitch_trial_channel(const int32_t *x, size_t n,
                   (have ? (seg3[s] ? 3 : 1) : 0);
     }
     if (prefix + 3 > w_max) {
-        free(e);
-        free(f);
+        if (prep == NULL) {
+            free(e);
+            free(f);
+        }
         return 0;
+    }
+    if (taps3 && prep != NULL && prep->have12) {
+        int same = 1;
+        for (s = 0; s < nseg; s++)
+            if (seg3[s] ||
+                memcmp(gains[s], prep->gains12[s],
+                       sizeof(gains[s])) != 0)
+                same = 0;
+        if (same) {
+            size_t w13 = prep->w12 + prefix - prep->prefix12;
+            size_t pos = 1;
+            /* The unspliced trial writes through at most
+             * w_max + 4 and may return a finished length
+             * above w_max (the caller then rejects it but
+             * caches it); mirror that bound exactly. */
+            if (w13 > w_max + 4)
+                return 0;
+            out[0] = (uint8_t)waste;
+            for (s = 0; s < nseg; s++) {
+                int have = gains[s][0] || gains[s][1] ||
+                           gains[s][2];
+                uint32_t v = !have
+                                 ? 0
+                                 : (uint32_t)(2 * lags[s]);
+                pos += write_uvarint(out + pos, v);
+                if (have)
+                    out[pos++] =
+                        (uint8_t)(int8_t)gains[s][1];
+            }
+            memcpy(out + prefix, prep->bytes12 + prep->prefix12,
+                   prep->w12 - prep->prefix12);
+            *delta_out = prep->delta12;
+            return w13;
+        }
     }
     rc = cost_channel_adaptive(x, n, depth, cand, 4, w_max,
                                prefix, f, &done_flag, NULL,
                                NULL, &lo, &hi, &dlo, &dhi);
     if (rc <= 0) {
-        free(e);
-        free(f);
+        if (prep == NULL) {
+            free(e);
+            free(f);
+        }
         return 0;
     }
     out[0] = (uint8_t)waste;
@@ -4815,8 +5004,24 @@ static size_t pitch_trial_channel(const int32_t *x, size_t n,
                                 out + prefix, w_max + 4 - prefix,
                                 4, w_max - prefix, f, &done_flag,
                                 NULL, NULL, delta_out);
-    free(e);
-    free(f);
+    if (!taps3 && prep != NULL && w != 0) {
+        uint8_t *copy =
+            (uint8_t *)malloc(prefix + w);
+        if (copy != NULL) {
+            memcpy(copy, out, prefix + w);
+            free(prep->bytes12);
+            prep->bytes12 = copy;
+            prep->w12 = prefix + w;
+            prep->prefix12 = prefix;
+            prep->delta12 = *delta_out;
+            memcpy(prep->gains12, gains, sizeof(gains));
+            prep->have12 = 1;
+        }
+    }
+    if (prep == NULL) {
+        free(e);
+        free(f);
+    }
     return w ? prefix + w : 0;
 }
 
@@ -5113,6 +5318,10 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
     int mono_pitch_lags[64];
     int mono_pitch_cached = 0;
     adapt_cand mono_pitch_key;
+    /* Shared pitch-trial preparation slots (v0.72):
+     * [data_id or 5 for mono][standard/extra role]. */
+    pitch_prep *pitch_preps[6][2];
+    memset(pitch_preps, 0, sizeof(pitch_preps));
     seg_cands *seg_cache[5][4];
     seg_cands mono_seg[4];
     seg_win_cache seg_wins;
@@ -6856,15 +7065,34 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                 lags_were_done = 1;
                             }
                         }
-                        w = pitch_trial_channel(
-                            adapt_waste > 0
-                                ? adapt_shifted
-                                : work + (size_t)c * n,
-                            n, depth - adapt_waste,
-                            adapt_waste, cand[ci], w_max,
-                            adapt_chan, pitch_lags,
-                            &pitch_lags_done,
-                            trial_mode == 13, &delta);
+                        {
+                            int pslot = data_id >= 0
+                                            ? data_id
+                                        : ch_count == 1 ? 5
+                                                        : -1;
+                            pitch_prep *prep = NULL;
+                            if (pslot >= 0) {
+                                int role = ci == 0 ? 0 : 1;
+                                if (pitch_preps[pslot][role] ==
+                                    NULL)
+                                    pitch_preps[pslot][role] =
+                                        (pitch_prep *)calloc(
+                                            1,
+                                            sizeof(pitch_prep));
+                                prep =
+                                    pitch_preps[pslot][role];
+                            }
+                            w = pitch_trial_channel(
+                                adapt_waste > 0
+                                    ? adapt_shifted
+                                    : work + (size_t)c * n,
+                                n, depth - adapt_waste,
+                                adapt_waste, cand[ci], w_max,
+                                adapt_chan, pitch_lags,
+                                &pitch_lags_done,
+                                trial_mode == 13, &delta,
+                                prep);
+                        }
                         if (!lags_were_done &&
                             pitch_lags_done &&
                             (data_id >= 0 || ch_count == 1)) {
@@ -7000,6 +7228,7 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
         free(adapt_trial);
         free(adapt_chan);
         free_seg_caches(seg_cache);
+        free_pitch_preps(pitch_preps);
         free_seg_win_cache(&seg_wins);
         free_encode_caches(acache, nacache, resid_cache,
                            nresid_slots, resid4_cache);
@@ -7046,6 +7275,7 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
     free(adapt_trial);
     free(adapt_chan);
     free_seg_caches(seg_cache);
+    free_pitch_preps(pitch_preps);
     free_seg_win_cache(&seg_wins);
     free_encode_caches(acache, nacache, resid_cache,
                        nresid_slots, resid4_cache);
@@ -7064,6 +7294,7 @@ fail:
     free(adapt_trial);
     free(adapt_chan);
     free_seg_caches(seg_cache);
+    free_pitch_preps(pitch_preps);
     free_seg_win_cache(&seg_wins);
     free_encode_caches(acache, nacache, resid_cache,
                        nresid_slots, resid4_cache);

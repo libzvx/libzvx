@@ -11,7 +11,7 @@ extern "C" {
 #endif
 
 #define ZVX_VERSION_MAJOR 0
-#define ZVX_VERSION_MINOR 71
+#define ZVX_VERSION_MINOR 72
 #define ZVX_VERSION_PATCH 0
 
 /* Magic bytes at the start of every .zvx file: "ZVX1" */
@@ -95,10 +95,22 @@ typedef struct {
 typedef struct zvx_encoder zvx_encoder;
 typedef struct zvx_decoder zvx_decoder;
 
-/* Library version as "0.71.0". */
+/* Library version as "0.72.0". */
 const char *zvx_version_string(void);
 
-/* --- Encoder (v0.71: container v39 for streams with
+/* --- Encoder (v0.72: speed recovery only, bitstream
+ * unchanged, every output byte-identical to v0.71 --
+ * audio level-12 encode 0.921-0.965x v0.71 (mode 12/13
+ * pitch trials share preparation through an exact cache;
+ * a mode 13 trial keeping no 3-tap segment splices the
+ * cached mode 12 substream; recovers roughly a third to
+ * a half of the level-12/level-11 overhead; level 11
+ * neutral, decode untouched); video encode paired
+ * 0.991x footage / 0.978x noise single-thread
+ * (binary-row memo in exact_cost, texture/ball neutral
+ * pooled, decode untouched). Container stays v39 with
+ * audio, v32/v3 video-only.
+ * v0.71: container v39 for streams with
  * audio -- coded audio payload v13 (entropy mode 13,
  * 3-tap pitch-adaptive) exact-chosen at encode level
  * 12, so no audio frame regresses vs v0.70 and levels

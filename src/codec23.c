@@ -4664,7 +4664,12 @@ fad_prob0_update_enc(uint32_t *__restrict__ cnt, int ctx,
     uint32_t pk = cnt[ctx];
     uint32_t c0 = pk & 0x1fffu, c1 = pk >> 13;
     uint32_t q = ((c0 + 1u) * fad_inv[c0 + c1 + 2u]) >> 6;
-    q = q < 1u ? 1u : q > 4095u ? 4095u : q;
+    /* q >= 1 always here (v0.72): stored counts sum to at
+     * most 4095, so fad_inv[c0 + c1 + 2] >= 64 and
+     * (c0 + 1) >= 1 give q >= 1; only the upper clamp of
+     * the former two-sided form can fire. Same q0. */
+    if (q > 4095u)
+        q = 4095u;
     if (bit)
         c1++;
     else
@@ -6667,6 +6672,25 @@ typedef struct {
 static _Thread_local v065_mag_memo_entry
     v065_mag_memo[16384];
 static _Thread_local int v065_memo_on = -1;
+/* v0.72 encode speed: binary-row memo for exact_cost, the
+ * mag memo's sibling. A binary row's chosen split, qent
+ * and table bits are a pure function of (c0, c1) plus
+ * (quant_shift, eg_order, set_kind, count_order) -- bits
+ * is always cost_bits -- and the same small-count row is
+ * re-costed across schemes, quant passes and frames.
+ * Direct-mapped thread-local cache; a hit returns exactly
+ * the values the full candidate search produced for that
+ * row, a miss or eviction recomputes them, so costs,
+ * winners and bytes cannot change. ZVX_V072_BINMEMO=0
+ * disables (measurement). */
+typedef struct {
+    uint32_t c0, c1, params;
+    uint16_t f0, f1;
+    uint64_t qent, table;
+} v072_bin_memo_entry;
+static _Thread_local v072_bin_memo_entry
+    v072_bin_memo[8192];
+static _Thread_local int v072_binmemo_on = -1;
 #if ZVX_HAVE_AVX2_RT
 static uint64_t exact_cost_counts_avx2(const uint32_t *, int, int,
     int, const uint32_t *, uint16_t *, uint32_t *,
@@ -6955,6 +6979,31 @@ static uint64_t exact_cost_counts_scalar(const uint32_t *counts, int nctx,
                 table_tot += (uint64_t)2 * COST_SCALE;
                 continue;
             }
+            v072_bin_memo_entry *bslot = NULL;
+            uint32_t bparams = 0;
+            if (v072_binmemo_on < 0)
+                v072_binmemo_on =
+                    getenv("ZVX_V072_BINMEMO") == NULL;
+            if (v072_binmemo_on) {
+                uint64_t bh =
+                    (((uint64_t)c0 << 32) | c1) *
+                    0x9e3779b97f4a7c15ull;
+                bparams = (uint32_t)quant_shift |
+                          ((uint32_t)eg_order << 4) |
+                          ((uint32_t)set_kind << 8) |
+                          ((uint32_t)count_order << 12);
+                bslot = &v072_bin_memo[((bh >> 32) ^
+                                         bparams * 0x9e3779b1u) &
+                                        8191u];
+                if (bslot->c0 == c0 && bslot->c1 == c1 &&
+                    bslot->params == bparams) {
+                    frow[0] = bslot->f0;
+                    frow[1] = bslot->f1;
+                    qent_tot += bslot->qent;
+                    table_tot += bslot->table;
+                    continue;
+                }
+            }
             {
                 /* Normalized row, exactly as the generic
                  * normalizer builds it: rounded proportional
@@ -7116,12 +7165,32 @@ static uint64_t exact_cost_counts_scalar(const uint32_t *counts, int nctx,
                 frow[1] = (uint16_t)(f1_best << quant_shift);
                 qent_tot += qent_opt;
                 table_tot += (uint64_t)table_opt * COST_SCALE;
+                if (bslot != NULL) {
+                    bslot->c0 = c0;
+                    bslot->c1 = c1;
+                    bslot->params = bparams;
+                    bslot->f0 = frow[0];
+                    bslot->f1 = frow[1];
+                    bslot->qent = qent_opt;
+                    bslot->table =
+                        (uint64_t)table_opt * COST_SCALE;
+                }
             } else {
                 frow[0] = (uint16_t)((psize - f1_norm)
                                      << quant_shift);
                 frow[1] = (uint16_t)(f1_norm << quant_shift);
                 qent_tot += qent_norm;
                 table_tot += (uint64_t)table_norm * COST_SCALE;
+                if (bslot != NULL) {
+                    bslot->c0 = c0;
+                    bslot->c1 = c1;
+                    bslot->params = bparams;
+                    bslot->f0 = frow[0];
+                    bslot->f1 = frow[1];
+                    bslot->qent = qent_norm;
+                    bslot->table =
+                        (uint64_t)table_norm * COST_SCALE;
+                }
             }
             continue;
         }
@@ -7672,6 +7741,7 @@ typedef struct {
         uint32_t (*h_g)[3][ZVX_SYMS_YCOCG] = gs->hist[DOM_GDIFF]; \
         uint32_t (*h_r)[3][ZVX_SYMS_YCOCG] = gs->hist[DOM_RDIFF]; \
         uint32_t (*h_l)[3][ZVX_SYMS_YCOCG] = gs->hist[DOM_YLIFT]; \
+        uint64_t sampled = 0; \
  \
         for (ly = oy; ly < th; ly += sy) { \
             uint32_t y = ty0 + ly; \
@@ -7859,9 +7929,10 @@ typedef struct {
                  * for Ylift channels 1..2. */ \
                 h_l[kind][0][zigzag(l0)]++; \
                 h_l[kind][2][zigzag(resid_wrap(l2, 510))]++; \
-                gs->sampled++; \
+                sampled++; \
             } \
         } \
+        gs->sampled += sampled; \
     }
 
 GATE_SAMPLE_IMPL(gate_sample_mixed, 0)
@@ -21240,6 +21311,31 @@ static uint64_t __attribute__((aligned(64), hot,
                 table_tot += (uint64_t)2 * COST_SCALE;
                 continue;
             }
+            v072_bin_memo_entry *bslot = NULL;
+            uint32_t bparams = 0;
+            if (v072_binmemo_on < 0)
+                v072_binmemo_on =
+                    getenv("ZVX_V072_BINMEMO") == NULL;
+            if (v072_binmemo_on) {
+                uint64_t bh =
+                    (((uint64_t)c0 << 32) | c1) *
+                    0x9e3779b97f4a7c15ull;
+                bparams = (uint32_t)quant_shift |
+                          ((uint32_t)eg_order << 4) |
+                          ((uint32_t)set_kind << 8) |
+                          ((uint32_t)count_order << 12);
+                bslot = &v072_bin_memo[((bh >> 32) ^
+                                         bparams * 0x9e3779b1u) &
+                                        8191u];
+                if (bslot->c0 == c0 && bslot->c1 == c1 &&
+                    bslot->params == bparams) {
+                    frow[0] = bslot->f0;
+                    frow[1] = bslot->f1;
+                    qent_tot += bslot->qent;
+                    table_tot += bslot->table;
+                    continue;
+                }
+            }
             {
                 /* Normalized row, exactly as the generic
                  * normalizer builds it: rounded proportional
@@ -21401,12 +21497,32 @@ static uint64_t __attribute__((aligned(64), hot,
                 frow[1] = (uint16_t)(f1_best << quant_shift);
                 qent_tot += qent_opt;
                 table_tot += (uint64_t)table_opt * COST_SCALE;
+                if (bslot != NULL) {
+                    bslot->c0 = c0;
+                    bslot->c1 = c1;
+                    bslot->params = bparams;
+                    bslot->f0 = frow[0];
+                    bslot->f1 = frow[1];
+                    bslot->qent = qent_opt;
+                    bslot->table =
+                        (uint64_t)table_opt * COST_SCALE;
+                }
             } else {
                 frow[0] = (uint16_t)((psize - f1_norm)
                                      << quant_shift);
                 frow[1] = (uint16_t)(f1_norm << quant_shift);
                 qent_tot += qent_norm;
                 table_tot += (uint64_t)table_norm * COST_SCALE;
+                if (bslot != NULL) {
+                    bslot->c0 = c0;
+                    bslot->c1 = c1;
+                    bslot->params = bparams;
+                    bslot->f0 = frow[0];
+                    bslot->f1 = frow[1];
+                    bslot->qent = qent_norm;
+                    bslot->table =
+                        (uint64_t)table_norm * COST_SCALE;
+                }
             }
             continue;
         }
