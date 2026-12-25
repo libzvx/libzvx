@@ -11,7 +11,7 @@ decodes faster.
 
 | | |
 |---|---|
-| **Version** | v0.75 (container v41 with audio; v32/v3 video-only) |
+| **Version** | v0.76 (container v41 with audio; v32/v3 video-only) |
 | **Extension / magic** | `.zvx` / `ZVX1` |
 | **Implementation** | C11, no dependencies |
 | **License** | MIT |
@@ -255,6 +255,46 @@ ERR_BUFFER. Intra residuals are now wrapped modulo the
 alphabet size and unwrapped on decode (a no-op for every
 previously valid pixel, so bench output is unchanged);
 a correlated-noise regression test covers it.
+v0.76 is speed recovery only, bitstream unchanged, every
+output byte-identical to v0.75 (containers stay v41 with
+audio, v32/v3 video-only; bench sizes unchanged, footage
+24,831,859 bytes, 29.94% of raw, 0.85x FFV1). Audio:
+level-14 encode 0.663x (piano 24-bit) to 0.817x (mono
+speech) v0.75, paired-median interleaved A/B (ambient
+0.668x, rock 0.712x, music 0.718x, electronic 0.727x,
+live-room 0.732x) -- mode 16 was excluded from the
+adaptive cache, so repeated streams re-ran full
+candidate x variant pitch trials; a pitch-result cache
+keyed by (stream, mode, variant, candidate, lag-source
+candidate) makes reuse provably exact (the lag-source
+key preserves lag provenance), weighted-coupling bases
+share the plain couplings' pitch/segment caches, the
+lag search gets an exact AVX2 dot product, and provable
+bound skips prune pool generation. Proxy gating was
+measured and rejected (it would skip winning trials).
+Level 13 also improves (0.874-0.971x), decode untouched;
+the level-14/13 encode overhead is now 1.21-1.56x,
+was 1.39-1.89x in v0.75. Video: the older codecs
+(codec2-22 -- codec3 is the live HDR/alpha path, the
+rest decode old containers) no longer default to 16
+threads on every machine: default is now
+min(16, 2x online CPUs), explicit ZVX_THREADS 1-64
+honoured as before, machines with >=8 CPUs unchanged,
+and their parallel helpers grab jobs from a shared
+atomic counter instead of a fixed stride (coarse tile
+counts no longer quantise on the slowest stride).
+2x CPUs, not the current codec's 1x cap, because cap 4
+on this 4-vCPU VM made 720p alpha/HDR10 encode wall
+1.135x/1.163x (6-tile phase quantisation) while cap 8
+wins everywhere measured: final-binary default-vs-
+default alpha encode wall 0.899x / CPU 0.923x, HDR10
+encode wall 0.881x / CPU 0.966x, alpha-small encode
+wall 0.566x, 720p alpha decode wall 0.973x; old-codec
+decode harness codec22 wall 0.827x, codec10 0.836x
+(A/A control wall 1.038 / CPU 1.013 under cross-track
+contention). The codec23 pan-decode wall regression
+disclosed in v0.75 remains (per-tile sequential decode;
+needs redesign, not done).
 v0.75 adds container v41 for streams with audio
 (v1-v40 files still decode bit-exact): audio payload
 v15 at encode level 14, exact-chosen per frame against
@@ -1407,9 +1447,18 @@ ideas that were measured and rejected, is in [SPEC.md](SPEC.md).
 
 ZVX is developed in small, measured, incremental releases
 (v0.2, v0.3, …), each one benchmarked against FFV1 and lossless
-x264rgb before it ships. Current state: **v0.75** — smaller than
+x264rgb before it ships. Current state: **v0.76** — smaller than
 FFV1 on real footage (0.85×), still slower; closing the speed
-gap is the active work. (v0.75, container v41 with
+gap is the active work. (v0.76 is byte-identical speed
+recovery: audio level-14 encode 0.663-0.817x v0.75
+(pitch-result cache with lag-source keying, weighted-base
+cache sharing, AVX2 lag-search dot; level 13 0.874-0.971x,
+decode untouched, level-14/13 overhead now 1.21-1.56x);
+video older codecs (incl. HDR/alpha) default to
+min(16, 2x online CPUs) threads with dynamic job grabbing
+(alpha encode wall 0.899x, HDR10 0.881x on this 4-vCPU VM),
+sizes unchanged.
+v0.75, container v41 with
 audio, adds pitch segment/lag-variant (mode 16) audio
 payload v15: piano 24-bit -0.140%, electronic 16-bit
 -0.105%, suite aggregate -0.034% vs v0.74 level 13,

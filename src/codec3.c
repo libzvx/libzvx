@@ -12,6 +12,47 @@
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdatomic.h>
+#if defined(__unix__) || defined(__APPLE__)
+#include <unistd.h>
+#define ZVX_HAVE_UNISTD 1
+#else
+#define ZVX_HAVE_UNISTD 0
+#endif
+
+/* Default thread count (v0.76 speed): min(16, 2 * online
+ * CPUs). codec23 caps at the CPU count since v0.75, but
+ * these older codecs spawn and join their workers per
+ * phase and their tile jobs are coarse (6 tiles at
+ * 1280x720), so a strict CPU-count cap quantised the tile
+ * phase and regressed 720p HDR/alpha encode wall time
+ * despite saving CPU. Measured on a 4-vCPU VM against the
+ * old default 16 (paired medians, dynamic grab below):
+ * cap 4 -- small alpha encode wall 0.51x, 720p alpha
+ * decode wall 0.91x, but 720p alpha/HDR encode wall
+ * 1.13x/1.16x (CPU 0.87x/0.90x); cap 8 -- 720p alpha
+ * encode wall 0.91x CPU 0.91x, small alpha encode wall
+ * 0.57x, alpha decode wall 0.97x: wins everywhere, so
+ * 2 * CPUs it is. Machines with >= 8 CPUs are unchanged,
+ * an explicit ZVX_THREADS is honoured as before, and
+ * thread count never changes output bytes.
+ *
+ * Job distribution in this file is a dynamic atomic grab
+ * (as in codec23 since v0.45), not the old fixed stride:
+ * under stride a coarse job set quantises badly (6 tiles
+ * on 4 threads: workers 0/1 held two tiles, 2/3 held
+ * one). Jobs are independent and merged in job order, so
+ * execution order cannot change output. */
+static long default_thread_count(void)
+{
+    long max_threads = 16;
+#if ZVX_HAVE_UNISTD
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    if (ncpu >= 1 && 2 * ncpu < max_threads)
+        max_threads = 2 * ncpu;
+#endif
+    return max_threads;
+}
 
 #define TILE_SIZE 512u
 #define BLOCK_SIZE 16u
@@ -766,21 +807,24 @@ static void decode_tile_job(tile_job *job)
 
 typedef struct {
     tile_job *jobs;
-    size_t start, stride, count;
+    size_t count;
+    _Atomic size_t *next;
 } thread_arg;
 
 static void *decode_thread(void *arg)
 {
     thread_arg *a = (thread_arg *)arg;
     size_t i;
-    for (i = a->start; i < a->count; i += a->stride)
+    while ((i = atomic_fetch_add_explicit(a->next, 1,
+                                          memory_order_relaxed)) <
+           a->count)
         decode_tile_job(&a->jobs[i]);
     return NULL;
 }
 
 static int decode_tiles(tile_job *jobs, size_t ntiles)
 {
-    long max_threads = 16;
+    long max_threads = default_thread_count();
     const char *env = getenv("ZVX_THREADS");
     size_t t, i;
     int rc = 0;
@@ -801,6 +845,7 @@ static int decode_tiles(tile_job *jobs, size_t ntiles)
     }
 
     t = ntiles < (size_t)max_threads ? ntiles : (size_t)max_threads;
+    _Atomic size_t next = 0;
     {
         pthread_t *threads = (pthread_t *)malloc(t * sizeof(pthread_t));
         thread_arg *args = (thread_arg *)malloc(t * sizeof(thread_arg));
@@ -818,8 +863,7 @@ static int decode_tiles(tile_job *jobs, size_t ntiles)
         }
         for (i = 0; i < t; i++) {
             args[i].jobs = jobs;
-            args[i].start = i;
-            args[i].stride = t;
+            args[i].next = &next;
             args[i].count = ntiles;
             if (pthread_create(&threads[i], NULL, decode_thread,
                                &args[i]) == 0)
@@ -830,7 +874,9 @@ static int decode_tiles(tile_job *jobs, size_t ntiles)
                 pthread_join(threads[i], NULL);
             else {
                 size_t j;
-                for (j = i; j < ntiles; j += t)
+                while ((j = atomic_fetch_add_explicit(
+                        &next, 1,
+                        memory_order_relaxed)) < ntiles)
                     decode_tile_job(&jobs[j]);
             }
         }
@@ -852,14 +898,14 @@ static int decode_tiles(tile_job *jobs, size_t ntiles)
 /* every block/tile reads the (read-only) planes and reference and    */
 /* writes only its own output, so running them on several threads    */
 /* yields byte-identical output for any thread count. The pattern    */
-/* mirrors decode_tiles above: stride distribution, serial fallback  */
+/* mirrors decode_tiles above: dynamic job grab, serial fallback  */
 /* when threads == 1, a single item, allocation failure, or a failed  */
 /* pthread_create (that worker's items then run serially).            */
 /* ------------------------------------------------------------------ */
 
 static long env_thread_count(void)
 {
-    long max_threads = 16;
+    long max_threads = default_thread_count();
     const char *env = getenv("ZVX_THREADS");
 
     if (env != NULL) {
@@ -876,14 +922,17 @@ typedef void (*work_fn)(void *ctx, size_t idx);
 typedef struct {
     void *ctx;
     work_fn fn;
-    size_t start, stride, count;
+    size_t count;
+    _Atomic size_t *next;
 } stride_arg;
 
 static void *stride_thread(void *arg)
 {
     stride_arg *a = (stride_arg *)arg;
     size_t i;
-    for (i = a->start; i < a->count; i += a->stride)
+    while ((i = atomic_fetch_add_explicit(a->next, 1,
+                                          memory_order_relaxed)) <
+           a->count)
         a->fn(a->ctx, i);
     return NULL;
 }
@@ -901,6 +950,7 @@ static void run_parallel(void *ctx, work_fn fn, size_t count)
     }
 
     t = count < (size_t)max_threads ? count : (size_t)max_threads;
+    _Atomic size_t next = 0;
     {
         pthread_t *threads = (pthread_t *)malloc(t * sizeof(pthread_t));
         stride_arg *args = (stride_arg *)malloc(t * sizeof(stride_arg));
@@ -916,8 +966,7 @@ static void run_parallel(void *ctx, work_fn fn, size_t count)
         for (i = 0; i < t; i++) {
             args[i].ctx = ctx;
             args[i].fn = fn;
-            args[i].start = i;
-            args[i].stride = t;
+            args[i].next = &next;
             args[i].count = count;
             if (pthread_create(&threads[i], NULL, stride_thread,
                                &args[i]) == 0)
@@ -928,7 +977,9 @@ static void run_parallel(void *ctx, work_fn fn, size_t count)
                 pthread_join(threads[i], NULL);
             else {
                 size_t j;
-                for (j = i; j < count; j += t)
+                while ((j = atomic_fetch_add_explicit(
+                        &next, 1,
+                        memory_order_relaxed)) < count)
                     fn(ctx, j);
             }
         }

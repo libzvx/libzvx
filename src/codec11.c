@@ -43,6 +43,47 @@
 #endif
 #include <stdlib.h>
 #include <string.h>
+#include <stdatomic.h>
+#if defined(__unix__) || defined(__APPLE__)
+#include <unistd.h>
+#define ZVX_HAVE_UNISTD 1
+#else
+#define ZVX_HAVE_UNISTD 0
+#endif
+
+/* Default thread count (v0.76 speed): min(16, 2 * online
+ * CPUs). codec23 caps at the CPU count since v0.75, but
+ * these older codecs spawn and join their workers per
+ * phase and their tile jobs are coarse (6 tiles at
+ * 1280x720), so a strict CPU-count cap quantised the tile
+ * phase and regressed 720p HDR/alpha encode wall time
+ * despite saving CPU. Measured on a 4-vCPU VM against the
+ * old default 16 (paired medians, dynamic grab below):
+ * cap 4 -- small alpha encode wall 0.51x, 720p alpha
+ * decode wall 0.91x, but 720p alpha/HDR encode wall
+ * 1.13x/1.16x (CPU 0.87x/0.90x); cap 8 -- 720p alpha
+ * encode wall 0.91x CPU 0.91x, small alpha encode wall
+ * 0.57x, alpha decode wall 0.97x: wins everywhere, so
+ * 2 * CPUs it is. Machines with >= 8 CPUs are unchanged,
+ * an explicit ZVX_THREADS is honoured as before, and
+ * thread count never changes output bytes.
+ *
+ * Job distribution in this file is a dynamic atomic grab
+ * (as in codec23 since v0.45), not the old fixed stride:
+ * under stride a coarse job set quantises badly (6 tiles
+ * on 4 threads: workers 0/1 held two tiles, 2/3 held
+ * one). Jobs are independent and merged in job order, so
+ * execution order cannot change output. */
+static long default_thread_count(void)
+{
+    long max_threads = 16;
+#if ZVX_HAVE_UNISTD
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    if (ncpu >= 1 && 2 * ncpu < max_threads)
+        max_threads = 2 * ncpu;
+#endif
+    return max_threads;
+}
 
 #define TILE_SIZE 512u
 #define BLOCK_SIZE 16u
@@ -2610,13 +2651,14 @@ static void decode_tile_job(void *arg)
 /* are embarrassingly parallel (each job reads shared inputs and   */
 /* writes only its own outputs); serial pooling/assembly keeps the  */
 /* output byte-identical for any thread count. ZVX_THREADS caps    */
-/* the thread count (1..64, default 16; an out-of-range or          */
+/* the thread count (1..64, default min(16, 2 * online CPUs); */
+/* an out-of-range or          */
 /* unparsable value is ignored).                                    */
 /* ------------------------------------------------------------------ */
 
 static long thread_count(void)
 {
-    long max_threads = 16;
+    long max_threads = default_thread_count();
     const char *env = getenv("ZVX_THREADS");
 
     if (env != NULL) {
@@ -2631,7 +2673,8 @@ static long thread_count(void)
 typedef struct {
     char *jobs;
     size_t job_size;
-    size_t start, stride, count;
+    size_t count;
+    _Atomic size_t *next;
     void (*fn)(void *);
 } parallel_arg;
 
@@ -2639,7 +2682,9 @@ static void *parallel_thread(void *arg)
 {
     parallel_arg *a = (parallel_arg *)arg;
     size_t i;
-    for (i = a->start; i < a->count; i += a->stride)
+    while ((i = atomic_fetch_add_explicit(a->next, 1,
+                                          memory_order_relaxed)) <
+           a->count)
         a->fn(a->jobs + i * a->job_size);
     return NULL;
 }
@@ -2659,6 +2704,7 @@ static void parallel_jobs(void *jobs, size_t job_size, size_t njobs,
         return;
     }
     t = njobs < (size_t)max_threads ? njobs : (size_t)max_threads;
+    _Atomic size_t next = 0;
     {
         pthread_t *threads =
             (pthread_t *)malloc(t * sizeof(pthread_t));
@@ -2676,8 +2722,7 @@ static void parallel_jobs(void *jobs, size_t job_size, size_t njobs,
         for (i = 0; i < t; i++) {
             args[i].jobs = (char *)jobs;
             args[i].job_size = job_size;
-            args[i].start = i;
-            args[i].stride = t;
+            args[i].next = &next;
             args[i].count = njobs;
             args[i].fn = fn;
             if (pthread_create(&threads[i], NULL, parallel_thread,
@@ -2689,7 +2734,9 @@ static void parallel_jobs(void *jobs, size_t job_size, size_t njobs,
                 pthread_join(threads[i], NULL);
             } else {
                 size_t j;
-                for (j = i; j < njobs; j += t)
+                while ((j = atomic_fetch_add_explicit(
+                        &next, 1,
+                        memory_order_relaxed)) < njobs)
                     fn((char *)jobs + j * job_size);
             }
         }
@@ -2811,7 +2858,8 @@ typedef struct {
     uint8_t *modes;
     int16_t *mvs;
     uint32_t w, h, bw;
-    size_t start, stride, count;
+    size_t count;
+    _Atomic size_t *next;
 } mode_thread_arg;
 
 static void *mode_thread(void *arg)
@@ -2819,7 +2867,9 @@ static void *mode_thread(void *arg)
     mode_thread_arg *a = (mode_thread_arg *)arg;
     size_t i;
 
-    for (i = a->start; i < a->count; i += a->stride)
+    while ((i = atomic_fetch_add_explicit(a->next, 1,
+                                          memory_order_relaxed)) <
+           a->count)
         mode_decide_block(a->rgb, a->ref, a->tframe, a->modes,
                           a->mvs, a->w, a->h, a->bw, i);
     return NULL;
@@ -2843,6 +2893,7 @@ static void mode_decision(const uint8_t *rgb, const uint8_t *ref,
     }
 
     t = nblocks < (size_t)max_threads ? nblocks : (size_t)max_threads;
+    _Atomic size_t next = 0;
     {
         pthread_t *threads = (pthread_t *)malloc(t * sizeof(pthread_t));
         mode_thread_arg *args =
@@ -2866,8 +2917,7 @@ static void mode_decision(const uint8_t *rgb, const uint8_t *ref,
             args[i].w = w;
             args[i].h = h;
             args[i].bw = bw;
-            args[i].start = i;
-            args[i].stride = t;
+            args[i].next = &next;
             args[i].count = nblocks;
             if (pthread_create(&threads[i], NULL, mode_thread,
                                &args[i]) == 0)
@@ -2878,7 +2928,9 @@ static void mode_decision(const uint8_t *rgb, const uint8_t *ref,
                 pthread_join(threads[i], NULL);
             else {
                 size_t j;
-                for (j = i; j < nblocks; j += t)
+                while ((j = atomic_fetch_add_explicit(
+                        &next, 1,
+                        memory_order_relaxed)) < nblocks)
                     mode_decide_block(rgb, ref, tframe, modes, mvs, w,
                                   h, bw, j);
             }

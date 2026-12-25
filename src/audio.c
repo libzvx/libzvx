@@ -4370,6 +4370,98 @@ static adapt_cache_entry *adapt_cache_entry_variant(
     return ce;
 }
 
+/* Pitch-trial result cache (v0.76, encode speed only).
+ * A pitch substream (modes 12/13/16) is a deterministic
+ * function of the channel stream, its depth/waste, the
+ * predictor candidate, the mode/variant, and the lags --
+ * and the lags are a function of the candidate whose
+ * residuals they were searched on (the first candidate
+ * trialled for that channel/mode/variant, reused for the
+ * rest). Keying entries by that lag-source candidate as
+ * well as the trialled candidate makes a cached exact
+ * substream or proven lower bound exact for any later
+ * trial that establishes the same lags, whatever coupling
+ * it appears in: plain couplings repeat three of their
+ * eight channel streams, and the weighted couplings'
+ * base channel is the plain L/R stream. Mode 16 was
+ * previously excluded from the adaptive cache entirely
+ * (its lag provenance did not fit the lb/lb_alt scheme),
+ * so every repeated stream re-ran the full candidate x
+ * variant trial family; modes 12/13 under the weighted
+ * couplings likewise re-ran under separate ids 5/7.
+ * Lookups happen for mode 16 everywhere and for modes
+ * 12/13 only under the weighted couplings: in a repeated
+ * plain coupling candidate 0 may be skipped by the
+ * adaptive cache, making the extra candidate the lag
+ * source there, and that trial must run exactly as
+ * before (it only populates this cache, keyed by the
+ * extra candidate, which a weighted lookup -- lag source
+ * candidate 0 -- never matches). A lookup hit on the
+ * first candidate of a channel trial still establishes
+ * the lags from the lag cache before skipping, so later
+ * candidates see the same lags the uncached trial would
+ * have searched; if the lag cache does not hold them
+ * under that candidate, the trial runs normally. */
+typedef struct {
+    int data_id; /* plain stream id, 9 for mono */
+    int mode;    /* 12, 13 or 16 */
+    int variant; /* mode 16 variant 0/1, else -1 */
+    adapt_cand cand;
+    adapt_cand lag_src;
+    size_t w;    /* exact substream length, 0 if unknown */
+    int delta;
+    size_t lb;   /* proven lower bound: true length > lb */
+    uint8_t *bytes;
+} pitch_cache_entry;
+
+#define PITCH_CACHE_MAX 256
+
+static int adapt_cand_eq(const adapt_cand *a,
+                         const adapt_cand *b)
+{
+    return a->type == b->type && a->order == b->order &&
+           a->shift == b->shift &&
+           memcmp(a->coef, b->coef, sizeof(a->coef)) == 0;
+}
+
+static pitch_cache_entry *pitch_cache_find(
+    pitch_cache_entry *pcache, int *npcache, int data_id,
+    int mode, int variant, const adapt_cand *cand,
+    const adapt_cand *lag_src, int create)
+{
+    int ei;
+    pitch_cache_entry *ce;
+    for (ei = 0; ei < *npcache; ei++) {
+        ce = &pcache[ei];
+        if (ce->data_id == data_id && ce->mode == mode &&
+            ce->variant == variant &&
+            adapt_cand_eq(&ce->cand, cand) &&
+            adapt_cand_eq(&ce->lag_src, lag_src))
+            return ce;
+    }
+    if (!create || *npcache >= PITCH_CACHE_MAX)
+        return NULL;
+    ce = &pcache[(*npcache)++];
+    memset(ce, 0, sizeof(*ce));
+    ce->data_id = data_id;
+    ce->mode = mode;
+    ce->variant = variant;
+    ce->cand = *cand;
+    ce->lag_src = *lag_src;
+    return ce;
+}
+
+static void free_pitch_cache(pitch_cache_entry *pcache,
+                             int npcache)
+{
+    int i;
+    if (pcache != NULL) {
+        for (i = 0; i < npcache; i++)
+            free(pcache[i].bytes);
+        free(pcache);
+    }
+}
+
 static void free_encode_caches(adapt_cache_entry *acache,
                                int nacache,
                                int64_t **resid_cache, int nslots,
@@ -4474,6 +4566,53 @@ static double pitch_proxy(int64_t r)
     bl = bitlen64(m);
     return bl + (double)(m >> (bl > 3 ? bl - 3 : 0)) / 8.0;
 }
+
+/* Exact integer dot product for the lag search below:
+ * clip values are bounded by 2^20, so each product is
+ * below 2^40 and the 2048-term sum below 2^51; the AVX2
+ * form accumulates the same products in 64-bit lanes
+ * (pmuldq on even/odd 32-bit lanes), so the result is
+ * bit-identical to the scalar sum at every level. */
+#if AUDIO_HAVE_AVX2_RT
+static __attribute__((target("avx2"))) int64_t
+pitch_dot_avx2(const int32_t *a, const int32_t *b, size_t n)
+{
+    __m256i acc = _mm256_setzero_si256();
+    int64_t buf[4], dot;
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m256i av = _mm256_loadu_si256(
+            (const __m256i *)(a + i));
+        __m256i bv = _mm256_loadu_si256(
+            (const __m256i *)(b + i));
+        acc = _mm256_add_epi64(acc,
+                               _mm256_mul_epi32(av, bv));
+        acc = _mm256_add_epi64(
+            acc,
+            _mm256_mul_epi32(_mm256_srli_epi64(av, 32),
+                             _mm256_srli_epi64(bv, 32)));
+    }
+    _mm256_storeu_si256((__m256i *)buf, acc);
+    dot = buf[0] + buf[1] + buf[2] + buf[3];
+    for (; i < n; i++)
+        dot += (int64_t)a[i] * (int64_t)b[i];
+    return dot;
+}
+#endif
+static int64_t pitch_dot(const int32_t *a, const int32_t *b,
+                         size_t n)
+{
+    int64_t dot = 0;
+    size_t i;
+#if AUDIO_HAVE_AVX2_RT
+    if (audio_cpu_avx2_fma())
+        return pitch_dot_avx2(a, b, n);
+#endif
+    for (i = 0; i < n; i++)
+        dot += (int64_t)a[i] * (int64_t)b[i];
+    return dot;
+}
+
 /* Returns 0, or -1 on allocation failure (lags left
  * zeroed, as before; callers must not cache a proven
  * lower bound from a trial that failed this way). */
@@ -4553,9 +4692,10 @@ static int pitch_search_lags(const int64_t *e, size_t rn,
                         if (lag < PITCH_LAG_MIN ||
                             lag > lag_max)
                             continue;
-                        for (i = ws; i < we; i++)
-                            dot += (int64_t)clip[i - rs] *
-                                   clip[i - (size_t)lag - rs];
+                        dot = pitch_dot(
+                            clip + (ws - rs),
+                            clip + (ws - (size_t)lag - rs),
+                            we - ws);
                         esrc = prefix[we - (size_t)lag - rs] -
                                prefix[ws - (size_t)lag - rs];
                         if (esrc <= 0)
@@ -5764,6 +5904,8 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
     int hann_r_cached[9] = { 0 };
     adapt_cache_entry *acache = NULL;
     int nacache = 0;
+    pitch_cache_entry *pcache = NULL;
+    int npcache = 0;
     int64_t **resid_cache = NULL;
     int *resid_done = NULL;
     int64_t **resid4_cache = NULL;
@@ -5876,6 +6018,11 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
             if (ch_count == 2 && n <= 1048576)
                 acache = (adapt_cache_entry *)malloc(
                     ADAPT_CACHE_MAX * sizeof(adapt_cache_entry));
+            if (allow_level >= 11 && ch_count <= 2 &&
+                n <= 262144)
+                pcache = (pitch_cache_entry *)malloc(
+                    PITCH_CACHE_MAX *
+                    sizeof(pitch_cache_entry));
             if (n <= 262144) {
                 nresid_slots = ch_count * 5;
                 resid_cache = (int64_t **)calloc(
@@ -6281,7 +6428,19 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
             size_t bound = trial_cap;
             if (adapt_total != 0 && adapt_total < bound)
                 bound = adapt_total;
-            int ok = bound > tpos;
+            /* Each remaining channel substream is at
+             * least 3 bytes (the rem_min invariant
+             * below), so a trial that cannot finish
+             * strictly below bound even at that minimum
+             * is skipped before any candidate-pool
+             * generation. The uncached path would skip
+             * every candidate on its win bound and fail
+             * the trial; the only state it could have
+             * populated is deterministic per-stream
+             * caches (extras, waste, shifted costing),
+             * regenerated identically when next needed,
+             * so the payload is byte-identical. */
+            int ok = bound > tpos + 3 * (size_t)ch_count;
             if (ok) {
                 /* Payload v5 (mode 4): partition-order field
                  * 1 with entropy field 3; payload v6 (mode
@@ -6412,6 +6571,11 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                     ok = 0;
             }
             for (c = 0; c < ch_count && ok; c++) {
+                if (tpos + 3 * (size_t)(ch_count - c) >=
+                    bound) {
+                    ok = 0;
+                    break;
+                }
                 int depth = ai->bits_per_sample +
                             (coupling && c == 1 ? 1 : 0);
                 /* Modes 9/10: standard candidates costed on
@@ -6687,6 +6851,14 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                  * as modes 12/13. */
                 int pitch_lags16[2][128] = { { 0 }, { 0 } };
                 int pitch_lags16_done[2] = { 0, 0 };
+                /* Candidate whose residuals the lags
+                 * above were searched on (pitch cache
+                 * key); set when the lags are
+                 * established, by search or lag-cache
+                 * copy. */
+                const adapt_cand *lag_src_pitch = NULL;
+                const adapt_cand *lag_src16[2] = { NULL,
+                                                   NULL };
                 seg_cands seg_local[4];
                 int seg_valid[4] = { 0, 0, 0, 0 };
                 int seg_waste = 0;
@@ -7525,8 +7697,10 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                       : -1;
                     /* Weighted base channel, pitch trial:
                      * keep the original weighted ids (5/7)
-                     * for the adaptive cache, pitch lag
-                     * cache and pitch prep. Pitch lags are
+                     * for the adaptive cache only (v0.76:
+                     * pitch lag cache, pitch prep and the
+                     * pitch-result cache use pitch_id, the
+                     * plain stream id, below). Pitch lags are
                      * searched on candidate 0's residuals
                      * and reused for the extra candidate,
                      * so a cache hit on candidate 0 would
@@ -7542,8 +7716,21 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                      * costing/extra/segment/mode-4/mode-11
                      * sharing above is unaffected. */
                     if (coupling >= 4 && c == 0 &&
-                        trial_mode >= 12)
+                        trial_mode >= 12 && trial_mode != 14)
                         data_id = coupling == 4 ? 5 : 7;
+                    /* Mode 14 (v0.76): the segmented
+                     * pitch trial is deterministic in the
+                     * stream and segment candidates (its
+                     * lags are searched inside the trial,
+                     * no shared lag state), so the
+                     * weighted base channel shares the
+                     * plain stream's segment-candidate
+                     * and adaptive caches instead of
+                     * regenerating/re-trialling under
+                     * ids 5/7. Exact/lower-bound entries
+                     * are checked against the current
+                     * win bound before use, as for the
+                     * plain repeat streams. */
                     adapt_cache_entry *ce = NULL;
                     int64_t *resid = NULL;
                     int *rdone = NULL;
@@ -7798,9 +7985,36 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                         size_t best16_w = 0;
                         int best16_delta = 0, v16, variant16;
                         int nv16 = trial_mode >= 16 ? (tmp16 ? 2 : 0) : 1;
+                        /* Plain stream id for the pitch
+                         * caches (lag, prep, result): the
+                         * weighted base channel is the
+                         * plain L/R stream, so it shares
+                         * them (v0.76; the adaptive cache
+                         * above keeps ids 5/7 for modes
+                         * 12/13, whose candidate-0 skip in
+                         * repeated plain couplings is what
+                         * the separate ids protected --
+                         * the result cache's lag-source
+                         * key protects it here instead).
+                         * Mono uses slot 9, as the prep
+                         * slots do. */
+                        int pitch_id = ch_count == 2
+                                           ? stereo_data_id(
+                                                 coupling, c)
+                                       : ch_count == 1 ? 9
+                                                       : -1;
+                        int pcache_use =
+                            pcache != NULL && pitch_id >= 0 &&
+                            n >= 2048 && n <= 262144 &&
+                            cand[ci]->type != 5 &&
+                            (size_t)cand[ci]->order < n;
+                        int pcache_lookup =
+                            trial_mode >= 16 || coupling >= 4;
                         w = 0;
                         for (v16 = 0; v16 < nv16; v16++) {
                         size_t w_max_v = w_max;
+                        size_t variant_lb = 0;
+                        int cache_done = 0;
                         variant16 = trial_mode >= 16 ? v16 : -1;
                         if (best16_w != 0 &&
                             best16_w - 1 < w_max_v)
@@ -7819,16 +8033,125 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                 ? sizeof(pitch_lags16[0])
                                 : sizeof(pitch_lags);
                         int lags_were_done = *lags_done_ptr;
+                        const adapt_cand *lag_src =
+                            lags_were_done
+                                ? (variant16 >= 0
+                                       ? lag_src16[variant16]
+                                       : lag_src_pitch)
+                                : cand[ci];
                         trial_lag_alt = !lags_were_done;
+                        if (pcache_use && pcache_lookup &&
+                            lag_src != NULL) {
+                            pitch_cache_entry *pce =
+                                pitch_cache_find(
+                                    pcache, &npcache,
+                                    pitch_id, trial_mode,
+                                    variant16, cand[ci],
+                                    lag_src, 0);
+                            if (pce != NULL &&
+                                (pce->w != 0 ||
+                                 w_max_v <= pce->lb)) {
+                                int establish = 1;
+                                if (!lags_were_done) {
+                                    /* Establish the lags
+                                     * from the lag cache
+                                     * before skipping, so
+                                     * later candidates
+                                     * reuse the same lags
+                                     * the uncached first
+                                     * trial would have
+                                     * searched. Without a
+                                     * lag-cache hit under
+                                     * this candidate the
+                                     * trial runs normally
+                                     * (and searches). */
+                                    const adapt_cand *key =
+                                        ch_count == 2
+                                            ? (variant16 >= 0
+                                                   ? &pitch_lag_key16
+                                                         [variant16]
+                                                         [pitch_id]
+                                                   : &pitch_lag_key
+                                                         [pitch_id])
+                                        : ch_count == 1
+                                            ? (variant16 >= 0
+                                                   ? &mono_pitch_key16
+                                                         [variant16]
+                                                   : &mono_pitch_key)
+                                            : NULL;
+                                    int cached =
+                                        ch_count == 2
+                                            ? (variant16 >= 0
+                                                   ? pitch_lag_cached16
+                                                         [variant16]
+                                                         [pitch_id]
+                                                   : pitch_lag_cached
+                                                         [pitch_id])
+                                        : ch_count == 1
+                                            ? (variant16 >= 0
+                                                   ? mono_pitch_cached16
+                                                         [variant16]
+                                                   : mono_pitch_cached)
+                                            : 0;
+                                    establish = 0;
+                                    if (cached && key != NULL &&
+                                        adapt_cand_eq(
+                                            key, cand[ci])) {
+                                        memcpy(
+                                            lags_ptr,
+                                            ch_count == 2
+                                                ? (variant16 >= 0
+                                                       ? pitch_lag_cache16
+                                                             [variant16]
+                                                             [pitch_id]
+                                                       : pitch_lag_cache
+                                                             [pitch_id])
+                                                : (variant16 >= 0
+                                                       ? mono_pitch_lags16
+                                                             [variant16]
+                                                       : mono_pitch_lags),
+                                            lags_bytes);
+                                        *lags_done_ptr = 1;
+                                        lags_were_done = 1;
+                                        if (variant16 >= 0)
+                                            lag_src16
+                                                [variant16] =
+                                                cand[ci];
+                                        else
+                                            lag_src_pitch =
+                                                cand[ci];
+                                        establish = 1;
+                                    }
+                                }
+                                if (establish) {
+                                    cache_done = 1;
+                                    if (pce->w != 0 &&
+                                        pce->w <= w_max_v) {
+                                        memcpy(adapt_chan,
+                                               pce->bytes,
+                                               pce->w);
+                                        w = pce->w;
+                                        delta = pce->delta;
+                                    } else {
+                                        w = 0;
+                                        variant_lb =
+                                            pce->w != 0
+                                                ? pce->w - 1
+                                                : pce->lb;
+                                    }
+                                }
+                            }
+                        }
+                        if (!cache_done) {
                         if (!*lags_done_ptr) {
                             const adapt_cand *key =
-                                data_id >= 0
+                                ch_count == 2
                                     ? (variant16 >= 0
                                            ? &pitch_lag_key16
                                                  [variant16]
-                                                 [data_id]
+                                                 [pitch_id]
                                            : &pitch_lag_key
-                                                 [data_id])
+                                                 [pitch_id])
                                 : ch_count == 1
                                     ? (variant16 >= 0
                                            ? &mono_pitch_key16
@@ -7836,13 +8159,13 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                            : &mono_pitch_key)
                                     : NULL;
                             int cached =
-                                data_id >= 0
+                                ch_count == 2
                                     ? (variant16 >= 0
                                            ? pitch_lag_cached16
                                                  [variant16]
-                                                 [data_id]
+                                                 [pitch_id]
                                            : pitch_lag_cached
-                                                 [data_id])
+                                                 [pitch_id])
                                 : ch_count == 1
                                     ? (variant16 >= 0
                                            ? mono_pitch_cached16
@@ -7850,23 +8173,16 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                            : mono_pitch_cached)
                                     : 0;
                             if (cached && key != NULL &&
-                                key->type == cand[ci]->type &&
-                                key->order ==
-                                    cand[ci]->order &&
-                                key->shift ==
-                                    cand[ci]->shift &&
-                                memcmp(key->coef,
-                                       cand[ci]->coef,
-                                       sizeof(key->coef)) ==
-                                    0) {
+                                adapt_cand_eq(key,
+                                              cand[ci])) {
                                 memcpy(lags_ptr,
-                                       data_id >= 0
+                                       ch_count == 2
                                            ? (variant16 >= 0
                                                   ? pitch_lag_cache16
                                                         [variant16]
-                                                        [data_id]
+                                                        [pitch_id]
                                                   : pitch_lag_cache
-                                                        [data_id])
+                                                        [pitch_id])
                                            : (variant16 >= 0
                                                   ? mono_pitch_lags16
                                                         [variant16]
@@ -7874,27 +8190,29 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                        lags_bytes);
                                 *lags_done_ptr = 1;
                                 lags_were_done = 1;
+                                if (variant16 >= 0)
+                                    lag_src16[variant16] =
+                                        cand[ci];
+                                else
+                                    lag_src_pitch = cand[ci];
                             }
                         }
                         {
-                            int pslot = data_id >= 0
-                                            ? data_id
-                                        : ch_count == 1 ? 9
-                                                        : -1;
                             pitch_prep *prep = NULL;
-                            if (pslot >= 0 && n <= 65536) {
+                            if (pitch_id >= 0 && n <= 65536) {
                                 int role = variant16 >= 0
                                                ? 2 + variant16 * 5 +
                                                      (ci < 4 ? ci : 4)
                                                : ci == 0 ? 0 : 1;
-                                if (pitch_preps[pslot][role] ==
-                                    NULL)
-                                    pitch_preps[pslot][role] =
+                                if (pitch_preps[pitch_id]
+                                               [role] == NULL)
+                                    pitch_preps[pitch_id]
+                                               [role] =
                                         (pitch_prep *)calloc(
                                             1,
                                             sizeof(pitch_prep));
                                 prep =
-                                    pitch_preps[pslot][role];
+                                    pitch_preps[pitch_id][role];
                             }
                             w = pitch_trial_channel(
                                 adapt_waste > 0
@@ -7906,34 +8224,44 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                 lags_done_ptr,
                                 trial_mode == 13 ||
                                     variant16 >= 0,
-                                &delta, prep, &trial_lb,
+                                &delta, prep, &variant_lb,
                                 variant16 == 0 ? 2048
                                                 : PITCH_SEG,
                                 variant16 == 1 ? 2048
                                                 : PITCH_LAG_MAX,
                                 variant16);
                         }
+                        if (*lags_done_ptr &&
+                            (variant16 >= 0
+                                 ? lag_src16[variant16]
+                                 : lag_src_pitch) == NULL) {
+                            if (variant16 >= 0)
+                                lag_src16[variant16] =
+                                    cand[ci];
+                            else
+                                lag_src_pitch = cand[ci];
+                        }
                         if (!lags_were_done &&
                             *lags_done_ptr &&
-                            (data_id >= 0 || ch_count == 1)) {
-                            if (data_id >= 0) {
+                            ch_count <= 2) {
+                            if (ch_count == 2) {
                                 if (variant16 >= 0) {
                                     memcpy(pitch_lag_cache16
                                                [variant16]
-                                               [data_id],
+                                               [pitch_id],
                                            lags_ptr, lags_bytes);
                                     pitch_lag_key16[variant16]
-                                                   [data_id] =
+                                                   [pitch_id] =
                                         *cand[ci];
                                     pitch_lag_cached16
-                                        [variant16][data_id] = 1;
+                                        [variant16][pitch_id] = 1;
                                 } else {
                                     memcpy(pitch_lag_cache
-                                               [data_id],
+                                               [pitch_id],
                                            lags_ptr, lags_bytes);
-                                    pitch_lag_key[data_id] =
+                                    pitch_lag_key[pitch_id] =
                                         *cand[ci];
-                                    pitch_lag_cached[data_id] =
+                                    pitch_lag_cached[pitch_id] =
                                         1;
                                 }
                             } else if (variant16 >= 0) {
@@ -7951,6 +8279,36 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                 mono_pitch_cached = 1;
                             }
                         }
+                        if (pcache_use && lag_src != NULL) {
+                            pitch_cache_entry *pce =
+                                pitch_cache_find(
+                                    pcache, &npcache,
+                                    pitch_id, trial_mode,
+                                    variant16, cand[ci],
+                                    lag_src, 1);
+                            if (pce != NULL) {
+                                if (w != 0 &&
+                                    pce->w == 0) {
+                                    pce->bytes =
+                                        (uint8_t *)malloc(w);
+                                    if (pce->bytes != NULL) {
+                                        memcpy(pce->bytes,
+                                               adapt_chan, w);
+                                        pce->w = w;
+                                        pce->delta = delta;
+                                    } else if (w - 1 >
+                                               pce->lb) {
+                                        pce->lb = w - 1;
+                                    }
+                                } else if (w == 0 &&
+                                           variant_lb >
+                                               pce->lb) {
+                                    pce->lb = variant_lb;
+                                }
+                            }
+                        }
+                        }
+                        trial_lb = variant_lb;
                         /* Cache the proven lower bound
                          * only for candidates after the
                          * first: candidate 0's trial also
@@ -8113,6 +8471,7 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
         free(adapt_chan);
         free_seg_caches(seg_cache);
         free_pitch_preps(pitch_preps);
+        free_pitch_cache(pcache, npcache);
         free_seg_win_cache(&seg_wins);
         free_encode_caches(acache, nacache, resid_cache,
                            nresid_slots, resid4_cache);
@@ -8160,6 +8519,7 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
     free(adapt_chan);
     free_seg_caches(seg_cache);
     free_pitch_preps(pitch_preps);
+    free_pitch_cache(pcache, npcache);
     free_seg_win_cache(&seg_wins);
     free_encode_caches(acache, nacache, resid_cache,
                        nresid_slots, resid4_cache);
@@ -8179,6 +8539,7 @@ fail:
     free(adapt_chan);
     free_seg_caches(seg_cache);
     free_pitch_preps(pitch_preps);
+    free_pitch_cache(pcache, npcache);
     free_seg_win_cache(&seg_wins);
     free_encode_caches(acache, nacache, resid_cache,
                        nresid_slots, resid4_cache);

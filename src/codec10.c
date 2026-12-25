@@ -48,6 +48,47 @@
 #endif
 #include <stdlib.h>
 #include <string.h>
+#include <stdatomic.h>
+#if defined(__unix__) || defined(__APPLE__)
+#include <unistd.h>
+#define ZVX_HAVE_UNISTD 1
+#else
+#define ZVX_HAVE_UNISTD 0
+#endif
+
+/* Default thread count (v0.76 speed): min(16, 2 * online
+ * CPUs). codec23 caps at the CPU count since v0.75, but
+ * these older codecs spawn and join their workers per
+ * phase and their tile jobs are coarse (6 tiles at
+ * 1280x720), so a strict CPU-count cap quantised the tile
+ * phase and regressed 720p HDR/alpha encode wall time
+ * despite saving CPU. Measured on a 4-vCPU VM against the
+ * old default 16 (paired medians, dynamic grab below):
+ * cap 4 -- small alpha encode wall 0.51x, 720p alpha
+ * decode wall 0.91x, but 720p alpha/HDR encode wall
+ * 1.13x/1.16x (CPU 0.87x/0.90x); cap 8 -- 720p alpha
+ * encode wall 0.91x CPU 0.91x, small alpha encode wall
+ * 0.57x, alpha decode wall 0.97x: wins everywhere, so
+ * 2 * CPUs it is. Machines with >= 8 CPUs are unchanged,
+ * an explicit ZVX_THREADS is honoured as before, and
+ * thread count never changes output bytes.
+ *
+ * Job distribution in this file is a dynamic atomic grab
+ * (as in codec23 since v0.45), not the old fixed stride:
+ * under stride a coarse job set quantises badly (6 tiles
+ * on 4 threads: workers 0/1 held two tiles, 2/3 held
+ * one). Jobs are independent and merged in job order, so
+ * execution order cannot change output. */
+static long default_thread_count(void)
+{
+    long max_threads = 16;
+#if ZVX_HAVE_UNISTD
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    if (ncpu >= 1 && 2 * ncpu < max_threads)
+        max_threads = 2 * ncpu;
+#endif
+    return max_threads;
+}
 
 #define TILE_SIZE 512u
 #define BLOCK_SIZE 16u
@@ -2565,21 +2606,24 @@ static void decode_tile_job(tile_job *job)
 
 typedef struct {
     tile_job *jobs;
-    size_t start, stride, count;
+    size_t count;
+    _Atomic size_t *next;
 } thread_arg;
 
 static void *decode_thread(void *arg)
 {
     thread_arg *a = (thread_arg *)arg;
     size_t i;
-    for (i = a->start; i < a->count; i += a->stride)
+    while ((i = atomic_fetch_add_explicit(a->next, 1,
+                                          memory_order_relaxed)) <
+           a->count)
         decode_tile_job(&a->jobs[i]);
     return NULL;
 }
 
 static int decode_tiles(tile_job *jobs, size_t ntiles)
 {
-    long max_threads = 16;
+    long max_threads = default_thread_count();
     const char *env = getenv("ZVX_THREADS");
     size_t t, i, started = 0;
     int rc = 0;
@@ -2600,6 +2644,7 @@ static int decode_tiles(tile_job *jobs, size_t ntiles)
     }
 
     t = ntiles < (size_t)max_threads ? ntiles : (size_t)max_threads;
+    _Atomic size_t next = 0;
     {
         pthread_t *threads = (pthread_t *)malloc(t * sizeof(pthread_t));
         thread_arg *args = (thread_arg *)malloc(t * sizeof(thread_arg));
@@ -2617,8 +2662,7 @@ static int decode_tiles(tile_job *jobs, size_t ntiles)
         }
         for (i = 0; i < t; i++) {
             args[i].jobs = jobs;
-            args[i].start = i;
-            args[i].stride = t;
+            args[i].next = &next;
             args[i].count = ntiles;
             if (pthread_create(&threads[i], NULL, decode_thread,
                                &args[i]) == 0) {
@@ -2632,7 +2676,9 @@ static int decode_tiles(tile_job *jobs, size_t ntiles)
             else {
                 /* Thread failed to start: run its tiles serially. */
                 size_t j;
-                for (j = i; j < ntiles; j += t)
+                while ((j = atomic_fetch_add_explicit(
+                        &next, 1,
+                        memory_order_relaxed)) < ntiles)
                     decode_tile_job(&jobs[j]);
             }
         }
@@ -2659,11 +2705,12 @@ static int decode_tiles(tile_job *jobs, size_t ntiles)
 /* encoder for any thread count.                                      */
 /* ------------------------------------------------------------------ */
 
-/* ZVX_THREADS parsing, same rules as decode_tiles: 1..64, default
- * 16; an out-of-range or unparsable value is ignored. */
+/* ZVX_THREADS parsing, same rules as decode_tiles: 1..64,
+ * default min(16, 2 * online CPUs); an out-of-range or
+ * unparsable value is ignored. */
 static long encode_thread_count(void)
 {
-    long max_threads = 16;
+    long max_threads = default_thread_count();
     const char *env = getenv("ZVX_THREADS");
 
     if (env != NULL) {
@@ -2746,7 +2793,8 @@ typedef struct {
     uint8_t *modes;
     int16_t *mvs;
     uint32_t w, h, bw;
-    size_t start, stride, count;
+    size_t count;
+    _Atomic size_t *next;
 } mode_thread_arg;
 
 static void *mode_thread(void *arg)
@@ -2754,7 +2802,9 @@ static void *mode_thread(void *arg)
     mode_thread_arg *a = (mode_thread_arg *)arg;
     size_t i;
 
-    for (i = a->start; i < a->count; i += a->stride)
+    while ((i = atomic_fetch_add_explicit(a->next, 1,
+                                          memory_order_relaxed)) <
+           a->count)
         mode_decide_block(a->rgb, a->ref, a->tframe, a->modes,
                           a->mvs, a->w, a->h, a->bw, i);
     return NULL;
@@ -2778,6 +2828,7 @@ static void mode_decision(const uint8_t *rgb, const uint8_t *ref,
     }
 
     t = nblocks < (size_t)max_threads ? nblocks : (size_t)max_threads;
+    _Atomic size_t next = 0;
     {
         pthread_t *threads = (pthread_t *)malloc(t * sizeof(pthread_t));
         mode_thread_arg *args =
@@ -2801,8 +2852,7 @@ static void mode_decision(const uint8_t *rgb, const uint8_t *ref,
             args[i].w = w;
             args[i].h = h;
             args[i].bw = bw;
-            args[i].start = i;
-            args[i].stride = t;
+            args[i].next = &next;
             args[i].count = nblocks;
             if (pthread_create(&threads[i], NULL, mode_thread,
                                &args[i]) == 0)
@@ -2813,7 +2863,9 @@ static void mode_decision(const uint8_t *rgb, const uint8_t *ref,
                 pthread_join(threads[i], NULL);
             else {
                 size_t j;
-                for (j = i; j < nblocks; j += t)
+                while ((j = atomic_fetch_add_explicit(
+                        &next, 1,
+                        memory_order_relaxed)) < nblocks)
                     mode_decide_block(rgb, ref, tframe, modes, mvs, w,
                                   h, bw, j);
             }
@@ -2850,7 +2902,8 @@ static void encode_tile_job(tile_enc_job *job)
 
 typedef struct {
     tile_enc_job *jobs;
-    size_t start, stride, count;
+    size_t count;
+    _Atomic size_t *next;
 } tile_enc_thread_arg;
 
 static void *tile_enc_thread(void *arg)
@@ -2858,7 +2911,9 @@ static void *tile_enc_thread(void *arg)
     tile_enc_thread_arg *a = (tile_enc_thread_arg *)arg;
     size_t i;
 
-    for (i = a->start; i < a->count; i += a->stride)
+    while ((i = atomic_fetch_add_explicit(a->next, 1,
+                                          memory_order_relaxed)) <
+           a->count)
         encode_tile_job(&a->jobs[i]);
     return NULL;
 }
@@ -2881,6 +2936,7 @@ static int encode_tiles_threaded(tile_enc_job *jobs, size_t ntiles)
     }
 
     t = ntiles < (size_t)max_threads ? ntiles : (size_t)max_threads;
+    _Atomic size_t next = 0;
     {
         pthread_t *threads = (pthread_t *)malloc(t * sizeof(pthread_t));
         tile_enc_thread_arg *args = (tile_enc_thread_arg *)malloc(
@@ -2899,8 +2955,7 @@ static int encode_tiles_threaded(tile_enc_job *jobs, size_t ntiles)
         }
         for (i = 0; i < t; i++) {
             args[i].jobs = jobs;
-            args[i].start = i;
-            args[i].stride = t;
+            args[i].next = &next;
             args[i].count = ntiles;
             if (pthread_create(&threads[i], NULL, tile_enc_thread,
                                &args[i]) == 0)
@@ -2911,7 +2966,9 @@ static int encode_tiles_threaded(tile_enc_job *jobs, size_t ntiles)
                 pthread_join(threads[i], NULL);
             else {
                 size_t j;
-                for (j = i; j < ntiles; j += t)
+                while ((j = atomic_fetch_add_explicit(
+                        &next, 1,
+                        memory_order_relaxed)) < ntiles)
                     encode_tile_job(&jobs[j]);
             }
         }

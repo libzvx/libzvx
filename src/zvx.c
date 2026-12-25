@@ -1,4 +1,6 @@
-/* zvx.c - libzvx implementation (v0.75: container v41
+/* zvx.c - libzvx implementation (v0.76: speed recovery,
+ * bitstream unchanged, byte-identical to v0.75;
+ * v0.75: container v41
  * for streams with audio, coded audio payload v15 /
  * entropy mode 16 (pitch segment/lag variants: mode 13
  * 3-tap pitch with per-channel 2048-sample/lag<=1024 or

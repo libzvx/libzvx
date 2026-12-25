@@ -11,7 +11,7 @@ extern "C" {
 #endif
 
 #define ZVX_VERSION_MAJOR 0
-#define ZVX_VERSION_MINOR 75
+#define ZVX_VERSION_MINOR 76
 #define ZVX_VERSION_PATCH 0
 
 /* Magic bytes at the start of every .zvx file: "ZVX1" */
@@ -93,10 +93,25 @@ typedef struct {
 typedef struct zvx_encoder zvx_encoder;
 typedef struct zvx_decoder zvx_decoder;
 
-/* Library version as "0.75.0". */
+/* Library version as "0.76.0". */
 const char *zvx_version_string(void);
 
-/* --- Encoder (v0.75: container v41 for streams with
+/* --- Encoder (v0.76: speed recovery only, bitstream
+ * unchanged, every output byte-identical to v0.75
+ * (containers stay v41 with audio, v32/v3 video-only).
+ * Audio level-14 encode 0.663-0.817x v0.75 paired
+ * interleaved A/B (pitch-result cache keyed by stream/
+ * mode/variant/candidate/lag-source, weighted-base
+ * cache sharing, AVX2 exact lag-search dot; level 13
+ * 0.874-0.971x, decode untouched; level-14/13 overhead
+ * now 1.21-1.56x, was 1.39-1.89x). Video: older codecs
+ * (codec2-22, incl. live HDR/alpha codec3) default to
+ * min(16, 2x online CPUs) threads instead of always 16
+ * (explicit ZVX_THREADS honoured; >=8-CPU machines
+ * unchanged) with dynamic atomic job grabbing instead
+ * of fixed stride; on this 4-vCPU VM alpha encode wall
+ * 0.899x / CPU 0.923x, HDR10 encode wall 0.881x.
+ * v0.75: container v41 for streams with
  * audio -- coded audio payload v15 (entropy mode 16,
  * pitch segment/lag variants) exact-chosen at encode
  * level 14, so no audio frame regresses vs v0.74 and
@@ -421,7 +436,7 @@ void zvx_decoder_destroy(zvx_decoder *dec);
  * 34 (v0.61/v0.62 with audio; same video dispatch),
  * 33 (v0.59/v0.60 with audio; same video dispatch),
  * 32 (v0.58 8-bit RGB and video-only 8-bit RGB
- * v0.59-v0.75, v25 payload codec),
+ * v0.59-v0.76, v25 payload codec),
  * 31 (v0.56/v0.57 with audio; v24 payload codec for
  * 8-bit RGB, v3 payload codec for HDR/alpha),
  * 30 (v0.55 8-bit RGB, v24 payload codec),
