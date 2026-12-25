@@ -5,7 +5,9 @@
  * v36 payload v10 at encode level 9, v37 payload v11
  * (segmented-adaptive) at encode level 10, v38 payload
  * v12 (pitch-adaptive) at encode level 11, v39 payload
- * v13 (3-tap pitch-adaptive) at encode level 12).
+ * v13 (3-tap pitch-adaptive) at encode level 12, v40
+ * payload v14 (segmented pitch-adaptive and weighted
+ * coupling) at encode level 13).
  *
  * A coded audio frame payload replaces raw interleaved PCM
  * (16/24-bit little-endian, as in the audio descriptor) with:
@@ -70,8 +72,15 @@
  *     field 1 (entropy mode 13, 3-tap pitch-adaptive,
  *     below); a v12 decoder rejects it because at
  *     partition-order field 3 it requires entropy field
- *     2 or 3.
- *     Payloads v3/v4/v5/v6/v7/v8/v9/v10/v11/v12/v13 must only be written
+ *     2 or 3. Payload
+ *     v14 (container v40) is bits 7+6 set, partition-order
+ *     field 2, entropy field 0 (entropy mode 14, segmented
+ *     pitch-adaptive, below) or entropy field 1 (entropy
+ *     mode 15, weighted coupling, below; coupling bits
+ *     must be 0, 2 channels); a v13 decoder rejects each
+ *     because at partition-order field 2 it requires
+ *     entropy field 2 or 3.
+ *     Payloads v3/v4/v5/v6/v7/v8/v9/v10/v11/v12/v13/v14 must only be written
  *     into a container version that postdates them; the
  *     caller gates them via the encode level.
  *   uvarint nsamples (samples per channel, >= 1)
@@ -345,6 +354,42 @@
  * per frame against the level 11 result at encode
  * level 12, so a level-12 frame never regresses.
  *
+ * Entropy mode 14 (payload v14) is segmented
+ * pitch-adaptive: mode 11's per-4096-segment predictor
+ * headers (one per segment, after the waste byte) are
+ * followed by one mode 13 pitch header per segment
+ * (uvarint v, gain bytes as mode 13; lag 1..4096 in
+ * any segment), then the repeated segment-0 predictor
+ * header and one continuous mode 4 adaptive stream
+ * coding the pitch-filtered residuals of every segment
+ * (segment 0's warmup is its predictor order; later
+ * segments warm up from the previous segment's last
+ * samples, and the pitch history is the filtered
+ * residual stream). The encoder trials the mode 11
+ * candidate variants (unshifted and wasted-shifted) with
+ * per-segment pitch fitted as mode 13 and exact-chooses
+ * against the level 12 result at encode level 13.
+ *
+ * Entropy mode 15 (payload v14) is weighted coupling
+ * (stereo only, coupling bits 0): after the header and
+ * nsamples, a form/gain byte (bit 7 = form, bits 0..6 =
+ * a + 64 for a in -64..63) and an inner entropy-mode byte (4, 5, 8,
+ * 11, 13 or 14), then two channel substreams in the
+ * inner mode's format coding (base, side) at the
+ * channel depth and depth+1. Form 0 is base = R,
+ * side = L - floor(a*R/32); form 1 is base = L,
+ * side = R - floor(a*L/32); reconstruction is exact.
+ * The encoder picks a per form by a first-difference
+ * residual proxy over a in -64..63, trials both forms
+ * with inner modes 4, 11 and 13 (skipped when both
+ * channels have wasted low bits; a form is also
+ * skipped when any side sample falls outside the
+ * depth+1 range, which |a| > 32 plus an
+ * opposite-extreme outlier can cause) and
+ * exact-chooses against the
+ * level 12 result at encode level 13, so a level-13
+ * frame never regresses.
+ *
  * The encoder exact-costs every predictor (fixed 0..3, LPC
  * orders 4/8/12/16/24/32 at shifts 11/13/15, constant), the
  * Rice parameter(s), the partition order, the coupling mode
@@ -395,8 +440,12 @@
  * regresses against level 10. At encode level 12 the
  * 3-tap pitch-adaptive mode 13 is trialled after
  * mode 12 and exact-chosen, so a level-12 frame never
- * regresses against level 11. Levels 0-11 output is
- * byte-identical to v0.70. */
+ * regresses against level 11. At encode level 13 the
+ * segmented pitch-adaptive mode 14 and the weighted-
+ * coupling mode 15 are trialled after mode 13 and
+ * exact-chosen, so a level-13 frame never regresses
+ * against level 12. Levels 0-12 output is
+ * byte-identical to v0.72. */
 #ifndef ZVX_AUDIO_H
 #define ZVX_AUDIO_H
 
@@ -431,8 +480,11 @@
  * allowed (mode 12 pitch-adaptive; exact choice
  * against level 10), 12 = payload v13 allowed
  * (mode 13 3-tap pitch-adaptive; exact choice
- * against level 11). Levels 0-11 output is
- * byte-identical to v0.70. The caller must
+ * against level 11), 13 = payload v14 allowed
+ * (modes 14 segmented pitch-adaptive and 15 weighted
+ * coupling; exact choice against level 12). Levels
+ * 0-12 output is byte-identical to v0.72. The caller
+ * must
  * pass the
  * level its container
  * version supports. */

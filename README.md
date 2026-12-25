@@ -11,7 +11,7 @@ decodes faster.
 
 | | |
 |---|---|
-| **Version** | v0.72 (container v39 with audio; v32/v3 video-only) |
+| **Version** | v0.73 (container v40 with audio; v32/v3 video-only) |
 | **Extension / magic** | `.zvx` / `ZVX1` |
 | **Implementation** | C11, no dependencies |
 | **License** | MIT |
@@ -255,6 +255,35 @@ ERR_BUFFER. Intra residuals are now wrapped modulo the
 alphabet size and unwrapped on decode (a no-op for every
 previously valid pixel, so bench output is unchanged);
 a correlated-noise regression test covers it.
+v0.73 adds container v40 for streams with audio
+(v1-v39 files still decode bit-exact): audio payload
+v14 at encode level 13, exact-chosen per frame against
+payload v13 and older, so no audio frame regresses and
+levels 0-12 are byte-identical to v0.72 (container v40
+for streams with audio; video-only files stay v32
+8-bit RGB / v3 HDR/alpha, byte-identical). Two new
+entropy modes: mode 14, segmented pitch-adaptive (the
+mode 13 pitch filter on mode 11 segment-predictor
+residuals), and mode 15, weighted coupling (stereo
+coded as (base, other - floor(a*base/32)) with a
+per-frame gain a/32 and an inner entropy mode, for
+stereo whose channels correlate at a fractional gain
+the fixed mid/left/right couplings cannot express).
+On the 10 s audio suite vs level 12: piano 24-bit
+-1.08%, live-room 16-bit -0.17%, electronic 16-bit
+-0.03%, music 16-bit -0.02%, suite aggregate -0.110%,
+rock, speech, piano 16-bit, 24-bit music/speech and
+wasted-bits material identical; against FLAC-12 the
+level-13 payload totals are 0.973x (music 16-bit),
+0.971x (speech 16-bit), 0.951x (piano 24-bit), 0.935x
+(ambient 16-bit). Trade-off disclosed: level-13
+encode is 1.61-1.79x level 12 on stereo clips
+(1.14x mono speech; two extra weighted-coupling trial
+families, interleaved A/B medians), decode neutral
+(0.97-1.03x). Video
+unchanged, byte-identical video output; bench sizes
+unchanged (footage 24,831,859 bytes, 29.94% of raw,
+0.85x FFV1).
 v0.72 is speed recovery only, bitstream unchanged, every
 output byte-identical to v0.71 (containers stay v39 with
 audio, v32/v3 video-only; bench sizes unchanged, footage
@@ -1289,9 +1318,18 @@ ideas that were measured and rejected, is in [SPEC.md](SPEC.md).
 
 ZVX is developed in small, measured, incremental releases
 (v0.2, v0.3, …), each one benchmarked against FFV1 and lossless
-x264rgb before it ships. Current state: **v0.72** — smaller than
+x264rgb before it ships. Current state: **v0.73** — smaller than
 FFV1 on real footage (0.85×), still slower; closing the speed
-gap is the active work. (v0.72 is byte-identical speed
+gap is the active work. (v0.73, container v40 with
+audio, adds segmented pitch-adaptive (mode 14) and
+weighted-coupling (mode 15) audio payload v14: piano
+24-bit -1.08%, live-room -0.17%, suite aggregate
+-0.110% vs v0.72 level 12, beating FLAC-12 by
+2.7-6.5% on the quoted signals, level-13 encode much
+slower (1.61-1.79x stereo) disclosed, decode
+neutral; video unchanged,
+sizes unchanged.
+v0.72 is byte-identical speed
 recovery: audio level-12 encode 0.921-0.965x v0.71
 (shared pitch-trial preparation + mode-13 splice;
 recovers roughly a third to a half of the
