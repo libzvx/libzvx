@@ -14328,8 +14328,8 @@ static void ZVX_DECODE_ATTR decode_tile_job(void *arg)
 /* are embarrassingly parallel (each job reads shared inputs and   */
 /* writes only its own outputs); serial pooling/assembly keeps the  */
 /* output byte-identical for any thread count. ZVX_THREADS caps    */
-/* the thread count (1..64, default 16; an out-of-range or          */
-/* unparsable value is ignored).                                    */
+/* the thread count (1..64; an out-of-range or unparsable value     */
+/* is ignored). Without it the default is min(16, online CPUs).     */
 /* ------------------------------------------------------------------ */
 
 static long thread_count(void)
@@ -14343,19 +14343,26 @@ static long thread_count(void)
         if (end != env && v >= 1 && v <= 64)
             return v;
     }
-#if 0 /* was #if defined(_SC_NPROCESSORS_ONLN), but that macro
-       * is only defined by <unistd.h>, which was included
-       * behind the same test -- the cap never compiled in,
-       * and every release since v0.45 (incl. the v0.74 pool
-       * measurements) ran with the default cap of 16.
-       * Enabling it is a separate measured change. */
-    /* Default cap at the online CPU count (v0.45 speed):
-     * spawning the full 16 workers on a small machine
-     * oversubscribes every phase (the calling thread also
-     * works now, see parallel_jobs) and costs more in
-     * contention than the extra workers earn. An explicit
-     * ZVX_THREADS is honoured as before. Thread count
-     * never changes output bytes. */
+#if ZVX_HAVE_UNISTD
+    /* Default cap at the online CPU count (v0.75 speed;
+     * intended since v0.45 but dead until now -- the old
+     * test was #if defined(_SC_NPROCESSORS_ONLN) with
+     * <unistd.h> included behind the same test, so the
+     * cap never compiled in and every release through
+     * v0.74 ran the default 16). With the v0.74 pool,
+     * oversubscribing a small machine costs more than
+     * the extra workers earn: every phase wakes workers
+     * that cannot run, and each extra worker duplicates
+     * the thread-local memo/model/arena state. Measured
+     * on a 4-vCPU VM, default vs capped-at-4 paired
+     * medians: encode wall footage 0.87x, texture 0.87x,
+     * pan 0.60x, ball 0.32x, noise 0.69x (CPU similar);
+     * decode footage neutral, pan decode wall ~1.1x
+     * (6 coarse tile jobs quantise worse at 4 threads;
+     * disclosed). Machines with >= 16 CPUs are
+     * unchanged. An explicit ZVX_THREADS is honoured as
+     * before, and thread count never changes output
+     * bytes. */
     {
         long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
         if (ncpu >= 1 && ncpu < max_threads)
@@ -14382,13 +14389,24 @@ typedef struct {
  * site's jobs are independent and their results are
  * merged in job order afterwards, so execution order
  * does not affect output bytes. */
+/* Depth of parallel_run on this thread. A parallel_jobs
+ * call nested inside a job (none exist today) must not
+ * re-enter the pool: from a worker it would wait on its
+ * own ancestor batch, and from the batch owner the same
+ * deadlock applies (the owner is not marked
+ * pool_is_worker). Nested calls run serially instead --
+ * always correct, and bounded (no thread explosion). */
+static _Thread_local int parallel_depth;
+
 static void parallel_run(parallel_arg *a)
 {
     size_t i;
+    parallel_depth++;
     while ((i = atomic_fetch_add_explicit(
                 &a->next, 1, memory_order_relaxed)) <
            a->count)
         a->fn(a->jobs + i * a->job_size);
+    parallel_depth--;
 }
 
 static _Thread_local int pool_is_worker;
@@ -14428,10 +14446,13 @@ static pthread_cond_t pool_cv = PTHREAD_COND_INITIALIZER;
 static pthread_cond_t pool_done_cv = PTHREAD_COND_INITIALIZER;
 static pthread_cond_t pool_busy_cv = PTHREAD_COND_INITIALIZER;
 static parallel_arg *pool_arg;
-static unsigned pool_gen;
+static unsigned long pool_gen;
 static int pool_workers, pool_active, pool_tickets, pool_busy;
 #if ZVX_HAVE_UNISTD
-static pid_t pool_pid;
+/* Atomic: concurrent batch owners read/write it outside
+ * pool_mu (TSan-flagged race in v0.74; benign in practice
+ * -- every writer stores the same pid -- but UB). */
+static _Atomic pid_t pool_pid;
 #endif
 static _Atomic int pool_enabled = -1;
 #if ZVX_HAVE_UNISTD
@@ -14451,7 +14472,8 @@ static void pool_atfork_child(void)
     pthread_cond_init(&pool_cv, NULL);
     pthread_cond_init(&pool_done_cv, NULL);
     pthread_cond_init(&pool_busy_cv, NULL);
-    pool_pid = getpid();
+    atomic_store_explicit(&pool_pid, getpid(),
+                          memory_order_relaxed);
 }
 static pthread_once_t pool_once = PTHREAD_ONCE_INIT;
 static void pool_register_atfork(void)
@@ -14462,7 +14484,7 @@ static void pool_register_atfork(void)
 
 static void *pool_thread(void *unused)
 {
-    unsigned seen = 0;
+    unsigned long seen = 0;
     (void)unused;
     pool_is_worker = 1;
     pthread_mutex_lock(&pool_mu);
@@ -14506,7 +14528,10 @@ static int parallel_jobs_pool(void *jobs, size_t job_size,
     pthread_once(&pool_once, pool_register_atfork);
 #endif
 #if ZVX_HAVE_UNISTD
-    if (pool_pid != 0 && pool_pid != getpid()) {
+    if (atomic_load_explicit(&pool_pid,
+                             memory_order_relaxed) != 0 &&
+        atomic_load_explicit(&pool_pid,
+                             memory_order_relaxed) != getpid()) {
         /* Forked after the pool started: the workers do
          * not exist in this process. Reset to a fresh
          * pool (the mutex/condvars are reinitialised;
@@ -14522,7 +14547,8 @@ static int parallel_jobs_pool(void *jobs, size_t job_size,
         pthread_cond_init(&pool_done_cv, NULL);
         pthread_cond_init(&pool_busy_cv, NULL);
     }
-    pool_pid = getpid();
+    atomic_store_explicit(&pool_pid, getpid(),
+                          memory_order_relaxed);
 #endif
     arg.jobs = (char *)jobs;
     arg.job_size = job_size;
@@ -14548,14 +14574,44 @@ static int parallel_jobs_pool(void *jobs, size_t job_size,
     pool_tickets = pool_workers < want ? pool_workers : want;
     pool_active = pool_tickets;
     pool_gen++;
-    pthread_cond_broadcast(&pool_cv);
+    /* Wake only as many workers as this batch has
+     * tickets for (v0.75): broadcasting woke every pool
+     * worker for every phase, and the ticketless ones
+     * just contended on pool_mu and went back to sleep
+     * -- pure overhead whenever the pool is larger than
+     * the batch (small phases, decode after encode in
+     * one process, a ZVX_THREADS=64 batch before small
+     * ones). Signalling tickets times is sufficient:
+     * every worker is either waiting on pool_cv (each
+     * signal wakes one, which then takes a ticket or
+     * finds none left because others took them all) or
+     * still looping from the previous batch, in which
+     * case it observes the new pool_gen under pool_mu
+     * and takes a ticket without needing a signal. The
+     * check-and-wait in pool_thread is atomic under
+     * pool_mu, so no worker can miss the generation
+     * change between checking and waiting. */
+    if (pool_tickets >= pool_workers) {
+        /* Every worker is needed: broadcast is the fast
+         * path here (measured: repeated signal was
+         * ~3-8% slower CPU on footage/ball encode at
+         * cap-4, where tickets == workers for most
+         * phases). */
+        pthread_cond_broadcast(&pool_cv);
+    } else {
+        int i;
+        for (i = 0; i < pool_tickets; i++)
+            pthread_cond_signal(&pool_cv);
+    }
     pthread_mutex_unlock(&pool_mu);
     parallel_run(&arg);
     pthread_mutex_lock(&pool_mu);
     while (pool_active != 0)
         pthread_cond_wait(&pool_done_cv, &pool_mu);
     pool_busy = 0;
-    pthread_cond_broadcast(&pool_busy_cv);
+    /* One waiting batch at a time can proceed; wake one
+     * (the rest keep waiting for the next release). */
+    pthread_cond_signal(&pool_busy_cv);
     pthread_mutex_unlock(&pool_mu);
     return 1;
 }
@@ -14569,7 +14625,7 @@ static void parallel_jobs(void *jobs, size_t job_size, size_t njobs,
     long max_threads = thread_count();
     size_t t, i;
 
-    if (njobs <= 1 || max_threads <= 1) {
+    if (njobs <= 1 || max_threads <= 1 || parallel_depth > 0) {
         for (i = 0; i < njobs; i++)
             fn((char *)jobs + i * job_size);
         return;

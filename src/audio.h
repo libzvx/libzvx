@@ -7,7 +7,8 @@
  * v12 (pitch-adaptive) at encode level 11, v39 payload
  * v13 (3-tap pitch-adaptive) at encode level 12, v40
  * payload v14 (segmented pitch-adaptive and weighted
- * coupling) at encode level 13).
+ * coupling) at encode level 13, v41 payload v15
+ * (pitch segment/lag variants) at encode level 14).
  *
  * A coded audio frame payload replaces raw interleaved PCM
  * (16/24-bit little-endian, as in the audio descriptor) with:
@@ -79,8 +80,13 @@
  *     mode 15, weighted coupling, below; coupling bits
  *     must be 0, 2 channels); a v13 decoder rejects each
  *     because at partition-order field 2 it requires
- *     entropy field 2 or 3.
- *     Payloads v3/v4/v5/v6/v7/v8/v9/v10/v11/v12/v13/v14 must only be written
+ *     entropy field 2 or 3. Payload v15 (container v41)
+ *     is bits 7+6 set, partition-order field 3, entropy
+ *     field 0 (entropy mode 16, pitch variants, below);
+ *     a v14 decoder rejects it because at
+ *     partition-order field 3 it requires entropy field
+ *     1, 2 or 3.
+ *     Payloads v3/v4/v5/v6/v7/v8/v9/v10/v11/v12/v13/v14/v15 must only be written
  *     into a container version that postdates them; the
  *     caller gates them via the encode level.
  *   uvarint nsamples (samples per channel, >= 1)
@@ -374,7 +380,7 @@
  * (stereo only, coupling bits 0): after the header and
  * nsamples, a form/gain byte (bit 7 = form, bits 0..6 =
  * a + 64 for a in -64..63) and an inner entropy-mode byte (4, 5, 8,
- * 11, 13 or 14), then two channel substreams in the
+ * 11, 12, 13, 14 or 16), then two channel substreams in the
  * inner mode's format coding (base, side) at the
  * channel depth and depth+1. Form 0 is base = R,
  * side = L - floor(a*R/32); form 1 is base = L,
@@ -389,6 +395,22 @@
  * exact-chooses against the
  * level 12 result at encode level 13, so a level-13
  * frame never regresses.
+ *
+ * Entropy mode 16 (payload v15) is pitch-adaptive with
+ * segment/lag variants: as mode 13, but the substream
+ * is waste byte, variant byte, per-segment mode 13
+ * pitch headers, then the mode 4 adaptive substream.
+ * Variant 0 uses 2048-sample segments with lag
+ * 1..1024; variant 1 uses 4096-sample segments with
+ * lag 1..2048 (other variant bytes are corrupt). The
+ * encoder trials both variants over the full predictor
+ * candidate pool (modes 12/13 trial only the best
+ * standard and first extra candidate), choosing the
+ * variant per channel substream, and also trials
+ * weighted coupling with inner modes 5, 8, 12, 14 and
+ * 16; everything is exact-chosen against the level 13
+ * result at encode level 14, so a level-14 frame never
+ * regresses.
  *
  * The encoder exact-costs every predictor (fixed 0..3, LPC
  * orders 4/8/12/16/24/32 at shifts 11/13/15, constant), the
@@ -444,8 +466,11 @@
  * segmented pitch-adaptive mode 14 and the weighted-
  * coupling mode 15 are trialled after mode 13 and
  * exact-chosen, so a level-13 frame never regresses
- * against level 12. Levels 0-12 output is
- * byte-identical to v0.72. */
+ * against level 12. At encode level 14 the mode 16
+ * pitch variants and the extra weighted inner modes
+ * are trialled after mode 14 and exact-chosen, so a
+ * level-14 frame never regresses against level 13.
+ * Levels 0-13 output is byte-identical to v0.74. */
 #ifndef ZVX_AUDIO_H
 #define ZVX_AUDIO_H
 
@@ -482,8 +507,11 @@
  * (mode 13 3-tap pitch-adaptive; exact choice
  * against level 11), 13 = payload v14 allowed
  * (modes 14 segmented pitch-adaptive and 15 weighted
- * coupling; exact choice against level 12). Levels
- * 0-12 output is byte-identical to v0.72. The caller
+ * coupling; exact choice against level 12), 14 =
+ * payload v15 allowed (mode 16 pitch variants and
+ * extra weighted inner modes; exact choice against
+ * level 13). Levels 0-13 output is byte-identical to
+ * v0.74. The caller
  * must
  * pass the
  * level its container

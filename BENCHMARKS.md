@@ -66,11 +66,21 @@ bit-exact (sha256 of the decoded raw matches the source).
 | FFV1 | 27.87 MiB | 35.23% | — | 2.08 s | 2.28 s |
 | x264rgb lossless | 44.76 MiB | 56.59% | 1.61x | 10.85 s | 8.47 s |
 
-(ZVX size unchanged in v0.59-v0.74 -- v0.59/v0.61/v0.63/
-v0.66/v0.68/v0.70/v0.71/v0.73 are audio container bumps
-(v33/v34/v35/v36/v37/v38/v39/v40) with video payloads
-unchanged, v0.60/v0.62/v0.64/v0.65/v0.67/v0.69/v0.72/
-v0.74 byte-identical speed recovery (v0.74: audio
+(ZVX size unchanged in v0.59-v0.75 -- v0.59/v0.61/v0.63/
+v0.66/v0.68/v0.70/v0.71/v0.73/v0.75 are audio container
+bumps (v33/v34/v35/v36/v37/v38/v39/v40/v41) with video
+payloads unchanged, v0.60/v0.62/v0.64/v0.65/v0.67/
+v0.69/v0.72/v0.74 byte-identical speed recovery
+(v0.75: audio payload v15 mode 16 pitch segment/lag
+variants, piano 24-bit -0.140%, electronic 16-bit
+-0.105%, suite aggregate -0.034% vs level 13,
+0.934-0.973x FLAC-12 on the quoted signals, level-14
+encode 1.39-1.89x disclosed, decode neutral (0.98-1.02x); video
+byte-identical, default threads now min(16, online
+CPUs): on this 4-vCPU VM default-vs-default footage
+encode CPU 0.855x and ball 0.324x vs v0.74, pan decode
+wall ~1.11-1.17x disclosed, footage decode neutral;
+no new bench table times measured. v0.74: audio
 level-13 encode 0.79-0.97x v0.73 by shared
 weighted-coupling base caches + proven lower-bound
 caching of losing pitch trials, level 12 neutral,

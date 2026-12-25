@@ -11,7 +11,7 @@ decodes faster.
 
 | | |
 |---|---|
-| **Version** | v0.74 (container v40 with audio; v32/v3 video-only) |
+| **Version** | v0.75 (container v41 with audio; v32/v3 video-only) |
 | **Extension / magic** | `.zvx` / `ZVX1` |
 | **Implementation** | C11, no dependencies |
 | **License** | MIT |
@@ -255,6 +255,52 @@ ERR_BUFFER. Intra residuals are now wrapped modulo the
 alphabet size and unwrapped on decode (a no-op for every
 previously valid pixel, so bench output is unchanged);
 a correlated-noise regression test covers it.
+v0.75 adds container v41 for streams with audio
+(v1-v40 files still decode bit-exact): audio payload
+v15 at encode level 14, exact-chosen per frame against
+payload v14 and older, so no audio frame regresses and
+levels 0-13 are byte-identical to v0.74 (container v41
+for streams with audio; video-only files stay v32
+8-bit RGB / v3 HDR/alpha, byte-identical). One new
+entropy mode: mode 16, pitch-adaptive with segment/lag
+variants (per channel substream, variant 0 =
+2048-sample segments with lag <= 1024, variant 1 =
+4096-sample segments with lag <= 2048; the mode 13
+3-tap pitch filter and mode 4 adaptive substream,
+trialled over the full predictor candidate pool
+instead of only candidates 0 and 2), and weighted
+coupling also trials inner modes 5, 8, 12, 14 and 16.
+On the 10 s audio suite vs level 13: piano 24-bit
+-0.140%, electronic 16-bit -0.105%, live-room 16-bit
+-0.043%, music 16-bit -0.039%, suite aggregate
+-0.034% (11 of 23 signals improve, 12 identical,
+including rock and 24-bit music/speech); against
+FLAC-12 the level-14 payload totals are 0.973x (music
+16-bit), 0.971x (speech 16-bit), 0.944x (piano
+24-bit), 0.934x (ambient 16-bit). Trade-off disclosed:
+level-14 encode is 1.39-1.89x level 13 (two extra pitch
+variants over the full candidate pool plus extra
+weighted inner modes, interleaved A/B medians),
+decode neutral (0.98-1.02x). Video: byte-identical
+output, but the default thread count for the current
+8-bit RGB codec is now
+min(16, online CPUs) instead of always 16 (HDR/alpha
+and older-container codecs still default to 16; the cap was
+dead code since v0.45; explicit ZVX_THREADS 1-64 is
+honoured as before, machines with >=16 CPUs unchanged).
+On this 4-vCPU VM, default-vs-default paired medians vs
+v0.74: footage encode CPU 0.855x, ball 0.324x; via the
+env proxy (threads=4 vs default-16 on pristine) encode
+wall/CPU footage 0.868/0.886, texture 0.874/0.875, pan
+0.600/0.650, ball 0.324/0.319, noise 0.690/0.674, A/A
+control ~1.00. Disclosed regression: pan decode wall
+~1.11-1.17x (six coarse tile jobs quantise worse at 4
+threads); footage decode neutral. Pool hardening:
+targeted wakeups when a batch needs fewer workers than
+the pool holds, a nested-parallel_jobs deadlock guard,
+and a TSan-found pool_pid data race fixed (atomic).
+Bench sizes unchanged (footage 24,831,859 bytes,
+29.94% of raw, 0.85x FFV1).
 v0.74 is speed recovery only, bitstream unchanged, every
 output byte-identical to v0.73 (containers stay v40 with
 audio, v32/v3 video-only; bench sizes unchanged, footage
@@ -1361,9 +1407,16 @@ ideas that were measured and rejected, is in [SPEC.md](SPEC.md).
 
 ZVX is developed in small, measured, incremental releases
 (v0.2, v0.3, …), each one benchmarked against FFV1 and lossless
-x264rgb before it ships. Current state: **v0.74** — smaller than
+x264rgb before it ships. Current state: **v0.75** — smaller than
 FFV1 on real footage (0.85×), still slower; closing the speed
-gap is the active work. (v0.74 is byte-identical speed
+gap is the active work. (v0.75, container v41 with
+audio, adds pitch segment/lag-variant (mode 16) audio
+payload v15: piano 24-bit -0.140%, electronic 16-bit
+-0.105%, suite aggregate -0.034% vs v0.74 level 13,
+beating FLAC-12 by 2.7-6.6% on the quoted signals,
+level-14 encode 1.39-1.89x disclosed, decode neutral (0.98-1.02x);
+video unchanged, sizes unchanged.
+v0.74 is byte-identical speed
 recovery: audio level-13 encode 0.79-0.97x v0.73
 (shared weighted-coupling base caches, proven
 lower-bound caching of losing pitch trials), level 12
