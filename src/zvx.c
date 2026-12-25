@@ -1,12 +1,15 @@
-/* zvx.c - libzvx implementation (v0.73: container v40
- * for streams with audio, coded audio payload v14 /
- * entropy modes 14 (segmented pitch-adaptive: mode 11
- * segment predictors with the mode 13 3-tap pitch filter
- * on their residuals) and 15 (weighted coupling:
- * (base, other - floor(a*base/32)) with an inner entropy
- * mode) exact-chosen at encode level 13; video
- * unchanged, byte-identical video output; containers
- * v40/v32/v3. v0.72: speed recovery
+/* zvx.c - libzvx implementation (v0.74: speed recovery only,
+ * bitstream unchanged, byte-identical to v0.73 -- audio
+ * level-13 encode recovery, video persistent worker pool
+ * + texture combo; containers v40/v32/v3. v0.73:
+ * container v40 for streams with audio, coded audio
+ * payload v14 / entropy modes 14 (segmented
+ * pitch-adaptive: mode 11 segment predictors with the
+ * mode 13 3-tap pitch filter on their residuals) and 15
+ * (weighted coupling: (base, other - floor(a*base/32))
+ * with an inner entropy mode) exact-chosen at encode
+ * level 13; video unchanged; containers v40/v32/v3.
+ * v0.72: speed recovery
  * only, bitstream unchanged -- audio level-12 encode
  * shared pitch-trial preparation + mode-13 splice,
  * video binary-row memo in exact_cost; containers

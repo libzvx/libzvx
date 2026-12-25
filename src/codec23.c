@@ -259,8 +259,11 @@
 #endif
 #include <stdio.h>
 #include <stdlib.h>
-#if defined(_SC_NPROCESSORS_ONLN)
+#if defined(__unix__) || defined(__APPLE__)
 #include <unistd.h>
+#define ZVX_HAVE_UNISTD 1
+#else
+#define ZVX_HAVE_UNISTD 0
 #endif
 #include <string.h>
 #include <math.h>
@@ -10497,6 +10500,15 @@ static void ad_encode_tile_both(tile_enc_job *job, size_t n,
              job->win_scheme[0] == 6)
         ad_encode_tile_both_impl(job, n, s_out, s_cap, s_len,
                                  f_out, f_cap, f_len, 7, 6);
+    else if (job->win_scheme[2] == 2 &&
+             job->win_scheme[0] == 0)
+        /* v0.74: the textured-content winner pair; the
+         * impl's generic sign/flag context paths are the
+         * separate trials' exact calls (sign 2 does not
+         * read the WW-sign argument), so both streams are
+         * byte-identical to the split trials. */
+        ad_encode_tile_both_impl(job, n, s_out, s_cap, s_len,
+                                 f_out, f_cap, f_len, 2, 0);
     else {
         *s_len = sign_ad_encode_tile(job, n, s_out, s_cap);
         *f_len = flag_ad_encode_tile(job, n, f_out, f_cap);
@@ -12753,6 +12765,11 @@ DECODE_NEW_LOOP_IMPL2(decode_new_sparse_ylift_f3m1s3t0_sad, 3, 4, 3, 1, 3, 0, 4,
 DECODE_NEW_LOOP_IMPL2(decode_new_mixed_ylift_f4m7s3t0_sad, 0, 4, 4, 7, 3, 0, 4, 1)
 DECODE_NEW_LOOP_IMPL2(decode_new_mixed_ylift_f4m1s3t0_sad, 0, 4, 4, 1, 3, 0, 4, 1)
 DECODE_NEW_LOOP_IMPL2(decode_new_mixed_ylift_f3m1s3t0_sad, 0, 4, 3, 1, 3, 0, 4, 1)
+/* v0.74: f0/m0/s2/t0 is the textured-content winner combo;
+ * it used to fall back to the generic adaptive loop. */
+DECODE_NEW_LOOP_IMPL2(decode_new_intra_ylift_f0m0s2t0_sad, 1, 4, 0, 0, 2, 0, 4, 1)
+DECODE_NEW_LOOP_IMPL2(decode_new_sparse_ylift_f0m0s2t0_sad, 3, 4, 0, 0, 2, 0, 4, 1)
+DECODE_NEW_LOOP_IMPL2(decode_new_mixed_ylift_f0m0s2t0_sad, 0, 4, 0, 0, 2, 0, 4, 1)
 static const decode_new_fn decode_new_table_sad[ZVX_NDOM][4] = {
     { decode_new_mixed_rgb_sad, decode_new_intra_rgb_sad, decode_new_inter_rgb_sad, decode_new_sparse_rgb_sad },
     { decode_new_mixed_ycocg_sad, decode_new_intra_ycocg_sad, decode_new_inter_ycocg_sad, decode_new_sparse_ycocg_sad },
@@ -12761,14 +12778,16 @@ static const decode_new_fn decode_new_table_sad[ZVX_NDOM][4] = {
     { decode_new_mixed_ylift_sad, decode_new_intra_ylift_sad, decode_new_inter_ylift_sad, decode_new_sparse_ylift_sad },
 };
 /* Ylift spec combos x intra/sparse/mixed:
- * f4m7s8, f4m1s8, f3m1s8, f4m7s3, f4m1s3, f3m1s3. */
-static const decode_new_fn decode_spec_ylift_sad[6][3] = {
+ * f4m7s8, f4m1s8, f3m1s8, f4m7s3, f4m1s3, f3m1s3,
+ * f0m0s2 (v0.74). */
+static const decode_new_fn decode_spec_ylift_sad[7][3] = {
     { decode_new_intra_ylift_f4m7s8t0_sad, decode_new_sparse_ylift_f4m7s8t0_sad, decode_new_mixed_ylift_f4m7s8t0_sad },
     { decode_new_intra_ylift_f4m1s8t0_sad, decode_new_sparse_ylift_f4m1s8t0_sad, decode_new_mixed_ylift_f4m1s8t0_sad },
     { decode_new_intra_ylift_f3m1s8t0_sad, decode_new_sparse_ylift_f3m1s8t0_sad, decode_new_mixed_ylift_f3m1s8t0_sad },
     { decode_new_intra_ylift_f4m7s3t0_sad, decode_new_sparse_ylift_f4m7s3t0_sad, decode_new_mixed_ylift_f4m7s3t0_sad },
     { decode_new_intra_ylift_f4m1s3t0_sad, decode_new_sparse_ylift_f4m1s3t0_sad, decode_new_mixed_ylift_f4m1s3t0_sad },
     { decode_new_intra_ylift_f3m1s3t0_sad, decode_new_sparse_ylift_f3m1s3t0_sad, decode_new_mixed_ylift_f3m1s3t0_sad },
+    { decode_new_intra_ylift_f0m0s2t0_sad, decode_new_sparse_ylift_f0m0s2t0_sad, decode_new_mixed_ylift_f0m0s2t0_sad },
 };
 #if ZVX_HAVE_AVX2_RT
 #undef ZVX_DECODE_ATTR
@@ -12793,17 +12812,21 @@ DECODE_NEW_LOOP_IMPL2(decode_new_mixed_ylift_f4m1s3t0_sad_avx2, 0, 4, 4, 1, 3, 0
 DECODE_NEW_LOOP_IMPL2(decode_new_intra_ylift_f3m1s3t0_sad_avx2, 1, 4, 3, 1, 3, 0, 4, 1)
 DECODE_NEW_LOOP_IMPL2(decode_new_sparse_ylift_f3m1s3t0_sad_avx2, 3, 4, 3, 1, 3, 0, 4, 1)
 DECODE_NEW_LOOP_IMPL2(decode_new_mixed_ylift_f3m1s3t0_sad_avx2, 0, 4, 3, 1, 3, 0, 4, 1)
+DECODE_NEW_LOOP_IMPL2(decode_new_intra_ylift_f0m0s2t0_sad_avx2, 1, 4, 0, 0, 2, 0, 4, 1)
+DECODE_NEW_LOOP_IMPL2(decode_new_sparse_ylift_f0m0s2t0_sad_avx2, 3, 4, 0, 0, 2, 0, 4, 1)
+DECODE_NEW_LOOP_IMPL2(decode_new_mixed_ylift_f0m0s2t0_sad_avx2, 0, 4, 0, 0, 2, 0, 4, 1)
 #undef intra_pred3_i16_dec_new
 #undef intra_pred3_u8_dec_new
 #undef ZVX_DECODE_ATTR
 #define ZVX_DECODE_ATTR __attribute__((aligned(64)))
-static const decode_new_fn decode_spec_ylift_sad_avx2[6][3] = {
+static const decode_new_fn decode_spec_ylift_sad_avx2[7][3] = {
     { decode_new_intra_ylift_f4m7s8t0_sad_avx2, decode_new_sparse_ylift_f4m7s8t0_sad_avx2, decode_new_mixed_ylift_f4m7s8t0_sad_avx2 },
     { decode_new_intra_ylift_f4m1s8t0_sad_avx2, decode_new_sparse_ylift_f4m1s8t0_sad_avx2, decode_new_mixed_ylift_f4m1s8t0_sad_avx2 },
     { decode_new_intra_ylift_f3m1s8t0_sad_avx2, decode_new_sparse_ylift_f3m1s8t0_sad_avx2, decode_new_mixed_ylift_f3m1s8t0_sad_avx2 },
     { decode_new_intra_ylift_f4m7s3t0_sad_avx2, decode_new_sparse_ylift_f4m7s3t0_sad_avx2, decode_new_mixed_ylift_f4m7s3t0_sad_avx2 },
     { decode_new_intra_ylift_f4m1s3t0_sad_avx2, decode_new_sparse_ylift_f4m1s3t0_sad_avx2, decode_new_mixed_ylift_f4m1s3t0_sad_avx2 },
     { decode_new_intra_ylift_f3m1s3t0_sad_avx2, decode_new_sparse_ylift_f3m1s3t0_sad_avx2, decode_new_mixed_ylift_f3m1s3t0_sad_avx2 },
+    { decode_new_intra_ylift_f0m0s2t0_sad_avx2, decode_new_sparse_ylift_f0m0s2t0_sad_avx2, decode_new_mixed_ylift_f0m0s2t0_sad_avx2 },
 };
 #endif
 #if ZVX_CODEC25
@@ -12848,6 +12871,9 @@ DECODE_NEW_LOOP_IMPL2(decode_new_sparse_ylift_f3m1s3t0_fad, 3, 4, 3, 1, 3, 0, 4,
 DECODE_NEW_LOOP_IMPL2(decode_new_mixed_ylift_f4m7s3t0_fad, 0, 4, 4, 7, 3, 0, 4, 2)
 DECODE_NEW_LOOP_IMPL2(decode_new_mixed_ylift_f4m1s3t0_fad, 0, 4, 4, 1, 3, 0, 4, 2)
 DECODE_NEW_LOOP_IMPL2(decode_new_mixed_ylift_f3m1s3t0_fad, 0, 4, 3, 1, 3, 0, 4, 2)
+DECODE_NEW_LOOP_IMPL2(decode_new_intra_ylift_f0m0s2t0_fad, 1, 4, 0, 0, 2, 0, 4, 2)
+DECODE_NEW_LOOP_IMPL2(decode_new_sparse_ylift_f0m0s2t0_fad, 3, 4, 0, 0, 2, 0, 4, 2)
+DECODE_NEW_LOOP_IMPL2(decode_new_mixed_ylift_f0m0s2t0_fad, 0, 4, 0, 0, 2, 0, 4, 2)
 static const decode_new_fn decode_new_table_fad[ZVX_NDOM][4] = {
     { decode_new_mixed_rgb_fad, decode_new_intra_rgb_fad, decode_new_inter_rgb_fad, decode_new_sparse_rgb_fad },
     { decode_new_mixed_ycocg_fad, decode_new_intra_ycocg_fad, decode_new_inter_ycocg_fad, decode_new_sparse_ycocg_fad },
@@ -12856,14 +12882,16 @@ static const decode_new_fn decode_new_table_fad[ZVX_NDOM][4] = {
     { decode_new_mixed_ylift_fad, decode_new_intra_ylift_fad, decode_new_inter_ylift_fad, decode_new_sparse_ylift_fad },
 };
 /* Ylift spec combos x intra/sparse/mixed:
- * f4m7s8, f4m1s8, f3m1s8, f4m7s3, f4m1s3, f3m1s3. */
-static const decode_new_fn decode_spec_ylift_fad[6][3] = {
+ * f4m7s8, f4m1s8, f3m1s8, f4m7s3, f4m1s3, f3m1s3,
+ * f0m0s2 (v0.74). */
+static const decode_new_fn decode_spec_ylift_fad[7][3] = {
     { decode_new_intra_ylift_f4m7s8t0_fad, decode_new_sparse_ylift_f4m7s8t0_fad, decode_new_mixed_ylift_f4m7s8t0_fad },
     { decode_new_intra_ylift_f4m1s8t0_fad, decode_new_sparse_ylift_f4m1s8t0_fad, decode_new_mixed_ylift_f4m1s8t0_fad },
     { decode_new_intra_ylift_f3m1s8t0_fad, decode_new_sparse_ylift_f3m1s8t0_fad, decode_new_mixed_ylift_f3m1s8t0_fad },
     { decode_new_intra_ylift_f4m7s3t0_fad, decode_new_sparse_ylift_f4m7s3t0_fad, decode_new_mixed_ylift_f4m7s3t0_fad },
     { decode_new_intra_ylift_f4m1s3t0_fad, decode_new_sparse_ylift_f4m1s3t0_fad, decode_new_mixed_ylift_f4m1s3t0_fad },
     { decode_new_intra_ylift_f3m1s3t0_fad, decode_new_sparse_ylift_f3m1s3t0_fad, decode_new_mixed_ylift_f3m1s3t0_fad },
+    { decode_new_intra_ylift_f0m0s2t0_fad, decode_new_sparse_ylift_f0m0s2t0_fad, decode_new_mixed_ylift_f0m0s2t0_fad },
 };
 #if ZVX_HAVE_AVX2_RT
 #undef ZVX_DECODE_ATTR
@@ -12888,17 +12916,21 @@ DECODE_NEW_LOOP_IMPL2(decode_new_mixed_ylift_f4m1s3t0_fad_avx2, 0, 4, 4, 1, 3, 0
 DECODE_NEW_LOOP_IMPL2(decode_new_intra_ylift_f3m1s3t0_fad_avx2, 1, 4, 3, 1, 3, 0, 4, 2)
 DECODE_NEW_LOOP_IMPL2(decode_new_sparse_ylift_f3m1s3t0_fad_avx2, 3, 4, 3, 1, 3, 0, 4, 2)
 DECODE_NEW_LOOP_IMPL2(decode_new_mixed_ylift_f3m1s3t0_fad_avx2, 0, 4, 3, 1, 3, 0, 4, 2)
+DECODE_NEW_LOOP_IMPL2(decode_new_intra_ylift_f0m0s2t0_fad_avx2, 1, 4, 0, 0, 2, 0, 4, 2)
+DECODE_NEW_LOOP_IMPL2(decode_new_sparse_ylift_f0m0s2t0_fad_avx2, 3, 4, 0, 0, 2, 0, 4, 2)
+DECODE_NEW_LOOP_IMPL2(decode_new_mixed_ylift_f0m0s2t0_fad_avx2, 0, 4, 0, 0, 2, 0, 4, 2)
 #undef intra_pred3_i16_dec_new
 #undef intra_pred3_u8_dec_new
 #undef ZVX_DECODE_ATTR
 #define ZVX_DECODE_ATTR __attribute__((aligned(64)))
-static const decode_new_fn decode_spec_ylift_fad_avx2[6][3] = {
+static const decode_new_fn decode_spec_ylift_fad_avx2[7][3] = {
     { decode_new_intra_ylift_f4m7s8t0_fad_avx2, decode_new_sparse_ylift_f4m7s8t0_fad_avx2, decode_new_mixed_ylift_f4m7s8t0_fad_avx2 },
     { decode_new_intra_ylift_f4m1s8t0_fad_avx2, decode_new_sparse_ylift_f4m1s8t0_fad_avx2, decode_new_mixed_ylift_f4m1s8t0_fad_avx2 },
     { decode_new_intra_ylift_f3m1s8t0_fad_avx2, decode_new_sparse_ylift_f3m1s8t0_fad_avx2, decode_new_mixed_ylift_f3m1s8t0_fad_avx2 },
     { decode_new_intra_ylift_f4m7s3t0_fad_avx2, decode_new_sparse_ylift_f4m7s3t0_fad_avx2, decode_new_mixed_ylift_f4m7s3t0_fad_avx2 },
     { decode_new_intra_ylift_f4m1s3t0_fad_avx2, decode_new_sparse_ylift_f4m1s3t0_fad_avx2, decode_new_mixed_ylift_f4m1s3t0_fad_avx2 },
     { decode_new_intra_ylift_f3m1s3t0_fad_avx2, decode_new_sparse_ylift_f3m1s3t0_fad_avx2, decode_new_mixed_ylift_f3m1s3t0_fad_avx2 },
+    { decode_new_intra_ylift_f0m0s2t0_fad_avx2, decode_new_sparse_ylift_f0m0s2t0_fad_avx2, decode_new_mixed_ylift_f0m0s2t0_fad_avx2 },
 };
 #endif
 DECODE_NEW_LOOP_IMPL2(decode_new_mixed_rgb_ad, 0, 0, -1, -1, -1, -1, 4, 3)
@@ -12939,6 +12971,9 @@ DECODE_NEW_LOOP_IMPL2(decode_new_sparse_ylift_f3m1s3t0_ad, 3, 4, 3, 1, 3, 0, 4, 
 DECODE_NEW_LOOP_IMPL2(decode_new_mixed_ylift_f4m7s3t0_ad, 0, 4, 4, 7, 3, 0, 4, 3)
 DECODE_NEW_LOOP_IMPL2(decode_new_mixed_ylift_f4m1s3t0_ad, 0, 4, 4, 1, 3, 0, 4, 3)
 DECODE_NEW_LOOP_IMPL2(decode_new_mixed_ylift_f3m1s3t0_ad, 0, 4, 3, 1, 3, 0, 4, 3)
+DECODE_NEW_LOOP_IMPL2(decode_new_intra_ylift_f0m0s2t0_ad, 1, 4, 0, 0, 2, 0, 4, 3)
+DECODE_NEW_LOOP_IMPL2(decode_new_sparse_ylift_f0m0s2t0_ad, 3, 4, 0, 0, 2, 0, 4, 3)
+DECODE_NEW_LOOP_IMPL2(decode_new_mixed_ylift_f0m0s2t0_ad, 0, 4, 0, 0, 2, 0, 4, 3)
 static const decode_new_fn decode_new_table_ad[ZVX_NDOM][4] = {
     { decode_new_mixed_rgb_ad, decode_new_intra_rgb_ad, decode_new_inter_rgb_ad, decode_new_sparse_rgb_ad },
     { decode_new_mixed_ycocg_ad, decode_new_intra_ycocg_ad, decode_new_inter_ycocg_ad, decode_new_sparse_ycocg_ad },
@@ -12947,14 +12982,16 @@ static const decode_new_fn decode_new_table_ad[ZVX_NDOM][4] = {
     { decode_new_mixed_ylift_ad, decode_new_intra_ylift_ad, decode_new_inter_ylift_ad, decode_new_sparse_ylift_ad },
 };
 /* Ylift spec combos x intra/sparse/mixed:
- * f4m7s8, f4m1s8, f3m1s8, f4m7s3, f4m1s3, f3m1s3. */
-static const decode_new_fn decode_spec_ylift_ad[6][3] = {
+ * f4m7s8, f4m1s8, f3m1s8, f4m7s3, f4m1s3, f3m1s3,
+ * f0m0s2 (v0.74). */
+static const decode_new_fn decode_spec_ylift_ad[7][3] = {
     { decode_new_intra_ylift_f4m7s8t0_ad, decode_new_sparse_ylift_f4m7s8t0_ad, decode_new_mixed_ylift_f4m7s8t0_ad },
     { decode_new_intra_ylift_f4m1s8t0_ad, decode_new_sparse_ylift_f4m1s8t0_ad, decode_new_mixed_ylift_f4m1s8t0_ad },
     { decode_new_intra_ylift_f3m1s8t0_ad, decode_new_sparse_ylift_f3m1s8t0_ad, decode_new_mixed_ylift_f3m1s8t0_ad },
     { decode_new_intra_ylift_f4m7s3t0_ad, decode_new_sparse_ylift_f4m7s3t0_ad, decode_new_mixed_ylift_f4m7s3t0_ad },
     { decode_new_intra_ylift_f4m1s3t0_ad, decode_new_sparse_ylift_f4m1s3t0_ad, decode_new_mixed_ylift_f4m1s3t0_ad },
     { decode_new_intra_ylift_f3m1s3t0_ad, decode_new_sparse_ylift_f3m1s3t0_ad, decode_new_mixed_ylift_f3m1s3t0_ad },
+    { decode_new_intra_ylift_f0m0s2t0_ad, decode_new_sparse_ylift_f0m0s2t0_ad, decode_new_mixed_ylift_f0m0s2t0_ad },
 };
 #if ZVX_HAVE_AVX2_RT
 #undef ZVX_DECODE_ATTR
@@ -12979,17 +13016,21 @@ DECODE_NEW_LOOP_IMPL2(decode_new_mixed_ylift_f4m1s3t0_ad_avx2, 0, 4, 4, 1, 3, 0,
 DECODE_NEW_LOOP_IMPL2(decode_new_intra_ylift_f3m1s3t0_ad_avx2, 1, 4, 3, 1, 3, 0, 4, 3)
 DECODE_NEW_LOOP_IMPL2(decode_new_sparse_ylift_f3m1s3t0_ad_avx2, 3, 4, 3, 1, 3, 0, 4, 3)
 DECODE_NEW_LOOP_IMPL2(decode_new_mixed_ylift_f3m1s3t0_ad_avx2, 0, 4, 3, 1, 3, 0, 4, 3)
+DECODE_NEW_LOOP_IMPL2(decode_new_intra_ylift_f0m0s2t0_ad_avx2, 1, 4, 0, 0, 2, 0, 4, 3)
+DECODE_NEW_LOOP_IMPL2(decode_new_sparse_ylift_f0m0s2t0_ad_avx2, 3, 4, 0, 0, 2, 0, 4, 3)
+DECODE_NEW_LOOP_IMPL2(decode_new_mixed_ylift_f0m0s2t0_ad_avx2, 0, 4, 0, 0, 2, 0, 4, 3)
 #undef intra_pred3_i16_dec_new
 #undef intra_pred3_u8_dec_new
 #undef ZVX_DECODE_ATTR
 #define ZVX_DECODE_ATTR __attribute__((aligned(64)))
-static const decode_new_fn decode_spec_ylift_ad_avx2[6][3] = {
+static const decode_new_fn decode_spec_ylift_ad_avx2[7][3] = {
     { decode_new_intra_ylift_f4m7s8t0_ad_avx2, decode_new_sparse_ylift_f4m7s8t0_ad_avx2, decode_new_mixed_ylift_f4m7s8t0_ad_avx2 },
     { decode_new_intra_ylift_f4m1s8t0_ad_avx2, decode_new_sparse_ylift_f4m1s8t0_ad_avx2, decode_new_mixed_ylift_f4m1s8t0_ad_avx2 },
     { decode_new_intra_ylift_f3m1s8t0_ad_avx2, decode_new_sparse_ylift_f3m1s8t0_ad_avx2, decode_new_mixed_ylift_f3m1s8t0_ad_avx2 },
     { decode_new_intra_ylift_f4m7s3t0_ad_avx2, decode_new_sparse_ylift_f4m7s3t0_ad_avx2, decode_new_mixed_ylift_f4m7s3t0_ad_avx2 },
     { decode_new_intra_ylift_f4m1s3t0_ad_avx2, decode_new_sparse_ylift_f4m1s3t0_ad_avx2, decode_new_mixed_ylift_f4m1s3t0_ad_avx2 },
     { decode_new_intra_ylift_f3m1s3t0_ad_avx2, decode_new_sparse_ylift_f3m1s3t0_ad_avx2, decode_new_mixed_ylift_f3m1s3t0_ad_avx2 },
+    { decode_new_intra_ylift_f0m0s2t0_ad_avx2, decode_new_sparse_ylift_f0m0s2t0_ad_avx2, decode_new_mixed_ylift_f0m0s2t0_ad_avx2 },
 };
 #endif
 #endif /* ZVX_CODEC25 */
@@ -14072,18 +14113,28 @@ static void ZVX_DECODE_ATTR decode_tile_job(void *arg)
                 if (!job->ent_mode || lanes != 4)
                     return;
                 if (dom == DOM_YLIFT &&
-                    (job->win_scheme[2] == 3 ||
-                     job->win_scheme[2] == 8) &&
                     job->win_scheme[3] == 0 && tile_mode != 2 &&
-                    ((job->win_scheme[0] == 4 &&
-                      (job->win_scheme[1] == 1 ||
-                       job->win_scheme[1] == 7)) ||
-                     (job->win_scheme[0] == 3 &&
-                      job->win_scheme[1] == 1))) {
-                    int combo = (job->win_scheme[2] == 3 ? 3 : 0) +
-                                (job->win_scheme[0] == 3 ? 2
-                                 : job->win_scheme[1] == 7 ? 0
-                                                           : 1);
+                    (((job->win_scheme[2] == 3 ||
+                       job->win_scheme[2] == 8) &&
+                      ((job->win_scheme[0] == 4 &&
+                        (job->win_scheme[1] == 1 ||
+                         job->win_scheme[1] == 7)) ||
+                       (job->win_scheme[0] == 3 &&
+                        job->win_scheme[1] == 1))) ||
+                     /* v0.74: textured-content combo */
+                     (job->win_scheme[0] == 0 &&
+                      job->win_scheme[1] == 0 &&
+                      job->win_scheme[2] == 2))) {
+                    int combo = job->win_scheme[0] == 0
+                                ? 6
+                                : (job->win_scheme[2] == 3
+                                       ? 3
+                                       : 0) +
+                                      (job->win_scheme[0] == 3
+                                           ? 2
+                                       : job->win_scheme[1] == 7
+                                           ? 0
+                                           : 1);
                     int mi = tile_mode == 1 ? 0
                              : tile_mode == 3 ? 1
                                               : 2;
@@ -14292,7 +14343,12 @@ static long thread_count(void)
         if (end != env && v >= 1 && v <= 64)
             return v;
     }
-#if defined(_SC_NPROCESSORS_ONLN)
+#if 0 /* was #if defined(_SC_NPROCESSORS_ONLN), but that macro
+       * is only defined by <unistd.h>, which was included
+       * behind the same test -- the cap never compiled in,
+       * and every release since v0.45 (incl. the v0.74 pool
+       * measurements) ran with the default cap of 16.
+       * Enabling it is a separate measured change. */
     /* Default cap at the online CPU count (v0.45 speed):
      * spawning the full 16 workers on a small machine
      * oversubscribes every phase (the calling thread also
@@ -14335,10 +14391,173 @@ static void parallel_run(parallel_arg *a)
         a->fn(a->jobs + i * a->job_size);
 }
 
+static _Thread_local int pool_is_worker;
+
 static void *parallel_thread(void *arg)
 {
+    /* Mark spawn-path workers too: a nested parallel_jobs
+     * from any worker must take the spawn path, never
+     * re-enter the pool and wait on its own ancestor
+     * batch. */
+    pool_is_worker = 1;
     parallel_run((parallel_arg *)arg);
     return NULL;
+}
+
+
+/* Persistent worker pool (v0.74 speed): parallel_jobs used
+ * to spawn and join fresh workers for every phase of every
+ * frame. The spawn/join itself is cheap; the real cost is
+ * that each fresh worker starts with cold thread-local
+ * state (the exact-cost memo tables, adaptive-model state
+ * and tile arenas are all TLS), so phases repeatedly paid
+ * cache/TLB warm-up and TLS allocation. Measured on
+ * footage encode at the default thread count: wall and CPU
+ * both ~0.67x with the pool. Workers are spawned lazily up
+ * to the largest worker count any batch asks for and then
+ * reused; a ticket count wakes only as many as the batch
+ * can use. Batches are serialised against each other (a
+ * concurrent caller's batch waits for the running one --
+ * batches are short phases, and job results are merged in
+ * job order either way, so output bytes never depend on
+ * scheduling). A nested call from a pool worker falls back
+ * to the spawn path below. ZVX_POOL=0 restores the
+ * spawn-per-phase behaviour (measurement switch). */
+static pthread_mutex_t pool_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t pool_cv = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t pool_done_cv = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t pool_busy_cv = PTHREAD_COND_INITIALIZER;
+static parallel_arg *pool_arg;
+static unsigned pool_gen;
+static int pool_workers, pool_active, pool_tickets, pool_busy;
+#if ZVX_HAVE_UNISTD
+static pid_t pool_pid;
+#endif
+static _Atomic int pool_enabled = -1;
+#if ZVX_HAVE_UNISTD
+/* Fork: the workers do not exist in the child. Reset in
+ * the atfork child handler (single-threaded there, so no
+ * reset race); the getpid check in parallel_jobs_pool is
+ * a belt-and-braces fallback. Forking mid-batch remains
+ * unsupported, as with any threaded library state. */
+static void pool_atfork_child(void)
+{
+    pool_workers = 0;
+    pool_active = 0;
+    pool_tickets = 0;
+    pool_busy = 0;
+    pool_gen = 0;
+    pthread_mutex_init(&pool_mu, NULL);
+    pthread_cond_init(&pool_cv, NULL);
+    pthread_cond_init(&pool_done_cv, NULL);
+    pthread_cond_init(&pool_busy_cv, NULL);
+    pool_pid = getpid();
+}
+static pthread_once_t pool_once = PTHREAD_ONCE_INIT;
+static void pool_register_atfork(void)
+{
+    pthread_atfork(NULL, NULL, pool_atfork_child);
+}
+#endif
+
+static void *pool_thread(void *unused)
+{
+    unsigned seen = 0;
+    (void)unused;
+    pool_is_worker = 1;
+    pthread_mutex_lock(&pool_mu);
+    for (;;) {
+        parallel_arg *a;
+        while (pool_gen == seen)
+            pthread_cond_wait(&pool_cv, &pool_mu);
+        seen = pool_gen;
+        if (pool_tickets == 0)
+            continue; /* more workers than this batch needs */
+        pool_tickets--;
+        a = pool_arg;
+        pthread_mutex_unlock(&pool_mu);
+        parallel_run(a);
+        pthread_mutex_lock(&pool_mu);
+        if (--pool_active == 0)
+            pthread_cond_signal(&pool_done_cv);
+    }
+    return NULL;
+}
+
+static int parallel_jobs_pool(void *jobs, size_t job_size,
+                              size_t njobs, void (*fn)(void *),
+                              long max_threads)
+{
+    size_t t = njobs < (size_t)max_threads ? njobs
+                                           : (size_t)max_threads;
+    parallel_arg arg;
+    int want = (int)t - 1;
+    int en = atomic_load_explicit(&pool_enabled,
+                                  memory_order_relaxed);
+    if (en < 0) {
+        const char *e = getenv("ZVX_POOL");
+        en = e == NULL || strcmp(e, "0") != 0;
+        atomic_store_explicit(&pool_enabled, en,
+                              memory_order_relaxed);
+    }
+    if (!en || want <= 0 || pool_is_worker)
+        return 0;
+#if ZVX_HAVE_UNISTD
+    pthread_once(&pool_once, pool_register_atfork);
+#endif
+#if ZVX_HAVE_UNISTD
+    if (pool_pid != 0 && pool_pid != getpid()) {
+        /* Forked after the pool started: the workers do
+         * not exist in this process. Reset to a fresh
+         * pool (the mutex/condvars are reinitialised;
+         * forking mid-batch remains unsupported, as with
+         * any threaded library state). */
+        pool_workers = 0;
+        pool_active = 0;
+        pool_tickets = 0;
+        pool_busy = 0;
+        pool_gen = 0;
+        pthread_mutex_init(&pool_mu, NULL);
+        pthread_cond_init(&pool_cv, NULL);
+        pthread_cond_init(&pool_done_cv, NULL);
+        pthread_cond_init(&pool_busy_cv, NULL);
+    }
+    pool_pid = getpid();
+#endif
+    arg.jobs = (char *)jobs;
+    arg.job_size = job_size;
+    arg.count = njobs;
+    arg.fn = fn;
+    atomic_init(&arg.next, 0);
+    pthread_mutex_lock(&pool_mu);
+    while (pool_busy)
+        pthread_cond_wait(&pool_busy_cv, &pool_mu);
+    while (pool_workers < want) {
+        pthread_t th;
+        if (pthread_create(&th, NULL, pool_thread, NULL) != 0)
+            break;
+        pthread_detach(th);
+        pool_workers++;
+    }
+    if (pool_workers == 0) {
+        pthread_mutex_unlock(&pool_mu);
+        return 0;
+    }
+    pool_busy = 1;
+    pool_arg = &arg;
+    pool_tickets = pool_workers < want ? pool_workers : want;
+    pool_active = pool_tickets;
+    pool_gen++;
+    pthread_cond_broadcast(&pool_cv);
+    pthread_mutex_unlock(&pool_mu);
+    parallel_run(&arg);
+    pthread_mutex_lock(&pool_mu);
+    while (pool_active != 0)
+        pthread_cond_wait(&pool_done_cv, &pool_mu);
+    pool_busy = 0;
+    pthread_cond_broadcast(&pool_busy_cv);
+    pthread_mutex_unlock(&pool_mu);
+    return 1;
 }
 
 /* Run fn over njobs job structs of job_size bytes, threaded
@@ -14355,6 +14574,9 @@ static void parallel_jobs(void *jobs, size_t job_size, size_t njobs,
             fn((char *)jobs + i * job_size);
         return;
     }
+    if (parallel_jobs_pool(jobs, job_size, njobs, fn,
+                           max_threads))
+        return;
     t = njobs < (size_t)max_threads ? njobs : (size_t)max_threads;
     {
         /* Stack arrays (v0.20): thread_count caps t at 64.

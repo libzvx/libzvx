@@ -11,7 +11,7 @@ decodes faster.
 
 | | |
 |---|---|
-| **Version** | v0.73 (container v40 with audio; v32/v3 video-only) |
+| **Version** | v0.74 (container v40 with audio; v32/v3 video-only) |
 | **Extension / magic** | `.zvx` / `ZVX1` |
 | **Implementation** | C11, no dependencies |
 | **License** | MIT |
@@ -255,6 +255,49 @@ ERR_BUFFER. Intra residuals are now wrapped modulo the
 alphabet size and unwrapped on decode (a no-op for every
 previously valid pixel, so bench output is unchanged);
 a correlated-noise regression test covers it.
+v0.74 is speed recovery only, bitstream unchanged, every
+output byte-identical to v0.73 (containers stay v40 with
+audio, v32/v3 video-only; bench sizes unchanged, footage
+24,831,859 bytes, 29.94% of raw, 0.85x FFV1). Audio:
+level-13 encode 0.791x (rock) to 0.971x (mono speech)
+v0.73, paired-median interleaved A/B (piano 24-bit
+0.875x, live-room 0.895x, music 0.896x, electronic
+0.901x, ambient 0.871x) -- the weighted-coupling base
+channel is exactly the plain L/R channel already
+trialled, so it now shares those trial caches instead
+of regenerating candidates and re-encoding inner
+trials per form (the mode 13 pitch trial keeps its own
+cache ids: its lag provenance differs); losing pitch
+trials cache a proven lower bound instead of re-running
+per coupling, mode 14 is interval-costed before encode,
+and the weighted gain search aborts provably. That
+recovers a good part of the v0.73 level-13 overhead
+(rock's 1.79x level 12 becomes ~1.42x, cross-run
+estimate); level 12 neutral, decode untouched. Video:
+parallel phases now run on a persistent worker pool
+instead of spawning and joining fresh workers per phase
+per frame -- the spawn was cheap, but each fresh worker
+repaid cold thread-local memo/model/arena state, to
+the point that default-thread footage encode cost more
+CPU than single-thread. Same-binary attribution
+(ZVX_POOL=0 restores spawn-per-phase), default threads,
+paired medians: footage encode 0.617x wall / 0.670x
+CPU, texture 0.681x / 0.686x, pan 0.637x / 0.681x;
+decode footage 0.944x wall / 0.968x CPU, pan 0.952x /
+0.896x, texture neutral. Trade-offs disclosed: once a
+multithreaded phase runs, detached workers live for
+the process lifetime (opt out with ZVX_POOL=0; up to
+63 per codec translation unit after a ZVX_THREADS=64
+batch, never shrunk), and
+parallel phases from concurrent encoder/decoder
+instances serialise against each other instead of
+overlapping. Plus two single-thread texture wins: a
+specialised decode loop for its winning scheme combo
+f0/m0/s2/t0 (previously the generic adaptive loop,
+87% of texture decode; 0.960x CPU) and a combined
+sign+flag adaptive encode trial for (sign 2, flag 0)
+(0.983x CPU); footage decode single-thread pooled
+neutral, disclosed.
 v0.73 adds container v40 for streams with audio
 (v1-v39 files still decode bit-exact): audio payload
 v14 at encode level 13, exact-chosen per frame against
@@ -1318,9 +1361,20 @@ ideas that were measured and rejected, is in [SPEC.md](SPEC.md).
 
 ZVX is developed in small, measured, incremental releases
 (v0.2, v0.3, …), each one benchmarked against FFV1 and lossless
-x264rgb before it ships. Current state: **v0.73** — smaller than
+x264rgb before it ships. Current state: **v0.74** — smaller than
 FFV1 on real footage (0.85×), still slower; closing the speed
-gap is the active work. (v0.73, container v40 with
+gap is the active work. (v0.74 is byte-identical speed
+recovery: audio level-13 encode 0.79-0.97x v0.73
+(shared weighted-coupling base caches, proven
+lower-bound caching of losing pitch trials), level 12
+neutral, decode untouched; video default-thread encode
+0.62-0.68x wall on footage/texture/pan from a
+persistent worker pool (ZVX_POOL=0 opts out; workers
+live for the process lifetime and concurrent
+instances' phases serialise, disclosed), texture
+decode 0.960x / encode 0.983x single-thread, sizes
+unchanged.
+v0.73, container v40 with
 audio, adds segmented pitch-adaptive (mode 14) and
 weighted-coupling (mode 15) audio payload v14: piano
 24-bit -1.08%, live-room -0.17%, suite aggregate

@@ -11,7 +11,7 @@ extern "C" {
 #endif
 
 #define ZVX_VERSION_MAJOR 0
-#define ZVX_VERSION_MINOR 73
+#define ZVX_VERSION_MINOR 74
 #define ZVX_VERSION_PATCH 0
 
 /* Magic bytes at the start of every .zvx file: "ZVX1" */
@@ -93,10 +93,27 @@ typedef struct {
 typedef struct zvx_encoder zvx_encoder;
 typedef struct zvx_decoder zvx_decoder;
 
-/* Library version as "0.73.0". */
+/* Library version as "0.74.0". */
 const char *zvx_version_string(void);
 
-/* --- Encoder (v0.73: container v40 for streams with
+/* --- Encoder (v0.74: speed recovery only, bitstream
+ * unchanged, every output byte-identical to v0.73 --
+ * audio level-13 encode 0.79-0.97x v0.73 (weighted-
+ * coupling base channels share the plain couplings'
+ * trial caches, proven lower-bound caching of losing
+ * pitch trials, mode 14 interval costing; level 12
+ * neutral, decode untouched); video default-thread
+ * encode 0.62-0.68x wall on footage/texture/pan
+ * (persistent worker pool for parallel phases instead
+ * of spawn/join per phase, so thread-local memo/model/
+ * arena state stays warm; ZVX_POOL=0 restores spawn-
+ * per-phase; batches from concurrent callers serialise
+ * and detached workers live for the process lifetime),
+ * texture decode 0.960x / encode 0.983x single-thread
+ * (specialised f0/m0/s2/t0 decode combo, combined
+ * sign+flag adaptive trial). Container stays v40 with
+ * audio, v32/v3 video-only.
+ * v0.73: container v40 for streams with
  * audio -- coded audio payload v14 (entropy modes 14
  * segmented pitch-adaptive and 15 weighted coupling)
  * exact-chosen at encode level 13, so no audio frame
@@ -393,7 +410,8 @@ void zvx_decoder_destroy(zvx_decoder *dec);
  * 35 (v0.63-v0.65 with audio; same video dispatch),
  * 34 (v0.61/v0.62 with audio; same video dispatch),
  * 33 (v0.59/v0.60 with audio; same video dispatch),
- * 32 (v0.58 8-bit RGB, v25 payload codec),
+ * 32 (v0.58 8-bit RGB and video-only 8-bit RGB
+ * v0.59-v0.74, v25 payload codec),
  * 31 (v0.56/v0.57 with audio; v24 payload codec for
  * 8-bit RGB, v3 payload codec for HDR/alpha),
  * 30 (v0.55 8-bit RGB, v24 payload codec),

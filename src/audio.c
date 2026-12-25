@@ -4181,13 +4181,33 @@ static void apply_coupling(const int32_t *chan, int32_t *work,
  * adaptive substreams for a repeated stream are exact
  * duplicates and are cached instead of recomputed
  * (encode speed only; every cached value is the value
- * the uncached path would produce). */
+ * the uncached path would produce). The weighted
+ * couplings 4/5 (mode 15) are (R, side) and (L, side):
+ * their base channel is exactly the R/L stream at the
+ * same depth already costed and trialled under
+ * couplings 0-3, so it reuses ids 1/0 and every cache
+ * keyed by data_id (costing, Hann autocorrelation,
+ * extra candidates, segment candidates, waste/shift
+ * costing, finished adaptive substreams and proven
+ * lower bounds) hits instead of
+ * regenerating the same candidates and re-encoding the
+ * same substreams for the inner modes 4/11 (the mode
+ * 13 pitch trial keeps ids 5/7 for its caches; see
+ * the trial loop). Only the side channels are new
+ * streams (ids 6 and 8). A cache hit is exact for the
+ * same reason as couplings 0-3: candidate pools are
+ * functions of the stream, its depth and the cached
+ * costing, and every cached substream/lower bound is
+ * checked against the current trial bound before use,
+ * so the emitted payload is byte-identical. */
 static int stereo_data_id(int coupling, int c)
 {
     static const int ids[4][2] = { { 0, 1 }, { 2, 3 },
                                    { 0, 4 }, { 1, 3 } };
-    if (coupling > 3)
-        return 5 + (coupling - 4) * 2 + c;
+    if (coupling == 4)
+        return c == 0 ? 1 : 6;
+    if (coupling == 5)
+        return c == 0 ? 0 : 8;
     return ids[coupling][c];
 }
 
@@ -4215,6 +4235,15 @@ typedef struct {
     size_t w;     /* exact substream length, 0 if unknown */
     int delta;    /* write-through excess when w is exact */
     size_t lb;    /* proven lower bound: true length > lb */
+    size_t lb_alt; /* pitch extra candidate only: bound
+                    * proven with lags searched on the
+                    * extra candidate's own residuals,
+                    * where lb is the bound with lags
+                    * searched on candidate 0's residuals.
+                    * The two lag sources can produce
+                    * different substreams, so a bound
+                    * from one must not skip a trial
+                    * using the other. */
     size_t clo, chi; /* proven length interval, 0 if none */
     int cdelta_lo, cdelta_hi;
     uint8_t *bytes;
@@ -4261,6 +4290,7 @@ static adapt_cache_entry *adapt_cache_entry_for(
     ce->w = 0;
     ce->delta = 0;
     ce->lb = 0;
+    ce->lb_alt = 0;
     ce->clo = ce->chi = 0;
     ce->cdelta_lo = ce->cdelta_hi = 0;
     ce->bytes = NULL;
@@ -4332,6 +4362,7 @@ static adapt_cache_entry *adapt_cache_entry_variant(
     ce->w = 0;
     ce->delta = 0;
     ce->lb = 0;
+    ce->lb_alt = 0;
     ce->clo = ce->chi = 0;
     ce->cdelta_lo = ce->cdelta_hi = 0;
     ce->bytes = NULL;
@@ -4442,7 +4473,10 @@ static double pitch_proxy(int64_t r)
     bl = bitlen64(m);
     return bl + (double)(m >> (bl > 3 ? bl - 3 : 0)) / 8.0;
 }
-static void pitch_search_lags(const int64_t *e, size_t rn,
+/* Returns 0, or -1 on allocation failure (lags left
+ * zeroed, as before; callers must not cache a proven
+ * lower bound from a trial that failed this way). */
+static int pitch_search_lags(const int64_t *e, size_t rn,
                               int order, size_t n, int *lags)
 {
     size_t nseg = (n + PITCH_SEG - 1) / PITCH_SEG, s;
@@ -4455,7 +4489,7 @@ static void pitch_search_lags(const int64_t *e, size_t rn,
     if (clip == NULL || prefix == NULL) {
         free(clip);
         free(prefix);
-        return;
+        return -1;
     }
     for (s = 0; s < nseg; s++) {
         size_t rs = s * PITCH_SEG > (size_t)order
@@ -4548,6 +4582,7 @@ static void pitch_search_lags(const int64_t *e, size_t rn,
     }
     free(clip);
     free(prefix);
+    return 0;
 }
 /* Shared pitch-trial preparation (v0.72, encode speed
  * only): the mode 12 and mode 13 trials of one channel
@@ -4610,13 +4645,22 @@ static void free_pitch_preps(pitch_prep *preps[10][2])
                 free(preps[a][b]);
             }
 }
+/* On a zero return, *lb_out is a proven lower bound
+ * (true finished length > *lb_out; SIZE_MAX when the
+ * trial deterministically never emits for this stream
+ * and candidate, whatever w_max), or 0 when the failure
+ * proves nothing (allocation failure, or w_max < 8).
+ * The caller caches it in the adaptive cache so a
+ * repeated stream skips the trial exactly; see the
+ * trial loop for the candidate-0 lag-state exception. */
 static size_t pitch_trial_channel(const int32_t *x, size_t n,
                                   int depth, int waste,
                                   const adapt_cand *cand,
                                   size_t w_max, uint8_t *out,
                                   int *lags, int *lags_done,
                                   int taps3, int *delta_out,
-                                  pitch_prep *prep)
+                                  pitch_prep *prep,
+                                  size_t *lb_out)
 {
     size_t rn, nseg, s, i, prefix;
     int64_t *e, *f;
@@ -4627,9 +4671,13 @@ static size_t pitch_trial_channel(const int32_t *x, size_t n,
     size_t lo, hi, w;
     int dlo, dhi, rc;
     int hist12 = 1; /* filtered history == mode 12's */
+    *lb_out = 0;
     if (cand->type == 5 || (size_t)cand->order >= n ||
-        n < 2048 || n > 262144 || w_max < 8)
+        n < 2048 || n > 262144 || w_max < 8) {
+        if (w_max >= 8)
+            *lb_out = (size_t)-1;
         return 0;
+    }
     rn = n - (size_t)cand->order;
     nseg = (n + PITCH_SEG - 1) / PITCH_SEG;
     if (prep != NULL &&
@@ -4694,7 +4742,18 @@ static size_t pitch_trial_channel(const int32_t *x, size_t n,
     }
 have_e:
     if (!*lags_done) {
-        pitch_search_lags(e, rn, cand->order, n, lags);
+        if (pitch_search_lags(e, rn, cand->order, n,
+                              lags) != 0) {
+            /* Allocation failure: lags stay zeroed and
+             * lags_done set, exactly as before, but no
+             * lower bound is proven. */
+            *lags_done = 1;
+            if (prep == NULL) {
+                free(e);
+                free(f);
+            }
+            return 0;
+        }
         *lags_done = 1;
     }
     if (prep != NULL) {
@@ -4961,6 +5020,9 @@ have_e:
         }
     }
     if (!any || tot_best > tot_base * 0.9985) {
+        /* Deterministic in the stream/candidate/lags:
+         * this trial never emits, whatever w_max. */
+        *lb_out = (size_t)-1;
         if (prep == NULL) {
             free(e);
             free(f);
@@ -4978,6 +5040,9 @@ have_e:
                   (have ? (seg3[s] ? 3 : 1) : 0);
     }
     if (prefix + 3 > w_max) {
+        /* Finished length is prefix plus an adaptive
+         * substream of at least 3 bytes. */
+        *lb_out = w_max;
         if (prep == NULL) {
             free(e);
             free(f);
@@ -4998,8 +5063,10 @@ have_e:
              * w_max + 4 and may return a finished length
              * above w_max (the caller then rejects it but
              * caches it); mirror that bound exactly. */
-            if (w13 > w_max + 4)
+            if (w13 > w_max + 4) {
+                *lb_out = w13 - 1;
                 return 0;
+            }
             out[0] = (uint8_t)waste;
             for (s = 0; s < nseg; s++) {
                 int have = gains[s][0] || gains[s][1] ||
@@ -5022,6 +5089,10 @@ have_e:
                                prefix, f, &done_flag, NULL,
                                NULL, &lo, &hi, &dlo, &dhi);
     if (rc <= 0) {
+        /* rc == 0: proven ideal-length interval lies
+         * above w_max. rc < 0 proves nothing. */
+        if (rc == 0)
+            *lb_out = w_max;
         if (prep == NULL) {
             free(e);
             free(f);
@@ -5072,6 +5143,8 @@ have_e:
         free(e);
         free(f);
     }
+    if (w == 0)
+        *lb_out = w_max; /* encode abort past the cap */
     return w ? prefix + w : 0;
 }
 
@@ -5086,11 +5159,13 @@ have_e:
  * (warmup is segment 0's order samples) coding the
  * pitch-filtered residuals. Exact-chosen per frame
  * against the level 12 result. */
+/* *lb_out as in pitch_trial_channel. */
 static size_t pitch_seg_trial_channel(const int32_t *x, size_t n,
                                       int depth, int waste,
                                       const seg_cands *seg,
                                       size_t w_max, uint8_t *out,
-                                      int *delta_out)
+                                      int *delta_out,
+                                      size_t *lb_out)
 {
     size_t rn, nseg, s, i, prefix, pos;
     int order0 = seg->cand[0].order;
@@ -5101,9 +5176,13 @@ static size_t pitch_seg_trial_channel(const int32_t *x, size_t n,
     int any = 0, done_flag = 1;
     double tot_base = 0, tot_best = 0;
     size_t w;
+    *lb_out = 0;
     if (seg->seg_len != PITCH_SEG || (size_t)order0 >= n ||
-        n < 2048 || n > 262144 || w_max < 8)
+        n < 2048 || n > 262144 || w_max < 8) {
+        if (w_max >= 8)
+            *lb_out = (size_t)-1;
         return 0;
+    }
     rn = n - (size_t)order0;
     nseg = (n + PITCH_SEG - 1) / PITCH_SEG;
     e = (int64_t *)malloc(rn * sizeof(int64_t));
@@ -5120,7 +5199,11 @@ static size_t pitch_seg_trial_channel(const int32_t *x, size_t n,
                predict_r(x, idx, sc->type, sc->coef, sc->order,
                          sc->shift, 1);
     }
-    pitch_search_lags(e, rn, order0, n, lags);
+    if (pitch_search_lags(e, rn, order0, n, lags) != 0) {
+        free(e);
+        free(f);
+        return 0; /* allocation failure: nothing proven */
+    }
     for (s = 0; s < nseg; s++) {
         size_t rs = s * PITCH_SEG > (size_t)order0
                         ? s * PITCH_SEG - (size_t)order0 : 0;
@@ -5312,6 +5395,7 @@ static size_t pitch_seg_trial_channel(const int32_t *x, size_t n,
         }
     }
     if (!any || tot_best > tot_base * 0.9985) {
+        *lb_out = (size_t)-1; /* never emits, see above */
         free(e);
         free(f);
         return 0;
@@ -5331,9 +5415,30 @@ static size_t pitch_seg_trial_channel(const int32_t *x, size_t n,
                   (have ? (seg3[s] ? 3 : 1) : 0);
     }
     if (prefix + 3 > w_max) {
+        *lb_out = w_max;
         free(e);
         free(f);
         return 0;
+    }
+    {
+        /* Ideal-length interval first, as in
+         * pitch_trial_channel: a trial whose proven
+         * interval lies above w_max skips the
+         * arithmetic encode entirely (the interval is
+         * about a byte wide, so this is nearly always
+         * decisive for a losing trial). */
+        size_t lo, hi;
+        int dlo, dhi, rc = cost_channel_adaptive(
+            x, n, depth, &seg->cand[0], 4, w_max, prefix,
+            f, &done_flag, NULL, NULL, &lo, &hi, &dlo,
+            &dhi);
+        if (rc <= 0) {
+            if (rc == 0)
+                *lb_out = w_max;
+            free(e);
+            free(f);
+            return 0;
+        }
     }
     out[0] = (uint8_t)waste;
     pos = 1;
@@ -5376,6 +5481,8 @@ static size_t pitch_seg_trial_channel(const int32_t *x, size_t n,
                                 NULL, NULL, delta_out);
     free(e);
     free(f);
+    if (w == 0)
+        *lb_out = w_max; /* encode abort past the cap */
     return w ? prefix + w : 0;
 }
 
@@ -5816,25 +5923,97 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
          * odd gain destroys the waste the wasted-bits
          * modes exploit, and measured gains there were
          * zero. */
-        int form, a;
+        int form;
+        /* First-difference correlation, used only to
+         * order the gain evaluations below (the result
+         * is independent of the order; see there). */
+        double s_ll = 0, s_rr = 0, s_lr = 0;
+        for (i = 1; i < n; i++) {
+            double dl = (double)chan[i] - (double)chan[i - 1];
+            double dr = (double)chan[n + i] -
+                        (double)chan[n + i - 1];
+            s_ll += dl * dl;
+            s_rr += dr * dr;
+            s_lr += dl * dr;
+        }
         for (form = 0; form < 2; form++) {
             const int32_t *base = chan + (form ? 0 : n);
             const int32_t *oth = chan + (form ? n : 0);
-            double best = -1;
-            int besta = 32;
-            for (a = -64; a <= 63; a++) {
-                double proxy = 0;
-                int64_t prev = (int64_t)oth[0] -
-                    floor_shift((int64_t)a * base[0], 5);
-                for (i = 1; i < n; i++) {
-                    int64_t side = (int64_t)oth[i] -
-                        floor_shift((int64_t)a * base[i], 5);
-                    proxy += pitch_proxy(side - prev);
-                    prev = side;
-                }
-                if (best < 0 || proxy < best) {
-                    best = proxy;
-                    besta = a;
+            /* Exact integer form of the proxy sum:
+             * pitch_proxy(r) is a multiple of 1/8, and
+             * 8 * pitch_proxy(r) is 4 for r == 0 and
+             * 8 * bitlen(|r|) + (|r| >> max(bitlen-3, 0))
+             * otherwise, so ordering and ties of the
+             * integer sum are exactly those of the
+             * double sum. Gains are evaluated starting
+             * from the correlation estimate and expanding
+             * outward, with the original tie rule (the
+             * smallest a among minimisers wins) applied
+             * explicitly, and a gain's scan aborts once
+             * its partial sum plus the minimum possible
+             * remainder (4 per remaining term) proves it
+             * cannot replace the incumbent: final >=
+             * partial + 4 * remaining, so aborting at
+             * >= best (a > besta, needs strictly
+             * smaller) or > best (a < besta, a tie would
+             * replace) never changes the chosen gain. */
+            uint64_t best = (uint64_t)-1;
+            int besta = 32, d, aest;
+            double den = form ? s_ll : s_rr;
+            double est = den > 0 ? 32.0 * s_lr / den : 0;
+            aest = est >= 0 ? (int)(est + 0.5)
+                            : -(int)(-est + 0.5);
+            if (aest < -64)
+                aest = -64;
+            if (aest > 63)
+                aest = 63;
+            for (d = 0; d <= 127; d++) {
+                int cand_a[2], ncand_a = 0, ai2;
+                cand_a[ncand_a++] = aest + d;
+                if (d > 0)
+                    cand_a[ncand_a++] = aest - d;
+                for (ai2 = 0; ai2 < ncand_a; ai2++) {
+                    int a = cand_a[ai2];
+                    uint64_t proxy = 0;
+                    int64_t prev;
+                    int aborted = 0;
+                    if (a < -64 || a > 63)
+                        continue;
+                    prev = (int64_t)oth[0] -
+                        floor_shift((int64_t)a * base[0], 5);
+                    for (i = 1; i < n; i++) {
+                        int64_t side = (int64_t)oth[i] -
+                            floor_shift((int64_t)a * base[i],
+                                        5);
+                        int64_t r = side - prev;
+                        uint64_t m = r > 0 ? (uint64_t)r
+                                           : (uint64_t)(-r);
+                        prev = side;
+                        if (m == 0) {
+                            proxy += 4;
+                        } else {
+                            int bl = bitlen64(m);
+                            proxy += (uint64_t)(8 * bl) +
+                                (m >> (bl > 3 ? bl - 3 : 0));
+                        }
+                        if ((i & 255) == 0 &&
+                            best != (uint64_t)-1) {
+                            uint64_t floor_sum = proxy +
+                                4 * (uint64_t)(n - 1 - i);
+                            if (a > besta
+                                    ? floor_sum >= best
+                                    : floor_sum > best) {
+                                aborted = 1;
+                                break;
+                            }
+                        }
+                    }
+                    if (!aborted &&
+                        (proxy < best ||
+                         (proxy == best && a < besta))) {
+                        best = proxy;
+                        besta = a;
+                    }
                 }
             }
             /* Side-range gate: the side is coded at
@@ -7281,11 +7460,34 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                       ? ci
                                       : 0;
                     int gen_failed = 0;
+                    size_t trial_lb = 0;
+                    int trial_lag_alt = 0;
                     int dup = 0, cj;
                     int data_id = ch_count == 2
                                       ? stereo_data_id(coupling,
                                                        c)
                                       : -1;
+                    /* Weighted base channel, pitch trial:
+                     * keep the original weighted ids (5/7)
+                     * for the adaptive cache, pitch lag
+                     * cache and pitch prep. Pitch lags are
+                     * searched on candidate 0's residuals
+                     * and reused for the extra candidate,
+                     * so a cache hit on candidate 0 would
+                     * change which residuals the extra
+                     * candidate's lags come from (and a
+                     * cached extra-candidate substream may
+                     * have been produced with lags searched
+                     * on its own residuals in an earlier
+                     * coupling where candidate 0 hit).
+                     * Running the base pitch trial exactly
+                     * as before the data_id remap keeps
+                     * the payload byte-identical; the
+                     * costing/extra/segment/mode-4/mode-11
+                     * sharing above is unaffected. */
+                    if (coupling >= 4 && c == 0 &&
+                        trial_mode >= 12)
+                        data_id = coupling == 4 ? 5 : 7;
                     adapt_cache_entry *ce = NULL;
                     int64_t *resid = NULL;
                     int *rdone = NULL;
@@ -7353,7 +7555,12 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                             delta = ce->delta;
                             goto have_w;
                         }
-                        if (ce != NULL && w_max <= ce->lb)
+                        if (ce != NULL &&
+                            w_max <= (trial_mode >= 12 &&
+                                              ci == 2 &&
+                                              !pitch_lags_done
+                                          ? ce->lb_alt
+                                          : ce->lb))
                             continue;
                     }
                     /* Residual caches (v0.57: extended to the
@@ -7476,8 +7683,8 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                     w = pitch_seg_trial_channel(
                                         sx, n, sdepth, waste,
                                         entry, w_max, adapt_chan,
-                                        &delta);
-                                    if (w == 0)
+                                        &delta, &trial_lb);
+                                    if (w == 0 && trial_lb == 0)
                                         gen_failed = 1;
                                 }
                             } else if (trial_mode == 11) {
@@ -7504,6 +7711,11 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                         gen_failed = 1;
                     } else if (trial_mode >= 12) {
                         int lags_were_done = pitch_lags_done;
+                        /* Lags reused from candidate 0's
+                         * trial vs searched on this
+                         * candidate's residuals: the
+                         * lower-bound provenance. */
+                        trial_lag_alt = !lags_were_done;
                         if (!pitch_lags_done) {
                             const adapt_cand *key =
                                 data_id >= 0
@@ -7563,7 +7775,7 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                 adapt_chan, pitch_lags,
                                 &pitch_lags_done,
                                 trial_mode == 13, &delta,
-                                prep);
+                                prep, &trial_lb);
                         }
                         if (!lags_were_done &&
                             pitch_lags_done &&
@@ -7585,7 +7797,23 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                 mono_pitch_cached = 1;
                             }
                         }
-                        if (w == 0)
+                        /* Cache the proven lower bound
+                         * only for the extra candidate:
+                         * candidate 0's trial also sets
+                         * the pitch lags the extra
+                         * candidate reuses, so skipping a
+                         * repeated candidate-0 trial on a
+                         * cached bound would change which
+                         * residuals the extra candidate's
+                         * lags come from and could change
+                         * the payload. The extra candidate
+                         * is the last pitch candidate, so
+                         * skipping its repeat is exact.
+                         * (Mode 14 variants above have no
+                         * such shared state and cache
+                         * their bound for every variant.) */
+                        if (w == 0 &&
+                            (trial_lb == 0 || ci == 0))
                             gen_failed = 1;
                     } else if (trial_mode >= 7) {
                         /* Wasted-bits adaptive: one prefix
@@ -7636,6 +7864,7 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                             ce->w = 0;
                             ce->delta = 0;
                             ce->lb = 0;
+                            ce->lb_alt = 0;
                             ce->clo = ce->chi = 0;
                             ce->cdelta_lo = ce->cdelta_hi = 0;
                             ce->bytes = NULL;
@@ -7651,11 +7880,25 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                         ce->delta = delta;
                                     }
                                 }
-                            } else if (!gen_failed &&
-                                       w_max > ce->lb) {
+                            } else if (!gen_failed) {
                                 /* Aborted trial: the true
-                                 * length exceeds w_max. */
-                                ce->lb = w_max;
+                                 * length exceeds w_max, or
+                                 * the stronger bound the
+                                 * pitch trials prove
+                                 * (SIZE_MAX when the trial
+                                 * deterministically never
+                                 * emits for this stream). */
+                                size_t lb = trial_lb != 0
+                                                ? trial_lb
+                                                : w_max;
+                                size_t *lbp =
+                                    trial_mode >= 12 &&
+                                            ci == 2 &&
+                                            trial_lag_alt
+                                        ? &ce->lb_alt
+                                        : &ce->lb;
+                                if (lb > *lbp)
+                                    *lbp = lb;
                             }
                         }
                     }
