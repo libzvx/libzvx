@@ -6,7 +6,8 @@
  * v38 payload v12 pitch-adaptive,
  * v39 payload v13 3-tap pitch-adaptive,
  * v40 payload v14 segmented pitch-adaptive +
- * weighted coupling).
+ * weighted coupling, v41 payload v15 pitch variants,
+ * v42 payload v16 fine-gain weighted coupling).
  * See audio.h for the format. */
 #include "audio.h"
 
@@ -4155,18 +4156,22 @@ static void apply_coupling(const int32_t *chan, int32_t *work,
         } else if (coupling == 2) {
             work[i] = l;
             work[n + i] = r - l;
-        } else if (coupling == 4) {
-            /* Weighted (mode 15): (R, L - floor(a*R/32)) */
+        } else if (coupling == 4 || coupling == 6) {
+            /* Weighted: (R, L - floor(a*R/32)) mode 15,
+             * (R, L - floor(a*R/128)) mode 17. */
             work[i] = r;
             work[n + i] = (int32_t)((int64_t)l -
                                     floor_shift((int64_t)wa * r,
-                                                5));
-        } else if (coupling == 5) {
-            /* Weighted (mode 15): (L, R - floor(a*L/32)) */
+                                                coupling == 6
+                                                    ? 7 : 5));
+        } else if (coupling == 5 || coupling == 7) {
+            /* Weighted: (L, R - floor(a*L/32)) mode 15,
+             * (L, R - floor(a*L/128)) mode 17. */
             work[i] = l;
             work[n + i] = (int32_t)((int64_t)r -
                                     floor_shift((int64_t)wa * l,
-                                                5));
+                                                coupling == 7
+                                                    ? 7 : 5));
         } else {
             work[i] = r;
             work[n + i] = l - r;
@@ -4209,6 +4214,13 @@ static int stereo_data_id(int coupling, int c)
         return c == 0 ? 1 : 6;
     if (coupling == 5)
         return c == 0 ? 0 : 8;
+    /* Couplings 6/7 (mode 17, fine-gain weighted) share
+     * the base ids the same way; their side streams are
+     * new (ids 9 and 10). */
+    if (coupling == 6)
+        return c == 0 ? 1 : 9;
+    if (coupling == 7)
+        return c == 0 ? 0 : 10;
     return ids[coupling][c];
 }
 
@@ -4252,10 +4264,10 @@ typedef struct {
 
 #define ADAPT_CACHE_MAX 64
 
-static void free_seg_caches(seg_cands *seg_cache[9][4])
+static void free_seg_caches(seg_cands *seg_cache[11][4])
 {
     int i, j;
-    for (i = 0; i < 9; i++)
+    for (i = 0; i < 11; i++)
         for (j = 0; j < 4; j++)
             free(seg_cache[i][j]);
 }
@@ -4780,10 +4792,10 @@ typedef struct {
     int gains12[128][3];
     int have12;
 } pitch_prep;
-static void free_pitch_preps(pitch_prep *preps[10][12])
+static void free_pitch_preps(pitch_prep *preps[12][12])
 {
     int a, b;
-    for (a = 0; a < 10; a++)
+    for (a = 0; a < 12; a++)
         for (b = 0; b < 12; b++)
             if (preps[a][b] != NULL) {
                 free(preps[a][b]->e);
@@ -6058,7 +6070,7 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
 {
     size_t frame_bytes, n, i;
     int ch_count, bps, coupling, best_coupling = 0, best_p = 0;
-    int wa_form[2] = { 1000, 1000 };
+    int wa_form[4] = { 10000, 10000, 10000, 10000 };
     int best_entropy = 0, max_coupling;
     int pmax;
     int32_t *chan = NULL;   /* channels * n samples */
@@ -6081,10 +6093,10 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
     size_t adapt_total = 0;
     /* Encode-speed caches (all exact; see stereo_data_id
      * and encode_channel_adaptive). */
-    chan_costs cost_cache[9];
-    int cost_cached[9] = { 0 };
-    double hann_r_cache[9][65];
-    int hann_r_cached[9] = { 0 };
+    chan_costs cost_cache[11];
+    int cost_cached[11] = { 0 };
+    double hann_r_cache[11][65];
+    int hann_r_cached[11] = { 0 };
     adapt_cache_entry *acache = NULL;
     int nacache = 0;
     pitch_cache_entry *pcache = NULL;
@@ -6093,16 +6105,17 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
     int *resid_done = NULL;
     int64_t **resid4_cache = NULL;
     int *resid4_done = NULL;
-    extra_cands extra_cache[9];
+    extra_cands extra_cache[11];
     /* Shifted-stream standard-candidate costing for the
      * mode 9/10 trials (level 9), cached per distinct
      * channel stream like the unshifted costing; the
      * channel waste each entry was costed at is a function
      * of the stream, so the data_id key is enough. The
      * waste cache also serves the mode 7/8 trials. */
-    chan_costs shift_cost_cache[9];
-    int shift_cost_cached[9] = { 0 };
-    int waste_cache[9] = { -1, -1, -1, -1, -1, -1, -1, -1, -1 };
+    chan_costs shift_cost_cache[11];
+    int shift_cost_cached[11] = { 0 };
+    int waste_cache[11] = { -1, -1, -1, -1, -1, -1,
+                            -1, -1, -1, -1, -1 };
     chan_costs mono_shift_costs;
     int mono_shift_cached = 0;
     int mono_waste = -1;
@@ -6117,24 +6130,24 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
      * (mono: one slot) plus the full candidate; a hit
      * reproduces the searched lags exactly, so levels
      * 0-11 output is byte-identical. */
-    int pitch_lag_cache[9][64];
-    int pitch_lag_cached[9] = { 0 };
-    adapt_cand pitch_lag_key[9];
+    int pitch_lag_cache[11][64];
+    int pitch_lag_cached[11] = { 0 };
+    adapt_cand pitch_lag_key[11];
     int mono_pitch_lags[64];
     int mono_pitch_cached = 0;
     adapt_cand mono_pitch_key;
     /* Mode 16 variant lag caches, as above per variant. */
-    int pitch_lag_cache16[2][9][128];
-    int pitch_lag_cached16[2][9] = { { 0 }, { 0 } };
-    adapt_cand pitch_lag_key16[2][9];
+    int pitch_lag_cache16[2][11][128];
+    int pitch_lag_cached16[2][11] = { { 0 }, { 0 } };
+    adapt_cand pitch_lag_key16[2][11];
     int mono_pitch_lags16[2][128];
     int mono_pitch_cached16[2] = { 0, 0 };
     adapt_cand mono_pitch_key16[2];
     /* Shared pitch-trial preparation slots (v0.72):
      * [data_id or 9 for mono][standard/extra role]. */
-    pitch_prep *pitch_preps[10][12];
+    pitch_prep *pitch_preps[12][12];
     memset(pitch_preps, 0, sizeof(pitch_preps));
-    seg_cands *seg_cache[9][4];
+    seg_cands *seg_cache[11][4];
     seg_cands mono_seg[4];
     seg_win_cache seg_wins;
     memset(pitch_lag_key, 0, sizeof(pitch_lag_key));
@@ -6293,9 +6306,19 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
             s_rr += dr * dr;
             s_lr += dl * dr;
         }
-        for (form = 0; form < 2; form++) {
-            const int32_t *base = chan + (form ? 0 : n);
-            const int32_t *oth = chan + (form ? n : 0);
+        for (form = 0; form < (allow_level >= 15 ? 4 : 2);
+             form++) {
+            /* Forms 0/1 are the mode 15 gains a/32; forms
+             * 2/3 (level 15, mode 17) repeat the search at
+             * a/128: at 24-bit depths the /32 grid is
+             * coarse next to the side residual of a
+             * highly correlated pair (measured -0.33% on
+             * piano24, v0.78 scout), while /256 measured
+             * worse than /128 (the proxy overfits). */
+            int gshift = form >= 2 ? 7 : 5;
+            int gamax = form >= 2 ? 256 : 64;
+            const int32_t *base = chan + ((form & 1) ? 0 : n);
+            const int32_t *oth = chan + ((form & 1) ? n : 0);
             /* Exact integer form of the proxy sum:
              * pitch_proxy(r) is a multiple of 1/8, and
              * 8 * pitch_proxy(r) is 4 for r == 0 and
@@ -6316,15 +6339,15 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
              * replace) never changes the chosen gain. */
             uint64_t best = (uint64_t)-1;
             int besta = 32, d, aest;
-            double den = form ? s_ll : s_rr;
-            double est = den > 0 ? 32.0 * s_lr / den : 0;
+            double den = (form & 1) ? s_ll : s_rr;
+            double est = den > 0 ? (double)(1 << gshift) * s_lr / den : 0;
             aest = est >= 0 ? (int)(est + 0.5)
                             : -(int)(-est + 0.5);
-            if (aest < -64)
-                aest = -64;
-            if (aest > 63)
-                aest = 63;
-            for (d = 0; d <= 127; d++) {
+            if (aest < -gamax)
+                aest = -gamax;
+            if (aest > gamax - 1)
+                aest = gamax - 1;
+            for (d = 0; d <= 2 * gamax - 1; d++) {
                 int cand_a[2], ncand_a = 0, ai2;
                 cand_a[ncand_a++] = aest + d;
                 if (d > 0)
@@ -6334,14 +6357,14 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                     uint64_t proxy = 0;
                     int64_t prev;
                     int aborted = 0;
-                    if (a < -64 || a > 63)
+                    if (a < -gamax || a > gamax - 1)
                         continue;
                     prev = (int64_t)oth[0] -
-                        floor_shift((int64_t)a * base[0], 5);
+                        floor_shift((int64_t)a * base[0], gshift);
                     for (i = 1; i < n; i++) {
                         int64_t side = (int64_t)oth[i] -
                             floor_shift((int64_t)a * base[i],
-                                        5);
+                                        gshift);
                         int64_t r = side - prev;
                         uint64_t m = r > 0 ? (uint64_t)r
                                            : (uint64_t)(-r);
@@ -6386,16 +6409,16 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
              * (side is then bounded by other -/+ base), so
              * the scan runs only for large gains: one pass
              * against the 128 proxy passes above. */
-            if (besta > 32 || besta < -32) {
+            if (besta > (1 << gshift) || besta < -(1 << gshift)) {
                 int64_t lo = -((int64_t)1 <<
                                ai->bits_per_sample);
                 int64_t hi = -lo - 1;
                 for (i = 0; i < n; i++) {
                     int64_t side = (int64_t)oth[i] -
                         floor_shift((int64_t)besta * base[i],
-                                    5);
+                                    gshift);
                     if (side < lo || side > hi) {
-                        besta = 1000;
+                        besta = 10000;
                         break;
                     }
                 }
@@ -6404,9 +6427,13 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
         }
     }
     max_coupling = ch_count == 2
-                       ? ((wa_form[0] <= 64 ||
-                           wa_form[1] <= 64) &&
-                                  allow_level >= 13 && n >= 2
+                       ? (allow_level >= 15 &&
+                                  (wa_form[2] <= 255 ||
+                                   wa_form[3] <= 255)
+                              ? 7
+                          : (wa_form[0] <= 64 ||
+                             wa_form[1] <= 64) &&
+                                    allow_level >= 13 && n >= 2
                               ? 5
                               : allow_v2 ? 3 : 1)
                        : 0;
@@ -6414,7 +6441,8 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
         /* Per-form gate: a weighted form whose side
          * channel fell outside depth+1 (see above) is
          * not trialled at all. */
-        if (coupling >= 4 && wa_form[coupling - 4] > 64)
+        if (coupling >= 4 &&
+            wa_form[coupling - 4] > (coupling >= 6 ? 255 : 64))
             continue;
         int p, c, combo;
         size_t coupling_best = 0;
@@ -6581,7 +6609,8 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
              * win, and the arithmetic encoder aborts on the
              * cap instead of coding a losing frame in full. */
             size_t tpos = 1 + uvarint_len((uint32_t)n) +
-                          (coupling >= 4 ? 2 : 0);
+                          (coupling >= 6 ? 4
+                           : coupling >= 4 ? 2 : 0);
             /* An adaptive payload at or above the PCM size
              * is never chosen by the caller, so cap the
              * trial there too (noise-like frames abort the
@@ -6645,7 +6674,10 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                  * decoder rejects it because at field 2
                  * it requires entropy field 3. */
                 adapt_trial[0] =
-                    coupling >= 4
+                    coupling >= 6
+                        ? (uint8_t)((1u << 2) | (2u << 4) |
+                                    0xc0u)
+                    : coupling >= 4
                         ? (uint8_t)((2u << 2) | (1u << 4) |
                                     0xc0u)
                     : trial_mode >= 16
@@ -6681,7 +6713,19 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                     ((unsigned)trial_mode << 4) |
                                     0xc0u);
                 write_uvarint(adapt_trial + 1, (uint32_t)n);
-                if (coupling >= 4) {
+                if (coupling >= 6) {
+                    /* Mode 17: form byte, i16 LE gain
+                     * a/128, inner mode byte. */
+                    size_t hp = 1 + uvarint_len((uint32_t)n);
+                    int wa = wa_form[coupling - 4];
+                    adapt_trial[hp] = (uint8_t)(coupling - 6);
+                    adapt_trial[hp + 1] = (uint8_t)wa;
+                    adapt_trial[hp + 2] =
+                        (uint8_t)((unsigned)wa >> 8);
+                    adapt_trial[hp + 3] =
+                        (uint8_t)(trial_mode >= 16 ? 16
+                                                   : trial_mode);
+                } else if (coupling >= 4) {
                     size_t hp = 1 + uvarint_len((uint32_t)n);
                     adapt_trial[hp] = (uint8_t)(
                         ((coupling - 4) << 7) |
@@ -7939,7 +7983,8 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                         if (dup)
                             continue;
                         if (coupling >= 4 && c == 0)
-                            data_id = coupling == 4 ? 5 : 7;
+                            data_id = (coupling == 4 || coupling == 6)
+                                      ? 5 : 7;
                         for (v16 = 0; v16 < nv; v16++) {
                             int variant16 =
                                 trial_mode >= 16 ? v16 : -1;
@@ -8699,7 +8744,8 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                      * sharing above is unaffected. */
                     if (coupling >= 4 && c == 0 &&
                         trial_mode >= 12 && trial_mode != 14)
-                        data_id = coupling == 4 ? 5 : 7;
+                        data_id = (coupling == 4 || coupling == 6)
+                                      ? 5 : 7;
                     /* Mode 14 (v0.76): the segmented
                      * pitch trial is deterministic in the
                      * stream and segment candidates (its
@@ -9631,6 +9677,15 @@ static size_t parse_header(const uint8_t *data, size_t len,
                  * entropy field 1, 2 or 3. */
                 *entropy = 16;
                 *p = 0;
+            } else if (*p == 1 && *entropy == 2) {
+                /* Payload v16 (entropy mode 17, fine-gain
+                 * weighted coupling); a v15 decoder
+                 * rejects it because at p field 1 it
+                 * requires entropy field 0, 1 or 3. This
+                 * was the last free (p, entropy) field
+                 * combination. */
+                *entropy = 17;
+                *p = 0;
             } else if ((*entropy != 2 && *entropy != 3) ||
                        *p != 0) {
                 return 0;
@@ -9804,6 +9859,7 @@ int zvx_audio_decode(const uint8_t *data, size_t len,
     int *pitch_lag = NULL, *pitch_gain = NULL;
     adapt_cand *seg14_cands = NULL;
     int weighted_form = -1, weighted_a = 32;
+    int weighted_shift = 5;
     int pitch_seg_shift = 12;
     int rc = -1;
 
@@ -9811,18 +9867,36 @@ int zvx_audio_decode(const uint8_t *data, size_t len,
                        &n32);
     if (pos == 0 || pcm == NULL)
         return -1;
-    if (entropy == 15) {
-        /* Weighted coupling: form/gain byte + inner
-         * entropy mode byte, then the inner mode's channel
-         * substreams on (base, side) at depth/depth+1. */
+    if (entropy == 15 || entropy == 17) {
+        /* Weighted coupling: form/gain + inner entropy
+         * mode byte, then the inner mode's channel
+         * substreams on (base, side) at depth/depth+1.
+         * Mode 15 packs form and a/32 gain into one byte;
+         * mode 17 is a form byte (0/1), an i16 LE gain
+         * a/128 in -256..255, then the inner byte. */
         int inner;
-        if (ai->channels != 2 || coupling != 0 ||
-            len - pos < 2)
+        if (ai->channels != 2 || coupling != 0)
             return -1;
-        weighted_form = data[pos] >> 7;
-        weighted_a = (data[pos] & 0x7fu) - 64;
-        inner = data[pos + 1];
-        pos += 2;
+        if (entropy == 17) {
+            if (len - pos < 4 || data[pos] > 1)
+                return -1;
+            weighted_form = data[pos];
+            weighted_a = (int)(int16_t)((uint16_t)data[pos + 1] |
+                                        ((uint16_t)data[pos + 2]
+                                         << 8));
+            if (weighted_a < -256 || weighted_a > 255)
+                return -1;
+            weighted_shift = 7;
+            inner = data[pos + 3];
+            pos += 4;
+        } else {
+            if (len - pos < 2)
+                return -1;
+            weighted_form = data[pos] >> 7;
+            weighted_a = (data[pos] & 0x7fu) - 64;
+            inner = data[pos + 1];
+            pos += 2;
+        }
         if (inner != 4 && inner != 5 && inner != 8 &&
             inner != 11 && inner != 12 && inner != 13 &&
             inner != 14 && inner != 16)
@@ -10709,7 +10783,8 @@ int zvx_audio_decode(const uint8_t *data, size_t len,
         for (i = 0; i < n; i++) {
             int32_t base = chan[i], side = chan[n + i];
             int64_t oth64 = (int64_t)side +
-                floor_shift((int64_t)weighted_a * base, 5);
+                floor_shift((int64_t)weighted_a * base,
+                            weighted_shift);
             int32_t oth;
             if (oth64 < -(1 << (ai->bits_per_sample - 1)) ||
                 oth64 > (1 << (ai->bits_per_sample - 1)) - 1)

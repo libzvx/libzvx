@@ -8,7 +8,9 @@
  * v13 (3-tap pitch-adaptive) at encode level 12, v40
  * payload v14 (segmented pitch-adaptive and weighted
  * coupling) at encode level 13, v41 payload v15
- * (pitch segment/lag variants) at encode level 14).
+ * (pitch segment/lag variants) at encode level 14, v42
+ * payload v16 (fine-gain weighted coupling) at encode
+ * level 15).
  *
  * A coded audio frame payload replaces raw interleaved PCM
  * (16/24-bit little-endian, as in the audio descriptor) with:
@@ -85,8 +87,14 @@
  *     field 0 (entropy mode 16, pitch variants, below);
  *     a v14 decoder rejects it because at
  *     partition-order field 3 it requires entropy field
- *     1, 2 or 3.
- *     Payloads v3/v4/v5/v6/v7/v8/v9/v10/v11/v12/v13/v14/v15 must only be written
+ *     1, 2 or 3. Payload v16 (container v42) is bits
+ *     7+6 set, partition-order field 1, entropy field 2
+ *     (entropy mode 17, fine-gain weighted coupling,
+ *     below); a v15 decoder rejects it because at
+ *     partition-order field 1 it requires entropy field
+ *     0, 1 or 3. This was the last free (partition-order,
+ *     entropy) field combination.
+ *     Payloads v3/v4/v5/v6/v7/v8/v9/v10/v11/v12/v13/v14/v15/v16 must only be written
  *     into a container version that postdates them; the
  *     caller gates them via the encode level.
  *   uvarint nsamples (samples per channel, >= 1)
@@ -412,6 +420,29 @@
  * result at encode level 14, so a level-14 frame never
  * regresses.
  *
+ * Entropy mode 17 (payload v16) is fine-gain weighted
+ * coupling (stereo only, coupling bits 0): after the
+ * header and nsamples, a form byte (0 or 1), an i16 LE
+ * gain a in -256..255, and an inner entropy-mode byte
+ * (4, 5, 8, 11, 12, 13, 14 or 16), then two channel
+ * substreams in the inner mode's format coding (base,
+ * side) at the channel depth and depth+1. Form 0 is
+ * base = R, side = L - floor(a*R/128); form 1 is
+ * base = L, side = R - floor(a*L/128); reconstruction
+ * is exact. It is mode 15 with the gain grid refined
+ * from /32 to /128: at 24-bit depths the /32 grid is
+ * coarse next to the side residual of a highly
+ * correlated pair. The encoder picks a per form by the
+ * same first-difference residual proxy as mode 15 over
+ * a in -256..255, trials both forms with the same inner
+ * modes as mode 15 at level 14 (skipped when both
+ * channels have wasted low bits; a form is also skipped
+ * when any side sample falls outside the depth+1 range,
+ * which |a| > 128 plus an opposite-extreme outlier can
+ * cause) and exact-chooses against the level 14 result
+ * at encode level 15, so a level-15 frame never
+ * regresses.
+ *
  * The encoder exact-costs every predictor (fixed 0..3, LPC
  * orders 4/8/12/16/24/32 at shifts 11/13/15, constant), the
  * Rice parameter(s), the partition order, the coupling mode
@@ -469,8 +500,12 @@
  * against level 12. At encode level 14 the mode 16
  * pitch variants and the extra weighted inner modes
  * are trialled after mode 14 and exact-chosen, so a
- * level-14 frame never regresses against level 13.
- * Levels 0-13 output is byte-identical to v0.74. */
+ * level-14 frame never regresses against level 13. At
+ * encode level 15 the fine-gain weighted coupling
+ * mode 17 is trialled after the mode 15 couplings and
+ * exact-chosen, so a level-15 frame never regresses
+ * against level 14. Levels 0-14 output is
+ * byte-identical to v0.77. */
 #ifndef ZVX_AUDIO_H
 #define ZVX_AUDIO_H
 
@@ -510,8 +545,10 @@
  * coupling; exact choice against level 12), 14 =
  * payload v15 allowed (mode 16 pitch variants and
  * extra weighted inner modes; exact choice against
- * level 13). Levels 0-13 output is byte-identical to
- * v0.74. The caller
+ * level 13), 15 = payload v16 allowed (mode 17
+ * fine-gain weighted coupling; exact choice against
+ * level 14). Levels 0-14 output is byte-identical to
+ * v0.77. The caller
  * must
  * pass the
  * level its container

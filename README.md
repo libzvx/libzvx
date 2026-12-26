@@ -11,7 +11,7 @@ decodes faster.
 
 | | |
 |---|---|
-| **Version** | v0.77 (container v41 with audio; v32/v3 video-only) |
+| **Version** | v0.78 (container v42 with audio; v32/v3 video-only) |
 | **Extension / magic** | `.zvx` / `ZVX1` |
 | **Implementation** | C11, no dependencies |
 | **License** | MIT |
@@ -255,6 +255,35 @@ ERR_BUFFER. Intra residuals are now wrapped modulo the
 alphabet size and unwrapped on decode (a no-op for every
 previously valid pixel, so bench output is unchanged);
 a correlated-noise regression test covers it.
+v0.78 adds container v42 for streams with audio
+(v1-v41 files still decode bit-exact): audio payload
+v16 at encode level 15, exact-chosen per frame against
+payload v15 and older, so no audio frame regresses and
+levels 0-14 are byte-identical to v0.77 (container v42
+for streams with audio; video-only files stay v32
+8-bit RGB / v3 HDR/alpha, byte-identical). Entropy
+mode 17 is fine-gain weighted coupling: mode 15's gain
+grid a/32 is coarse at 24-bit depths (one step moves
+the side by up to ~262k), so mode 17 repeats it with
+gain a/128 (a in [-256,255], inner modes
+4/5/8/11/12/13/14/16); keeping both grids exact-chosen
+per frame beats either alone. On the audio suite vs
+level 14: piano 24-bit -0.624%, live-room -123 bytes,
+electronic -6 bytes, suite aggregate -0.053%, zero on
+20 of 23 signals; piano 24-bit is 0.943x FLAC-12
+(was 0.949x). Level-15 encode 1.29-1.35x level 14
+stereo disclosed (including signals where mode 17
+wins nothing), 1.036x mono, decode ~1.00x. Video: the
+four encode tile phases now run largest-tile-first
+(LPT, mirroring decode since v0.77; single-thread
+raster unchanged, ZVX_LPT_ENC=0 restores raster
+order), output byte-identical (footage 24,831,859
+bytes, 29.94% of raw, 0.85x FFV1). Paired interleaved
+A/B encode wall: pan1080 0.978x, footage 0.981x, pan
+0.977x, ball 0.985x, texture 1.000x; noise encode
++2.0% wall and decode CPU +1-4% disclosed, decode
+wall neutral. Pool spin-wait was measured (footage
+encode wall 1.049x under the CPU quota) and rejected.
 v0.77 is speed recovery only, bitstream unchanged, every
 output byte-identical to v0.76 (containers stay v41 with
 audio, v32/v3 video-only; bench sizes unchanged, footage
@@ -1489,9 +1518,18 @@ ideas that were measured and rejected, is in [SPEC.md](SPEC.md).
 
 ZVX is developed in small, measured, incremental releases
 (v0.2, v0.3, …), each one benchmarked against FFV1 and lossless
-x264rgb before it ships. Current state: **v0.77** — smaller than
+x264rgb before it ships. Current state: **v0.78** — smaller than
 FFV1 on real footage (0.85×), still slower; closing the speed
-gap is the active work. (v0.77 is byte-identical speed
+gap is the active work. (v0.78, container v42 with
+audio, adds fine-gain weighted-coupling (mode 17)
+audio payload v16: piano 24-bit -0.624%, suite
+aggregate -0.053% vs v0.77 level 14, piano 24-bit
+0.943x FLAC-12, level-15 encode 1.29-1.35x stereo
+disclosed, decode ~1.00x; video encode tile phases
+largest-tile-first, byte-identical, encode wall
+0.977-0.985x on pan/footage/ball, noise +2.0%
+disclosed, sizes unchanged.
+v0.77 is byte-identical speed
 recovery: audio interval-first pitch selection, level-14
 encode 0.976-0.989x v0.76 on pitch-relevant signals
 (rock 1.012x / mono speech 1.014x disclosed), level 13

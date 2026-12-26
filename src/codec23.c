@@ -14378,6 +14378,12 @@ typedef struct {
     size_t count;
     _Atomic size_t next;
     void (*fn)(void *);
+    /* Optional execution-order permutation (v0.78): the
+     * k-th grabbed job is order[k] instead of k. Jobs are
+     * independent and merged in job order afterwards, so
+     * this cannot change output bytes; it only changes
+     * which worker starts which job when. NULL = raster. */
+    const size_t *order;
 } parallel_arg;
 
 /* Dynamic job grab (v0.45 speed): workers pull the next
@@ -14405,7 +14411,8 @@ static void parallel_run(parallel_arg *a)
     while ((i = atomic_fetch_add_explicit(
                 &a->next, 1, memory_order_relaxed)) <
            a->count)
-        a->fn(a->jobs + i * a->job_size);
+        a->fn(a->jobs +
+              (a->order ? a->order[i] : i) * a->job_size);
     parallel_depth--;
 }
 
@@ -14508,7 +14515,8 @@ static void *pool_thread(void *unused)
 
 static int parallel_jobs_pool(void *jobs, size_t job_size,
                               size_t njobs, void (*fn)(void *),
-                              long max_threads)
+                              long max_threads,
+                              const size_t *order)
 {
     size_t t = njobs < (size_t)max_threads ? njobs
                                            : (size_t)max_threads;
@@ -14554,6 +14562,7 @@ static int parallel_jobs_pool(void *jobs, size_t job_size,
     arg.job_size = job_size;
     arg.count = njobs;
     arg.fn = fn;
+    arg.order = order;
     atomic_init(&arg.next, 0);
     pthread_mutex_lock(&pool_mu);
     while (pool_busy)
@@ -14631,7 +14640,7 @@ static void parallel_jobs(void *jobs, size_t job_size, size_t njobs,
         return;
     }
     if (parallel_jobs_pool(jobs, job_size, njobs, fn,
-                           max_threads))
+                           max_threads, NULL))
         return;
     t = njobs < (size_t)max_threads ? njobs : (size_t)max_threads;
     {
@@ -14649,6 +14658,7 @@ static void parallel_jobs(void *jobs, size_t job_size, size_t njobs,
         arg.job_size = job_size;
         arg.count = njobs;
         arg.fn = fn;
+        arg.order = NULL;
         atomic_init(&arg.next, 0);
         for (i = 0; i + 1 < t; i++) {
             if (pthread_create(&threads[i], NULL,
@@ -14661,6 +14671,11 @@ static void parallel_jobs(void *jobs, size_t job_size, size_t njobs,
                 pthread_join(threads[i], NULL);
     }
 }
+
+/* Largest-tile-first encode tile phases (v0.78); defined
+ * at EOF so its placement shifts no existing function. */
+static void parallel_jobs_tiles(tile_enc_job *jobs, size_t njobs,
+                                void (*fn)(void *));
 
 static uint32_t cost_bits[4097];
 static uint8_t ctxmap234[ZVX_NCTX234];
@@ -17405,8 +17420,7 @@ size_t zvx_codec23_encode_frame_hint(const uint8_t *rgb,
          * the decision can only matter for tiles that code. */
         double sum_gate = 0.0, sum_ylift = 0.0;
         int tp = tpolicy_env();
-        parallel_jobs(jobs, sizeof(tile_enc_job), ntiles,
-                      tile_phase_a1);
+        parallel_jobs_tiles(jobs, ntiles, tile_phase_a1);
         for (t = 0; t < ntiles; t++) {
             sum_gate += jobs[t].est[jobs[t].gate_top[0]];
             sum_ylift += jobs[t].est[DOM_YLIFT];
@@ -17435,8 +17449,7 @@ size_t zvx_codec23_encode_frame_hint(const uint8_t *rgb,
         }
         tpolicy_decided = 1;
     }
-    parallel_jobs(jobs, sizeof(tile_enc_job), ntiles,
-                  tile_phase_a2);
+    parallel_jobs_tiles(jobs, ntiles, tile_phase_a2);
     for (t = 0; t < ntiles; t++)
         if (jobs[t].failed)
             goto done;
@@ -19161,7 +19174,7 @@ size_t zvx_codec23_encode_frame_hint(const uint8_t *rgb,
                 jobs[t].win_scheme[si2] = win_scheme[si2];
         }
     }
-    parallel_jobs(jobs, sizeof(tile_enc_job), ntiles, tile_qent);
+    parallel_jobs_tiles(jobs, ntiles, tile_qent);
     {
         uint64_t total_old = 0, total_new = 0;
         int coded_old[ZVX_NDOM] = { 0, 0, 0, 0, 0 };
@@ -19428,7 +19441,7 @@ size_t zvx_codec23_encode_frame_hint(const uint8_t *rgb,
         }
     }
 #endif
-    parallel_jobs(jobs, sizeof(tile_enc_job), ntiles, tile_phase_b);
+    parallel_jobs_tiles(jobs, ntiles, tile_phase_b);
     for (t = 0; t < ntiles; t++)
         if (jobs[t].failed)
             goto done;
@@ -22898,7 +22911,7 @@ void zvx_codec23_parallel_jobs_decode(void *jobs, size_t job_size,
         return;
     }
     if (parallel_jobs_pool(jobs, job_size, njobs, fn,
-                           max_threads))
+                           max_threads, NULL))
         return;
     t = njobs < (size_t)max_threads ? njobs : (size_t)max_threads;
     {
@@ -22909,6 +22922,7 @@ void zvx_codec23_parallel_jobs_decode(void *jobs, size_t job_size,
         arg.job_size = job_size;
         arg.count = njobs;
         arg.fn = fn;
+        arg.order = NULL;
         atomic_init(&arg.next, 0);
         for (i = 0; i + 1 < t; i++) {
             if (pthread_create(&threads[i], NULL,
@@ -22921,3 +22935,95 @@ void zvx_codec23_parallel_jobs_decode(void *jobs, size_t job_size,
                 pthread_join(threads[i], NULL);
     }
 }
+
+/* parallel_jobs with an execution-order permutation;
+ * body mirrors parallel_jobs apart from the order. */
+static void parallel_jobs_ordered(void *jobs, size_t job_size,
+                                  size_t njobs,
+                                  void (*fn)(void *),
+                                  const size_t *order)
+{
+    long max_threads = thread_count();
+    size_t t, i;
+
+    if (njobs <= 1 || max_threads <= 1 || parallel_depth > 0) {
+        for (i = 0; i < njobs; i++)
+            fn((char *)jobs + i * job_size);
+        return;
+    }
+    if (parallel_jobs_pool(jobs, job_size, njobs, fn,
+                           max_threads, order))
+        return;
+    t = njobs < (size_t)max_threads ? njobs : (size_t)max_threads;
+    {
+        pthread_t threads[64];
+        parallel_arg arg;
+        int alive[64] = { 0 };
+        arg.jobs = (char *)jobs;
+        arg.job_size = job_size;
+        arg.count = njobs;
+        arg.fn = fn;
+        arg.order = order;
+        atomic_init(&arg.next, 0);
+        for (i = 0; i + 1 < t; i++) {
+            if (pthread_create(&threads[i], NULL,
+                               parallel_thread, &arg) == 0)
+                alive[i] = 1;
+        }
+        parallel_run(&arg);
+        for (i = 0; i + 1 < t; i++)
+            if (alive[i])
+                pthread_join(threads[i], NULL);
+    }
+}
+
+/* Largest-tile-first encode phases (v0.78): the decode
+ * side got LPT order in v0.77, but encode tile phases
+ * still grabbed in raster order. Raster is already
+ * largest-first at 720p, but not when a later row starts
+ * with a narrower edge tile before the next row's full
+ * tiles (1080p: 384-wide edge tiles precede the next
+ * row's 512-wide ones), so a full tile can start last
+ * and hold the phase barrier. Tile jobs are independent
+ * and every merge afterwards runs in raster order, so
+ * execution order cannot change output bytes.
+ * Single-threaded and ZVX_LPT_ENC set keep raster order. */
+static void parallel_jobs_tiles(tile_enc_job *jobs, size_t njobs,
+                                void (*fn)(void *))
+{
+    size_t stack_order[64];
+    size_t *order = stack_order;
+    size_t i, j;
+    if (njobs <= 1 || thread_count() <= 1 ||
+        getenv("ZVX_LPT_ENC") != NULL) {
+        parallel_jobs(jobs, sizeof(tile_enc_job), njobs, fn);
+        return;
+    }
+    if (njobs > sizeof stack_order / sizeof stack_order[0]) {
+        order = (size_t *)malloc(njobs * sizeof(size_t));
+        if (order == NULL) {
+            parallel_jobs(jobs, sizeof(tile_enc_job), njobs, fn);
+            return;
+        }
+    }
+    for (i = 0; i < njobs; i++)
+        order[i] = i;
+    /* Insertion sort by tile area descending, ties keep
+     * raster order (njobs is the tile count, small). */
+    for (i = 1; i < njobs; i++) {
+        size_t v = order[i];
+        size_t va = (size_t)jobs[v].tw * jobs[v].th;
+        for (j = i; j > 0; j--) {
+            size_t u = order[j - 1];
+            if ((size_t)jobs[u].tw * jobs[u].th >= va)
+                break;
+            order[j] = u;
+        }
+        order[j] = v;
+    }
+    parallel_jobs_ordered(jobs, sizeof(tile_enc_job), njobs, fn,
+                          order);
+    if (order != stack_order)
+        free(order);
+}
+
