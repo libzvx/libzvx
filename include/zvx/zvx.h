@@ -11,7 +11,7 @@ extern "C" {
 #endif
 
 #define ZVX_VERSION_MAJOR 0
-#define ZVX_VERSION_MINOR 76
+#define ZVX_VERSION_MINOR 77
 #define ZVX_VERSION_PATCH 0
 
 /* Magic bytes at the start of every .zvx file: "ZVX1" */
@@ -93,10 +93,34 @@ typedef struct {
 typedef struct zvx_encoder zvx_encoder;
 typedef struct zvx_decoder zvx_decoder;
 
-/* Library version as "0.76.0". */
+/* Library version as "0.77.0". */
 const char *zvx_version_string(void);
 
-/* --- Encoder (v0.76: speed recovery only, bitstream
+/* --- Encoder (v0.77: speed recovery only, bitstream
+ * unchanged, every output byte-identical to v0.76
+ * (containers stay v41 with audio, v32/v3 video-only).
+ * Audio: interval-first pitch selection for modes
+ * 12/13/16 -- every candidate/variant is costed by its
+ * proven ideal-length interval first (sequential order,
+ * lag provenance preserved), then only entries that
+ * could still win are arithmetic-encoded, smallest
+ * interval first; level-14 encode 0.976-0.989x v0.76
+ * paired interleaved A/B on the five pitch-relevant
+ * suite signals (rock 1.012 / mono speech 1.014
+ * disclosed -- pitch trials encode almost nothing
+ * there, so the interval bookkeeping is pure overhead;
+ * level 13 0.944-0.999x on six of seven signals,
+ * ambient 1.031 disclosed; decode untouched). Video:
+ * tile decode jobs run largest-tile-first (LPT) and
+ * the decode default thread cap is min(16, 1.5x online
+ * CPUs) instead of min(16, CPUs) (encode keeps the 1x
+ * cap, explicit ZVX_THREADS honoured, >=16-CPU
+ * machines unchanged); pan decode wall 0.933x v0.76 at
+ * default threads on this 4-vCPU VM, footage decode
+ * 0.997x; footage encode 1.038x wall / 1.022x CPU
+ * disclosed -- a code-layout effect, encode source
+ * untouched.
+ * v0.76: speed recovery only, bitstream
  * unchanged, every output byte-identical to v0.75
  * (containers stay v41 with audio, v32/v3 video-only).
  * Audio level-14 encode 0.663-0.817x v0.75 paired
@@ -436,7 +460,7 @@ void zvx_decoder_destroy(zvx_decoder *dec);
  * 34 (v0.61/v0.62 with audio; same video dispatch),
  * 33 (v0.59/v0.60 with audio; same video dispatch),
  * 32 (v0.58 8-bit RGB and video-only 8-bit RGB
- * v0.59-v0.76, v25 payload codec),
+ * v0.59-v0.77, v25 payload codec),
  * 31 (v0.56/v0.57 with audio; v24 payload codec for
  * 8-bit RGB, v3 payload codec for HDR/alpha),
  * 30 (v0.55 8-bit RGB, v24 payload codec),

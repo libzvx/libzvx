@@ -4792,6 +4792,113 @@ static void free_pitch_preps(pitch_prep *preps[10][12])
                 free(preps[a][b]);
             }
 }
+
+/* Interval-first pitch selection (v0.77, encode speed
+ * only): a pitch trial split into a costing phase
+ * (preparation + proven ideal-length interval, exactly
+ * the work pitch_trial_channel did before its arithmetic
+ * encode) and an encode phase. The caller costs every
+ * candidate/variant in the original trial order -- so
+ * lag establishment and cache-skip behaviour are the
+ * sequential ones -- then encodes only candidates whose
+ * interval could still beat the best exact length seen,
+ * in interval order with the original tie rules. A
+ * costed-but-not-encoded candidate contributes the proven
+ * bound lo - 1 to the caches. The filtered residuals are
+ * copied out of the prep slot (later candidates may reuse
+ * the slot) only when the interval passes. */
+typedef struct {
+    int kind; /* 0 fail, 1 costed, 2 exact bytes */
+    size_t lb; /* kind 0: proven bound, as *lb_out before */
+    size_t lo, hi; /* kind 1/2: proven length interval */
+    int dlo, dhi;  /* write-through delta range */
+    size_t w;      /* kind 2: exact length */
+    int delta;     /* kind 2: exact delta */
+    uint8_t *bytes; /* kind 2: owned exact substream */
+    int64_t *f;     /* kind 1: filtered residuals */
+    int f_owned;    /* free f in pitch_trial_state_clear */
+    size_t prefix, nseg;
+    int waste, depth, taps3, variant_byte;
+    int lags[128];
+    int gains[128][3];
+    int seg3[128];
+    const adapt_cand *cand;
+    pitch_prep *prep;
+} pitch_trial_state;
+
+static void pitch_trial_state_clear(pitch_trial_state *st)
+{
+    free(st->bytes);
+    if (st->f_owned)
+        free(st->f);
+    st->bytes = NULL;
+    st->f = NULL;
+}
+
+/* Emit the substream for a costed trial: the tail of the
+ * original pitch_trial_channel, unchanged. w_max is the
+ * win bound the arithmetic encode aborts past. */
+static size_t pitch_trial_emit(pitch_trial_state *st,
+                               const int32_t *x, size_t n,
+                               uint8_t *out, size_t w_max,
+                               int *delta_out)
+{
+    size_t s, w;
+    int done_flag = 1;
+    if (w_max < st->prefix + 1)
+        return 0;
+    out[0] = (uint8_t)st->waste;
+    if (st->variant_byte >= 0)
+        out[1] = (uint8_t)st->variant_byte;
+    {
+        size_t pos = st->variant_byte >= 0 ? 2 : 1;
+        for (s = 0; s < st->nseg; s++) {
+            int have = st->gains[s][0] || st->gains[s][1] ||
+                       st->gains[s][2];
+            uint32_t v = !have ? 0
+                         : st->taps3
+                               ? (uint32_t)(2 * st->lags[s] +
+                                            st->seg3[s])
+                               : (uint32_t)st->lags[s];
+            pos += write_uvarint(out + pos, v);
+            if (have) {
+                if (st->seg3[s]) {
+                    out[pos++] =
+                        (uint8_t)(int8_t)st->gains[s][0];
+                    out[pos++] =
+                        (uint8_t)(int8_t)st->gains[s][1];
+                    out[pos++] =
+                        (uint8_t)(int8_t)st->gains[s][2];
+                } else {
+                    out[pos++] =
+                        (uint8_t)(int8_t)st->gains[s][1];
+                }
+            }
+        }
+    }
+    w = encode_channel_adaptive(x, n, st->depth, st->cand,
+                                out + st->prefix,
+                                w_max + 4 - st->prefix, 4,
+                                w_max - st->prefix, st->f,
+                                &done_flag, NULL, NULL,
+                                delta_out);
+    if (!st->taps3 && st->prep != NULL && w != 0) {
+        uint8_t *copy = (uint8_t *)malloc(st->prefix + w);
+        if (copy != NULL) {
+            memcpy(copy, out, st->prefix + w);
+            free(st->prep->bytes12);
+            st->prep->bytes12 = copy;
+            st->prep->w12 = st->prefix + w;
+            st->prep->prefix12 = st->prefix;
+            st->prep->delta12 = *delta_out;
+            memcpy(st->prep->gains12, st->gains,
+                   sizeof(st->gains));
+            st->prep->have12 = 1;
+        }
+    }
+    return w ? st->prefix + w : 0;
+}
+
 /* On a zero return, *lb_out is a proven lower bound
  * (true finished length > *lb_out; SIZE_MAX when the
  * trial deterministically never emits for this stream
@@ -4800,16 +4907,16 @@ static void free_pitch_preps(pitch_prep *preps[10][12])
  * The caller caches it in the adaptive cache so a
  * repeated stream skips the trial exactly; see the
  * trial loop for the candidate-0 lag-state exception. */
-static size_t pitch_trial_channel(const int32_t *x, size_t n,
-                                  int depth, int waste,
-                                  const adapt_cand *cand,
-                                  size_t w_max, uint8_t *out,
-                                  int *lags, int *lags_done,
-                                  int taps3, int *delta_out,
-                                  pitch_prep *prep,
-                                  size_t *lb_out,
-                                  size_t seg_len, int lag_max,
-                                  int variant_byte)
+static int pitch_trial_cost(const int32_t *x, size_t n,
+                            int depth, int waste,
+                            const adapt_cand *cand,
+                            size_t w_max,
+                            int *lags, int *lags_done,
+                            int taps3,
+                            pitch_prep *prep,
+                            size_t seg_len, int lag_max,
+                            int variant_byte, int copy_f,
+                            pitch_trial_state *st)
 {
     size_t rn, nseg, s, i, prefix;
     int64_t *e, *f;
@@ -4820,11 +4927,17 @@ static size_t pitch_trial_channel(const int32_t *x, size_t n,
     size_t lo, hi, w;
     int dlo, dhi, rc;
     int hist12 = 1; /* filtered history == mode 12's */
-    *lb_out = 0;
+    memset(st, 0, sizeof(*st));
+    st->waste = waste;
+    st->depth = depth;
+    st->taps3 = taps3;
+    st->variant_byte = variant_byte;
+    st->cand = cand;
+    st->prep = prep;
     if (cand->type == 5 || (size_t)cand->order >= n ||
         n < 2048 || n > 262144 || w_max < 8) {
         if (w_max >= 8)
-            *lb_out = (size_t)-1;
+            st->lb = (size_t)-1;
         return 0;
     }
     rn = n - (size_t)cand->order;
@@ -5175,7 +5288,7 @@ have_e:
     if (!any || tot_best > tot_base * 0.9985) {
         /* Deterministic in the stream/candidate/lags:
          * this trial never emits, whatever w_max. */
-        *lb_out = (size_t)-1;
+        st->lb = (size_t)-1;
         if (prep == NULL) {
             free(e);
             free(f);
@@ -5195,7 +5308,7 @@ have_e:
     if (prefix + 3 > w_max) {
         /* Finished length is prefix plus an adaptive
          * substream of at least 3 bytes. */
-        *lb_out = w_max;
+        st->lb = w_max;
         if (prep == NULL) {
             free(e);
             free(f);
@@ -5218,25 +5331,35 @@ have_e:
              * above w_max (the caller then rejects it but
              * caches it); mirror that bound exactly. */
             if (w13 > w_max + 4) {
-                *lb_out = w13 - 1;
+                st->lb = w13 - 1;
                 return 0;
             }
-            out[0] = (uint8_t)waste;
-            for (s = 0; s < nseg; s++) {
-                int have = gains[s][0] || gains[s][1] ||
-                           gains[s][2];
-                uint32_t v = !have
-                                 ? 0
-                                 : (uint32_t)(2 * lags[s]);
-                pos += write_uvarint(out + pos, v);
-                if (have)
-                    out[pos++] =
-                        (uint8_t)(int8_t)gains[s][1];
+            st->bytes = (uint8_t *)malloc(w13);
+            if (st->bytes != NULL) {
+                uint8_t *out = st->bytes;
+                out[0] = (uint8_t)waste;
+                for (s = 0; s < nseg; s++) {
+                    int have = gains[s][0] || gains[s][1] ||
+                               gains[s][2];
+                    uint32_t v = !have
+                                     ? 0
+                                     : (uint32_t)(2 * lags[s]);
+                    pos += write_uvarint(out + pos, v);
+                    if (have)
+                        out[pos++] =
+                            (uint8_t)(int8_t)gains[s][1];
+                }
+                memcpy(out + prefix,
+                       prep->bytes12 + prep->prefix12,
+                       prep->w12 - prep->prefix12);
+                st->kind = 2;
+                st->w = st->lo = st->hi = w13;
+                st->delta = st->dlo = st->dhi =
+                    prep->delta12;
+                return 2;
             }
-            memcpy(out + prefix, prep->bytes12 + prep->prefix12,
-                   prep->w12 - prep->prefix12);
-            *delta_out = prep->delta12;
-            return w13;
+            /* OOM: fall through to costing + encode,
+             * which produces the identical substream. */
         }
     }
     rc = cost_channel_adaptive(x, n, depth, cand, 4, w_max,
@@ -5246,62 +5369,122 @@ have_e:
         /* rc == 0: proven ideal-length interval lies
          * above w_max. rc < 0 proves nothing. */
         if (rc == 0)
-            *lb_out = w_max;
+            st->lb = w_max;
         if (prep == NULL) {
             free(e);
             free(f);
         }
         return 0;
     }
-    out[0] = (uint8_t)waste;
-    if (variant_byte >= 0)
-        out[1] = (uint8_t)variant_byte;
-    {
-        size_t pos = variant_byte >= 0 ? 2 : 1;
-        for (s = 0; s < nseg; s++) {
-            int have = gains[s][0] || gains[s][1] ||
-                       gains[s][2];
-            uint32_t v = !have ? 0
-                         : taps3 ? (uint32_t)(2 * lags[s] +
-                                              seg3[s])
-                                 : (uint32_t)lags[s];
-            pos += write_uvarint(out + pos, v);
-            if (have) {
-                if (seg3[s]) {
-                    out[pos++] = (uint8_t)(int8_t)gains[s][0];
-                    out[pos++] = (uint8_t)(int8_t)gains[s][1];
-                    out[pos++] = (uint8_t)(int8_t)gains[s][2];
-                } else {
-                    out[pos++] = (uint8_t)(int8_t)gains[s][1];
-                }
-            }
-        }
+    st->lo = lo;
+    st->hi = hi;
+    st->dlo = dlo;
+    st->dhi = dhi;
+    st->prefix = prefix;
+    st->nseg = nseg;
+    memcpy(st->lags, lags, nseg * sizeof(int));
+    memcpy(st->gains, gains, sizeof(gains));
+    memcpy(st->seg3, seg3, sizeof(seg3));
+    if (!copy_f) {
+        /* The caller guarantees no later trial in this
+         * channel reuses the prep slot (or prep is NULL
+         * and ownership transfers), so the residuals can
+         * be borrowed instead of copied. */
+        st->f = f;
+        st->f_owned = prep == NULL;
+        if (prep == NULL)
+            free(e);
+        st->kind = 1;
+        return 1;
     }
-    w = encode_channel_adaptive(x, n, depth, cand,
-                                out + prefix, w_max + 4 - prefix,
-                                4, w_max - prefix, f, &done_flag,
-                                NULL, NULL, delta_out);
-    if (!taps3 && prep != NULL && w != 0) {
-        uint8_t *copy =
-            (uint8_t *)malloc(prefix + w);
-        if (copy != NULL) {
-            memcpy(copy, out, prefix + w);
-            free(prep->bytes12);
-            prep->bytes12 = copy;
-            prep->w12 = prefix + w;
-            prep->prefix12 = prefix;
-            prep->delta12 = *delta_out;
-            memcpy(prep->gains12, gains, sizeof(gains));
-            prep->have12 = 1;
+    st->f = (int64_t *)malloc(rn * sizeof(int64_t));
+    st->f_owned = 1;
+    if (st->f != NULL) {
+        memcpy(st->f, f, rn * sizeof(int64_t));
+        if (prep == NULL) {
+            free(e);
+            free(f);
         }
+        st->kind = 1;
+        return 1;
     }
+    /* OOM copying the residuals: encode now, exactly as
+     * the unsplit trial did, and keep the exact bytes. */
+    st->bytes = (uint8_t *)malloc(w_max + 8);
+    if (st->bytes == NULL) {
+        if (prep == NULL) {
+            free(e);
+            free(f);
+        }
+        return 0;
+    }
+    st->f = f;
+    st->f_owned = 0;
+    w = pitch_trial_emit(st, x, n, st->bytes, w_max,
+                         &st->delta);
+    st->f = NULL;
     if (prep == NULL) {
         free(e);
         free(f);
     }
+    if (w == 0) {
+        free(st->bytes);
+        st->bytes = NULL;
+        st->lb = w_max; /* encode abort past the cap */
+        return 0;
+    }
+    st->kind = 2;
+    st->w = st->lo = st->hi = w;
+    st->dlo = st->dhi = st->delta;
+    return 2;
+}
+
+/* Encode phase for a costed trial. On a zero return
+ * *lb_out is the proven bound w_max, as before. */
+static size_t pitch_trial_encode(pitch_trial_state *st,
+                                 const int32_t *x, size_t n,
+                                 uint8_t *out, size_t w_max,
+                                 int *delta_out,
+                                 size_t *lb_out)
+{
+    size_t w = pitch_trial_emit(st, x, n, out, w_max,
+                                delta_out);
     if (w == 0)
-        *lb_out = w_max; /* encode abort past the cap */
-    return w ? prefix + w : 0;
+        *lb_out = w_max;
+    return w;
+}
+
+/* The unsplit trial, for callers outside the
+ * interval-first path: cost, then encode at once. */
+static size_t pitch_trial_channel(const int32_t *x, size_t n,
+                                  int depth, int waste,
+                                  const adapt_cand *cand,
+                                  size_t w_max, uint8_t *out,
+                                  int *lags, int *lags_done,
+                                  int taps3, int *delta_out,
+                                  pitch_prep *prep,
+                                  size_t *lb_out,
+                                  size_t seg_len, int lag_max,
+                                  int variant_byte)
+{
+    pitch_trial_state st;
+    int kind = pitch_trial_cost(x, n, depth, waste, cand,
+                                w_max, lags, lags_done,
+                                taps3, prep, seg_len,
+                                lag_max, variant_byte, 0,
+                                &st);
+    size_t w = 0;
+    *lb_out = st.lb;
+    if (kind == 2) {
+        memcpy(out, st.bytes, st.w);
+        *delta_out = st.delta;
+        w = st.w;
+    } else if (kind == 1) {
+        w = pitch_trial_encode(&st, x, n, out, w_max,
+                               delta_out, lb_out);
+    }
+    pitch_trial_state_clear(&st);
+    return w;
 }
 
 /* Entropy mode 14 (payload v14, encode level 13):
@@ -7678,6 +7861,805 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                         ce->lb = slo[ci] - 1;
                                 }
                     }
+                }
+                /* Interval-first pitch selection (v0.77):
+                 * cost every pitch candidate/variant in
+                 * the sequential trial order (lag
+                 * establishment and cache skips exactly as
+                 * the loop below, at the untightened win
+                 * bound), then encode only entries whose
+                 * proven interval could still beat the
+                 * best exact length, smallest interval
+                 * first, earliest entry on ties -- the
+                 * mode 11 costing pattern applied to
+                 * modes 12/13/16. An entry the sequential
+                 * loop would have skipped on a cache bound
+                 * tightened by an earlier exact length,
+                 * but which is costed here, has true
+                 * length above that bound, so it cannot
+                 * displace the earlier exact winner (a
+                 * tie would go to the earlier entry);
+                 * candidate 0's cache decisions use the
+                 * untightened bound in both loops, so
+                 * which candidate establishes the lags is
+                 * unchanged. Costed-but-not-encoded
+                 * entries cache the proven bound lo - 1
+                 * (never in the adaptive cache for
+                 * candidate 0, as below). */
+                if (trial_mode >= 12 && trial_mode != 14 &&
+                    n >= 2048 && n <= 262144) {
+                    pitch_trial_state pst[24];
+                    const uint8_t *pbytes[24];
+                    adapt_cache_entry *pce_ac[24];
+                    pitch_cache_entry *pce_pc[24];
+                    size_t plo[24], phi[24];
+                    int pdlo[24], pdhi[24], pstate[24];
+                    int pci[24], pvar[24], plag_alt[24];
+                    int pinit[24];
+                    int nent = 0, ei, nv = trial_mode >= 16
+                                               ? 2 : 1;
+                    size_t rem_min =
+                        3 * (size_t)(ch_count - c - 1);
+                    size_t w_max_bound = 0, gbest_hi = 0;
+                    int gbest_ei = -1;
+                    costed_done = 1;
+                    if (bound >= tpos + rem_min + 4)
+                        w_max_bound =
+                            bound - 1 - tpos - rem_min;
+                    for (ei = 0; ei < 24; ei++) {
+                        pinit[ei] = 0;
+                        pbytes[ei] = NULL;
+                        pce_ac[ei] = NULL;
+                        pce_pc[ei] = NULL;
+                        plo[ei] = phi[ei] = 0;
+                        pdlo[ei] = pdhi[ei] = 0;
+                        pstate[ei] = 0;
+                        pci[ei] = pvar[ei] = -1;
+                        plag_alt[ei] = 0;
+                    }
+                    if (w_max_bound >= 8)
+                    for (ci = 0; ci < ncand; ci++) {
+                        int dup = 0, cj, v16;
+                        int data_id = ch_count == 2
+                                          ? stereo_data_id(
+                                                coupling, c)
+                                          : -1;
+                        int pitch_id = ch_count == 2
+                                           ? stereo_data_id(
+                                                 coupling, c)
+                                       : ch_count == 1 ? 9
+                                                       : -1;
+                        if (cand[ci] == NULL)
+                            continue;
+                        for (cj = 0; cj < ci; cj++)
+                            if (cand[cj] != NULL &&
+                                adapt_cand_eq(cand[ci],
+                                              cand[cj]))
+                                dup = 1;
+                        if (dup)
+                            continue;
+                        if (coupling >= 4 && c == 0)
+                            data_id = coupling == 4 ? 5 : 7;
+                        for (v16 = 0; v16 < nv; v16++) {
+                            int variant16 =
+                                trial_mode >= 16 ? v16 : -1;
+                            int restricted =
+                                trial_mode < 16 && ci != 0 &&
+                                ci != 2;
+                            adapt_cache_entry *ce = NULL;
+                            pitch_cache_entry *pce = NULL;
+                            size_t limit = w_max_bound;
+                            if (gbest_ei >= 0) {
+                                size_t glimit =
+                                    gbest_hi -
+                                    (nent > gbest_ei ? 1 : 0);
+                                if (glimit < limit)
+                                    limit = glimit;
+                            }
+                            if (nent >= 24)
+                                break;
+                            ei = nent;
+                            pci[ei] = ci;
+                            pvar[ei] = variant16;
+                            nent++;
+                            /* Adaptive cache (modes
+                             * 12/13), as in the loop
+                             * below at w_max_bound. */
+                            if (acache != NULL &&
+                                data_id >= 0 &&
+                                trial_mode < 16) {
+                                int ai3;
+                                for (ai3 = 0; ai3 < nacache;
+                                     ai3++) {
+                                    adapt_cache_entry *e =
+                                        &acache[ai3];
+                                    if (e->data_id ==
+                                            data_id &&
+                                        e->mode == acache_mode &&
+                                        e->variant == 0 &&
+                                        e->type ==
+                                            cand[ci]->type &&
+                                        e->order ==
+                                            cand[ci]->order &&
+                                        e->shift ==
+                                            cand[ci]->shift &&
+                                        memcmp(e->coef,
+                                               cand[ci]->coef,
+                                               sizeof(e->coef)) ==
+                                            0) {
+                                        ce = e;
+                                        break;
+                                    }
+                                }
+                                if (ce != NULL &&
+                                    ce->w != 0) {
+                                    if (ce->w <=
+                                        w_max_bound) {
+                                        pstate[ei] = 2;
+                                        plo[ei] = phi[ei] =
+                                            ce->w;
+                                        pdlo[ei] = pdhi[ei] =
+                                            ce->delta;
+                                        pbytes[ei] = ce->bytes;
+                                    }
+                                    pce_ac[ei] = ce;
+                                    goto pitch_ent_done;
+                                }
+                                if (ce != NULL &&
+                                    limit <=
+                                        (trial_mode >= 12 &&
+                                                 ci > 0 &&
+                                                 !(trial_mode >=
+                                                           16
+                                                       ? pitch_lags16_done
+                                                             [0]
+                                                       : pitch_lags_done)
+                                             ? ce->lb_alt
+                                             : ce->lb)) {
+                                    pce_ac[ei] = ce;
+                                    goto pitch_ent_done;
+                                }
+                            }
+                            if (restricted) {
+                                /* No pitch trial for this
+                                 * candidate (only a cached
+                                 * exact substream above can
+                                 * win); the loop below
+                                 * still creates its cache
+                                 * entry. */
+                                if (acache != NULL &&
+                                    data_id >= 0 &&
+                                    trial_mode < 16 &&
+                                    ce == NULL &&
+                                    nacache <
+                                        ADAPT_CACHE_MAX) {
+                                    ce = &acache[nacache++];
+                                    ce->data_id = data_id;
+                                    ce->mode = acache_mode;
+                                    ce->variant = 0;
+                                    ce->type = cand[ci]->type;
+                                    ce->order =
+                                        cand[ci]->order;
+                                    ce->shift =
+                                        cand[ci]->shift;
+                                    memcpy(ce->coef,
+                                           cand[ci]->coef,
+                                           sizeof(ce->coef));
+                                    ce->w = 0;
+                                    ce->delta = 0;
+                                    ce->lb = 0;
+                                    ce->lb_alt = 0;
+                                    ce->clo = ce->chi = 0;
+                                    ce->cdelta_lo =
+                                        ce->cdelta_hi = 0;
+                                    ce->bytes = NULL;
+                                }
+                                pce_ac[ei] = ce;
+                                goto pitch_ent_done;
+                            }
+                            /* A costing limit below 8
+                             * would skip the trial (and
+                             * its lag establishment)
+                             * where the sequential loop,
+                             * with a larger bound, runs
+                             * it; cost at 8 instead --
+                             * the interval still decides
+                             * selection exactly. */
+                            if (limit < 8)
+                                limit = 8;
+                            {
+                            int pcache_use =
+                                pcache != NULL &&
+                                pitch_id >= 0 &&
+                                cand[ci]->type != 5 &&
+                                (size_t)cand[ci]->order < n;
+                            int pcache_lookup =
+                                trial_mode >= 16 ||
+                                coupling >= 4;
+                            int cache_done = 0;
+                            int *lags_ptr =
+                                variant16 >= 0
+                                    ? pitch_lags16[variant16]
+                                    : pitch_lags;
+                            int *lags_done_ptr =
+                                variant16 >= 0
+                                    ? &pitch_lags16_done
+                                          [variant16]
+                                    : &pitch_lags_done;
+                            size_t lags_bytes =
+                                variant16 >= 0
+                                    ? sizeof(pitch_lags16[0])
+                                    : sizeof(pitch_lags);
+                            int lags_were_done =
+                                *lags_done_ptr;
+                            const adapt_cand *lag_src =
+                                lags_were_done
+                                    ? (variant16 >= 0
+                                           ? lag_src16
+                                                 [variant16]
+                                           : lag_src_pitch)
+                                    : cand[ci];
+                            plag_alt[ei] = !lags_were_done;
+                            if (pcache_use && pcache_lookup &&
+                                lag_src != NULL) {
+                                pce = pitch_cache_find(
+                                    pcache, &npcache,
+                                    pitch_id, trial_mode,
+                                    variant16, cand[ci],
+                                    lag_src, 0);
+                                if (pce != NULL &&
+                                    (pce->w != 0 ||
+                                     limit <= pce->lb)) {
+                                    int establish = 1;
+                                    if (!lags_were_done) {
+                                        const adapt_cand
+                                            *key =
+                                            ch_count == 2
+                                                ? (variant16 >=
+                                                           0
+                                                       ? &pitch_lag_key16
+                                                             [variant16]
+                                                             [pitch_id]
+                                                       : &pitch_lag_key
+                                                             [pitch_id])
+                                            : ch_count == 1
+                                                ? (variant16 >=
+                                                           0
+                                                       ? &mono_pitch_key16
+                                                             [variant16]
+                                                       : &mono_pitch_key)
+                                                : NULL;
+                                        int cached =
+                                            ch_count == 2
+                                                ? (variant16 >=
+                                                           0
+                                                       ? pitch_lag_cached16
+                                                             [variant16]
+                                                             [pitch_id]
+                                                       : pitch_lag_cached
+                                                             [pitch_id])
+                                            : ch_count == 1
+                                                ? (variant16 >=
+                                                           0
+                                                       ? mono_pitch_cached16
+                                                             [variant16]
+                                                       : mono_pitch_cached)
+                                                : 0;
+                                        establish = 0;
+                                        if (cached &&
+                                            key != NULL &&
+                                            adapt_cand_eq(
+                                                key,
+                                                cand[ci])) {
+                                            memcpy(
+                                                lags_ptr,
+                                                ch_count == 2
+                                                    ? (variant16 >=
+                                                               0
+                                                           ? pitch_lag_cache16
+                                                                 [variant16]
+                                                                 [pitch_id]
+                                                           : pitch_lag_cache
+                                                                 [pitch_id])
+                                                    : (variant16 >=
+                                                               0
+                                                           ? mono_pitch_lags16
+                                                                 [variant16]
+                                                           : mono_pitch_lags),
+                                                lags_bytes);
+                                            *lags_done_ptr = 1;
+                                            lags_were_done = 1;
+                                            if (variant16 >= 0)
+                                                lag_src16
+                                                    [variant16] =
+                                                    cand[ci];
+                                            else
+                                                lag_src_pitch =
+                                                    cand[ci];
+                                            establish = 1;
+                                        }
+                                    }
+                                    if (establish) {
+                                        cache_done = 1;
+                                        if (pce->w != 0 &&
+                                            pce->w <=
+                                                w_max_bound) {
+                                            pstate[ei] = 2;
+                                            plo[ei] = phi[ei] =
+                                                pce->w;
+                                            pdlo[ei] =
+                                                pdhi[ei] =
+                                                pce->delta;
+                                            pbytes[ei] =
+                                                pce->bytes;
+                                        }
+                                    }
+                                }
+                            }
+                            if (!cache_done) {
+                                pitch_prep *prep = NULL;
+                                int kind;
+                                if (!*lags_done_ptr) {
+                                    const adapt_cand *key =
+                                        ch_count == 2
+                                            ? (variant16 >= 0
+                                                   ? &pitch_lag_key16
+                                                         [variant16]
+                                                         [pitch_id]
+                                                   : &pitch_lag_key
+                                                         [pitch_id])
+                                        : ch_count == 1
+                                            ? (variant16 >= 0
+                                                   ? &mono_pitch_key16
+                                                         [variant16]
+                                                   : &mono_pitch_key)
+                                            : NULL;
+                                    int cached =
+                                        ch_count == 2
+                                            ? (variant16 >= 0
+                                                   ? pitch_lag_cached16
+                                                         [variant16]
+                                                         [pitch_id]
+                                                   : pitch_lag_cached
+                                                         [pitch_id])
+                                        : ch_count == 1
+                                            ? (variant16 >= 0
+                                                   ? mono_pitch_cached16
+                                                         [variant16]
+                                                   : mono_pitch_cached)
+                                            : 0;
+                                    if (cached && key != NULL &&
+                                        adapt_cand_eq(
+                                            key, cand[ci])) {
+                                        memcpy(
+                                            lags_ptr,
+                                            ch_count == 2
+                                                ? (variant16 >= 0
+                                                       ? pitch_lag_cache16
+                                                             [variant16]
+                                                             [pitch_id]
+                                                       : pitch_lag_cache
+                                                             [pitch_id])
+                                                : (variant16 >= 0
+                                                       ? mono_pitch_lags16
+                                                             [variant16]
+                                                       : mono_pitch_lags),
+                                            lags_bytes);
+                                        *lags_done_ptr = 1;
+                                        lags_were_done = 1;
+                                        if (variant16 >= 0)
+                                            lag_src16
+                                                [variant16] =
+                                                cand[ci];
+                                        else
+                                            lag_src_pitch =
+                                                cand[ci];
+                                    }
+                                }
+                                if (pitch_id >= 0 &&
+                                    n <= 65536) {
+                                    int role =
+                                        variant16 >= 0
+                                            ? 2 +
+                                                  variant16 * 5 +
+                                                  (ci < 4 ? ci
+                                                          : 4)
+                                            : ci == 0 ? 0 : 1;
+                                    if (pitch_preps[pitch_id]
+                                                   [role] ==
+                                        NULL)
+                                        pitch_preps[pitch_id]
+                                                   [role] =
+                                            (pitch_prep *)calloc(
+                                                1,
+                                                sizeof(
+                                                    pitch_prep));
+                                    prep =
+                                        pitch_preps[pitch_id]
+                                                   [role];
+                                }
+                                pinit[ei] = 1;
+                                kind = pitch_trial_cost(
+                                    adapt_waste > 0
+                                        ? adapt_shifted
+                                        : work + (size_t)c * n,
+                                    n, depth - adapt_waste,
+                                    adapt_waste, cand[ci],
+                                    limit, lags_ptr,
+                                    lags_done_ptr,
+                                    trial_mode == 13 ||
+                                        variant16 >= 0,
+                                    prep,
+                                    variant16 == 0 ? 2048
+                                                   : PITCH_SEG,
+                                    variant16 == 1
+                                        ? 2048
+                                        : PITCH_LAG_MAX,
+                                    variant16,
+                                    /* Prep roles are
+                                     * distinct per entry
+                                     * unless two candidates
+                                     * share the ci >= 4 role;
+                                     * only then must the
+                                     * residuals be copied. */
+                                    trial_mode >= 16 &&
+                                        ncand >= 6,
+                                    &pst[ei]);
+                                if (*lags_done_ptr &&
+                                    (variant16 >= 0
+                                         ? lag_src16
+                                               [variant16]
+                                         : lag_src_pitch) ==
+                                        NULL) {
+                                    if (variant16 >= 0)
+                                        lag_src16[variant16] =
+                                            cand[ci];
+                                    else
+                                        lag_src_pitch =
+                                            cand[ci];
+                                }
+                                if (!lags_were_done &&
+                                    *lags_done_ptr &&
+                                    ch_count <= 2) {
+                                    if (ch_count == 2) {
+                                        if (variant16 >= 0) {
+                                            memcpy(
+                                                pitch_lag_cache16
+                                                    [variant16]
+                                                    [pitch_id],
+                                                lags_ptr,
+                                                lags_bytes);
+                                            pitch_lag_key16
+                                                [variant16]
+                                                [pitch_id] =
+                                                *cand[ci];
+                                            pitch_lag_cached16
+                                                [variant16]
+                                                [pitch_id] = 1;
+                                        } else {
+                                            memcpy(
+                                                pitch_lag_cache
+                                                    [pitch_id],
+                                                lags_ptr,
+                                                lags_bytes);
+                                            pitch_lag_key
+                                                [pitch_id] =
+                                                *cand[ci];
+                                            pitch_lag_cached
+                                                [pitch_id] = 1;
+                                        }
+                                    } else if (variant16 >=
+                                               0) {
+                                        memcpy(
+                                            mono_pitch_lags16
+                                                [variant16],
+                                            lags_ptr,
+                                            lags_bytes);
+                                        mono_pitch_key16
+                                            [variant16] =
+                                            *cand[ci];
+                                        mono_pitch_cached16
+                                            [variant16] = 1;
+                                    } else {
+                                        memcpy(mono_pitch_lags,
+                                               lags_ptr,
+                                               lags_bytes);
+                                        mono_pitch_key =
+                                            *cand[ci];
+                                        mono_pitch_cached = 1;
+                                    }
+                                }
+                                if (pcache_use &&
+                                    lag_src != NULL)
+                                    pce = pitch_cache_find(
+                                        pcache, &npcache,
+                                        pitch_id, trial_mode,
+                                        variant16, cand[ci],
+                                        lag_src, 1);
+                                if (kind == 2) {
+                                    pstate[ei] = 2;
+                                    plo[ei] = phi[ei] =
+                                        pst[ei].w;
+                                    pdlo[ei] = pdhi[ei] =
+                                        pst[ei].delta;
+                                    pbytes[ei] =
+                                        pst[ei].bytes;
+                                } else if (kind == 1) {
+                                    pstate[ei] = 1;
+                                    plo[ei] = pst[ei].lo;
+                                    phi[ei] = pst[ei].hi;
+                                    pdlo[ei] = pst[ei].dlo;
+                                    pdhi[ei] = pst[ei].dhi;
+                                }
+                                /* Cache stores the
+                                 * sequential loop made at
+                                 * once; a costed entry's
+                                 * store waits for the
+                                 * encode phase. */
+                                if (pce != NULL &&
+                                    kind != 1) {
+                                    if (kind == 2 &&
+                                        pce->w == 0) {
+                                        pce->bytes =
+                                            (uint8_t *)malloc(
+                                                pst[ei].w);
+                                        if (pce->bytes !=
+                                            NULL) {
+                                            memcpy(
+                                                pce->bytes,
+                                                pst[ei].bytes,
+                                                pst[ei].w);
+                                            pce->w =
+                                                pst[ei].w;
+                                            pce->delta =
+                                                pst[ei].delta;
+                                        } else if (pst[ei].w >
+                                                       0 &&
+                                                   pst[ei].w -
+                                                           1 >
+                                                       pce->lb) {
+                                            pce->lb =
+                                                pst[ei].w - 1;
+                                        }
+                                    } else if (kind == 0 &&
+                                               pst[ei].lb >
+                                                   pce->lb) {
+                                        pce->lb = pst[ei].lb;
+                                    }
+                                }
+                                if (acache != NULL &&
+                                    data_id >= 0 &&
+                                    trial_mode < 16) {
+                                    if (ce == NULL &&
+                                        nacache <
+                                            ADAPT_CACHE_MAX) {
+                                        ce =
+                                            &acache[nacache++];
+                                        ce->data_id = data_id;
+                                        ce->mode =
+                                            acache_mode;
+                                        ce->variant = 0;
+                                        ce->type =
+                                            cand[ci]->type;
+                                        ce->order =
+                                            cand[ci]->order;
+                                        ce->shift =
+                                            cand[ci]->shift;
+                                        memcpy(ce->coef,
+                                               cand[ci]->coef,
+                                               sizeof(
+                                                   ce->coef));
+                                        ce->w = 0;
+                                        ce->delta = 0;
+                                        ce->lb = 0;
+                                        ce->lb_alt = 0;
+                                        ce->clo = ce->chi = 0;
+                                        ce->cdelta_lo =
+                                            ce->cdelta_hi = 0;
+                                        ce->bytes = NULL;
+                                    }
+                                    if (ce != NULL &&
+                                        kind == 2 &&
+                                        ce->w == 0) {
+                                        ce->bytes =
+                                            (uint8_t *)malloc(
+                                                pst[ei].w);
+                                        if (ce->bytes !=
+                                            NULL) {
+                                            memcpy(
+                                                ce->bytes,
+                                                pst[ei].bytes,
+                                                pst[ei].w);
+                                            ce->w = pst[ei].w;
+                                            ce->delta =
+                                                pst[ei].delta;
+                                        }
+                                    } else if (ce != NULL &&
+                                               kind == 0 &&
+                                               ci > 0 &&
+                                               pst[ei].lb !=
+                                                   0) {
+                                        size_t *lbp =
+                                            plag_alt[ei]
+                                                ? &ce->lb_alt
+                                                : &ce->lb;
+                                        if (pst[ei].lb > *lbp)
+                                            *lbp = pst[ei].lb;
+                                    }
+                                }
+                            }
+                            pce_pc[ei] = pce;
+                            }
+                        pitch_ent_done:
+                            if (pce_ac[ei] == NULL)
+                                pce_ac[ei] = ce;
+                            if (pstate[ei] != 0 &&
+                                (plo[ei] > w_max_bound ||
+                                 tpos + plo[ei] +
+                                         (size_t)pdlo[ei] >
+                                     trial_cap))
+                                pstate[ei] = 0;
+                            if (pstate[ei] != 0 &&
+                                phi[ei] <= w_max_bound &&
+                                tpos + phi[ei] +
+                                        (size_t)pdhi[ei] <=
+                                    trial_cap &&
+                                (gbest_ei < 0 ||
+                                 phi[ei] < gbest_hi ||
+                                 (phi[ei] == gbest_hi &&
+                                  ei < gbest_ei))) {
+                                gbest_hi = phi[ei];
+                                gbest_ei = ei;
+                            }
+                        }
+                    }
+                    {
+                        size_t best_exact = 0;
+                        int best_ei = -1;
+                        for (;;) {
+                            int pick = -1;
+                            size_t w;
+                            int delta = 0;
+                            for (ei = 0; ei < nent; ei++) {
+                                if (pstate[ei] != 1 &&
+                                    pstate[ei] != 2)
+                                    continue;
+                                if (best_exact != 0 &&
+                                    !(plo[ei] < best_exact ||
+                                      (plo[ei] ==
+                                           best_exact &&
+                                       ei < best_ei)))
+                                    continue;
+                                if (pick < 0 ||
+                                    plo[ei] < plo[pick] ||
+                                    (plo[ei] == plo[pick] &&
+                                     ei < pick))
+                                    pick = ei;
+                            }
+                            if (pick < 0)
+                                break;
+                            ei = pick;
+                            if (pstate[ei] == 2) {
+                                w = plo[ei];
+                                delta = pdlo[ei];
+                                pstate[ei] = 3;
+                                if (tpos + w +
+                                            (size_t)delta <=
+                                        trial_cap &&
+                                    (best_exact == 0 ||
+                                     w < best_exact ||
+                                     (w == best_exact &&
+                                      ei < best_ei))) {
+                                    memcpy(adapt_trial + tpos,
+                                           pbytes[ei], w);
+                                    best_exact = w;
+                                    best_ei = ei;
+                                }
+                                continue;
+                            }
+                            {
+                                size_t elb = 0;
+                                w = pitch_trial_encode(
+                                    &pst[ei],
+                                    adapt_waste > 0
+                                        ? adapt_shifted
+                                        : work +
+                                              (size_t)c * n,
+                                    n, adapt_chan,
+                                    w_max_bound, &delta,
+                                    &elb);
+                                pstate[ei] = 3;
+                                if (pce_pc[ei] != NULL) {
+                                    pitch_cache_entry *pce =
+                                        pce_pc[ei];
+                                    if (w != 0 &&
+                                        pce->w == 0) {
+                                        pce->bytes =
+                                            (uint8_t *)malloc(
+                                                w);
+                                        if (pce->bytes !=
+                                            NULL) {
+                                            memcpy(pce->bytes,
+                                                   adapt_chan,
+                                                   w);
+                                            pce->w = w;
+                                            pce->delta = delta;
+                                        } else if (w - 1 >
+                                                   pce->lb) {
+                                            pce->lb = w - 1;
+                                        }
+                                    } else if (w == 0 &&
+                                               elb > pce->lb) {
+                                        pce->lb = elb;
+                                    }
+                                }
+                                if (pce_ac[ei] != NULL) {
+                                    adapt_cache_entry *ce =
+                                        pce_ac[ei];
+                                    if (w != 0 &&
+                                        ce->w == 0) {
+                                        ce->bytes =
+                                            (uint8_t *)malloc(
+                                                w);
+                                        if (ce->bytes !=
+                                            NULL) {
+                                            memcpy(ce->bytes,
+                                                   adapt_chan,
+                                                   w);
+                                            ce->w = w;
+                                            ce->delta = delta;
+                                        }
+                                    } else if (w == 0 &&
+                                               pci[ei] > 0) {
+                                        size_t *lbp =
+                                            plag_alt[ei]
+                                                ? &ce->lb_alt
+                                                : &ce->lb;
+                                        if (elb > *lbp)
+                                            *lbp = elb;
+                                    }
+                                }
+                            }
+                            if (w != 0 &&
+                                tpos + w + (size_t)delta <=
+                                    trial_cap &&
+                                (best_exact == 0 ||
+                                 w < best_exact ||
+                                 (w == best_exact &&
+                                  ei < best_ei))) {
+                                memcpy(adapt_trial + tpos,
+                                       adapt_chan, w);
+                                best_exact = w;
+                                best_ei = ei;
+                            }
+                        }
+                        /* Costed but never encoded: the
+                         * proven bound lo - 1. */
+                        for (ei = 0; ei < nent; ei++) {
+                            if (!pinit[ei] ||
+                                pst[ei].kind != 1 ||
+                                pstate[ei] == 3)
+                                continue;
+                            if (pce_pc[ei] != NULL &&
+                                plo[ei] > 0 &&
+                                plo[ei] - 1 >
+                                    pce_pc[ei]->lb)
+                                pce_pc[ei]->lb = plo[ei] - 1;
+                            if (pce_ac[ei] != NULL &&
+                                pci[ei] > 0 && plo[ei] > 0) {
+                                size_t *lbp =
+                                    plag_alt[ei]
+                                        ? &pce_ac[ei]->lb_alt
+                                        : &pce_ac[ei]->lb;
+                                if (plo[ei] - 1 > *lbp)
+                                    *lbp = plo[ei] - 1;
+                            }
+                        }
+                        best_w = best_exact;
+                    }
+                    for (ei = 0; ei < nent; ei++)
+                        if (pinit[ei])
+                            pitch_trial_state_clear(&pst[ei]);
                 }
                 if (!costed_done)
                 for (ci = 0; ci < ncand; ci++) {

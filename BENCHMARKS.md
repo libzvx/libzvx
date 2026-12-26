@@ -66,12 +66,22 @@ bit-exact (sha256 of the decoded raw matches the source).
 | FFV1 | 27.87 MiB | 35.23% | — | 2.08 s | 2.28 s |
 | x264rgb lossless | 44.76 MiB | 56.59% | 1.61x | 10.85 s | 8.47 s |
 
-(ZVX size unchanged in v0.59-v0.76 -- v0.59/v0.61/v0.63/
+(ZVX size unchanged in v0.59-v0.77 -- v0.59/v0.61/v0.63/
 v0.66/v0.68/v0.70/v0.71/v0.73/v0.75 are audio container
 bumps (v33/v34/v35/v36/v37/v38/v39/v40/v41) with video
 payloads unchanged, v0.60/v0.62/v0.64/v0.65/v0.67/
-v0.69/v0.72/v0.74/v0.76 byte-identical speed recovery
-(v0.76: audio level-14 encode 0.663-0.817x v0.75 by
+v0.69/v0.72/v0.74/v0.76/v0.77 byte-identical speed
+recovery (v0.77: audio interval-first pitch selection,
+level-14 encode 0.976-0.989x v0.76 on pitch-relevant
+signals, rock 1.012x / mono speech 1.014x disclosed,
+level 13 0.944-0.999x on six of seven, decode
+untouched; video largest-tile-first decode order +
+decode default thread cap min(16, 1.5x online CPUs),
+pan decode wall 0.933x / footage decode 0.997x at
+default threads on this 4-vCPU VM, footage encode
+1.038x wall / 1.022x CPU layout effect disclosed; no
+new bench table times measured. v0.76: audio level-14
+encode 0.663-0.817x v0.75 by
 pitch-result cache + weighted-base sharing + AVX2
 lag-search dot, level 13 0.874-0.971x, decode
 untouched; video older codecs/HDR/alpha default

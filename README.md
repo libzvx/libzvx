@@ -11,7 +11,7 @@ decodes faster.
 
 | | |
 |---|---|
-| **Version** | v0.76 (container v41 with audio; v32/v3 video-only) |
+| **Version** | v0.77 (container v41 with audio; v32/v3 video-only) |
 | **Extension / magic** | `.zvx` / `ZVX1` |
 | **Implementation** | C11, no dependencies |
 | **License** | MIT |
@@ -255,6 +255,48 @@ ERR_BUFFER. Intra residuals are now wrapped modulo the
 alphabet size and unwrapped on decode (a no-op for every
 previously valid pixel, so bench output is unchanged);
 a correlated-noise regression test covers it.
+v0.77 is speed recovery only, bitstream unchanged, every
+output byte-identical to v0.76 (containers stay v41 with
+audio, v32/v3 video-only; bench sizes unchanged, footage
+24,831,859 bytes, 29.94% of raw, 0.85x FFV1). Audio:
+interval-first pitch selection. Most pitch trial encodes
+only improve an intermediate best and lose to a later
+candidate/variant (music clip, level 14: 76 pitch
+arithmetic encodes per 4 frames), so modes 12/13/16 now
+cost every candidate/variant by its proven ideal-length
+interval first -- in the sequential trial order, with lag
+establishment and cache behaviour replicated, so lag
+provenance is unchanged -- and then arithmetic-encode
+only the entries whose interval could still beat the best
+exact length, smallest interval first, ties to the
+earliest entry (music pitch encodes 76 -> 40 per
+4 frames). Level-14 encode 0.976-0.989x v0.76,
+paired-median interleaved A/B, on the five pitch-relevant
+suite signals (piano 24-bit 0.976x, ambient 0.977x,
+live-room 0.979x, electronic 0.983x, music 0.989x);
+rock 1.012x and mono speech 1.014x disclosed -- pitch
+trials there encode almost nothing (rock 2 encodes per
+clip, speech 0), so the interval bookkeeping is pure
+overhead. Level 13 improves on six of seven signals
+(0.944-0.999x; ambient 1.031x disclosed), decode
+untouched. Video: tile decode jobs now run
+largest-tile-first (LPT scheduling for the unequal tile
+jobs behind the frame barrier -- at 1080p the 384-wide
+and 56-high edge tiles interleave with full tiles in
+raster order, so a full tile could start last) and the
+decode default thread cap is min(16, 1.5x online CPUs)
+instead of min(16, CPUs), partially undoing the v0.75
+pan-decode quantisation disclosed then (encode keeps the
+1x cap, explicit ZVX_THREADS honoured exactly,
+>=16-CPU machines unchanged; cap 2x measured worse --
+six tile jobs cannot feed eight workers). Paired
+interleaved A/B at default threads on this 4-vCPU VM:
+pan decode wall 0.933x v0.76, footage decode 0.997x,
+ball decode 1.000x, noise decode 0.985x, pan1080 decode
+mixed across two runs (1.023x / 0.922x). Disclosed cost:
+footage encode 1.038x wall / 1.022x CPU -- a code-layout
+effect of the decode clones (encode source untouched;
+other placements traded it against footage decode).
 v0.76 is speed recovery only, bitstream unchanged, every
 output byte-identical to v0.75 (containers stay v41 with
 audio, v32/v3 video-only; bench sizes unchanged, footage
@@ -1447,9 +1489,19 @@ ideas that were measured and rejected, is in [SPEC.md](SPEC.md).
 
 ZVX is developed in small, measured, incremental releases
 (v0.2, v0.3, …), each one benchmarked against FFV1 and lossless
-x264rgb before it ships. Current state: **v0.76** — smaller than
+x264rgb before it ships. Current state: **v0.77** — smaller than
 FFV1 on real footage (0.85×), still slower; closing the speed
-gap is the active work. (v0.76 is byte-identical speed
+gap is the active work. (v0.77 is byte-identical speed
+recovery: audio interval-first pitch selection, level-14
+encode 0.976-0.989x v0.76 on pitch-relevant signals
+(rock 1.012x / mono speech 1.014x disclosed), level 13
+0.944-0.999x on six of seven, decode untouched; video
+largest-tile-first decode order + decode default thread
+cap min(16, 1.5x online CPUs), pan decode wall 0.933x at
+default threads, footage decode 0.997x, footage encode
+1.038x wall / 1.022x CPU layout effect disclosed, sizes
+unchanged.
+v0.76 is byte-identical speed
 recovery: audio level-14 encode 0.663-0.817x v0.75
 (pitch-result cache with lag-source keying, weighted-base
 cache sharing, AVX2 lag-search dot; level 13 0.874-0.971x,

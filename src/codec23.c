@@ -21272,7 +21272,25 @@ int zvx_codec23_decode_frame(const uint8_t *data, size_t len,
     if (pos != len)
         goto done;
 
-    parallel_jobs(jobs, sizeof(tile_job), ntiles, decode_tile_job);
+    /* v0.77: largest-tile-first + decode cap (EOF
+     * definition; per-TU name, codec24/25 include this
+     * file). Scheduling only: bytes unchanged. */
+    {
+#if ZVX_CODEC25
+        void zvx_codec25_parallel_jobs_decode(
+            void *, size_t, size_t, void (*)(void *));
+        zvx_codec25_parallel_jobs_decode(
+#elif ZVX_CODEC24
+        void zvx_codec24_parallel_jobs_decode(
+            void *, size_t, size_t, void (*)(void *));
+        zvx_codec24_parallel_jobs_decode(
+#else
+        void zvx_codec23_parallel_jobs_decode(
+            void *, size_t, size_t, void (*)(void *));
+        zvx_codec23_parallel_jobs_decode(
+#endif
+            jobs, sizeof(tile_job), ntiles, decode_tile_job);
+    }
     rc = 0;
     for (t = 0; t < ntiles; t++)
         if (jobs[t].result != 0)
@@ -22785,3 +22803,121 @@ next_present_row_avx512(const uint32_t *rows, int nrows, int pos)
 }
 #endif
 #undef FUSED_STEP
+
+/* ------------------------------------------------------------------ */
+/* v0.77 decode scheduling: largest-tile-first + decode thread cap.  */
+/* EOF placement shifts no existing function.                         */
+/*                                                                    */
+/* Tile decode is the one phase with only a handful of coarse,      */
+/* unequal jobs (720p = 6 tiles, 512x512 down to 256x208; 1080p =   */
+/* 12 tiles with 384-wide and 56-high edges) and a hard frame       */
+/* barrier behind it, so the v0.75 default cap at the CPU count     */
+/* quantised badly there (pan decode wall 1.11-1.17x worse at cap   */
+/* 4, disclosed in v0.75) while every encode phase has many more    */
+/* jobs than threads and keeps the cap-1x win. Two scheduling-only  */
+/* changes, neither can change output bytes:                        */
+/*                                                                    */
+/* 1. Jobs run largest-tile-first (area descending, ties by raster  */
+/*    position, so the order is deterministic). Tile jobs are       */
+/*    independent -- each writes only its own tile rectangle and    */
+/*    reads the shared tables/ref -- and the frame checks every     */
+/*    job's result after the batch, so execution order cannot       */
+/*    change output bytes or error reporting. Raster order is       */
+/*    already largest-first for 720p but not 1080p, where dynamic   */
+/*    grab could leave a full tile starting last and holding the    */
+/*    frame barrier; largest-first is the classic LPT schedule.     */
+/*                                                                    */
+/* 2. The decode default cap is min(16, 1.5x online CPUs) instead   */
+/*    of min(16, online CPUs). On the 4-vCPU VM cap 6 measured pan  */
+/*    decode wall 0.98x / CPU 0.96x vs cap 4 by env proxy (paired;  */
+/*    footage decode neutral), while cap 8 (2x, the v0.76           */
+/*    older-codec parity) overshot: six tile jobs cannot feed       */
+/*    eight workers, they only add wakeups and scheduling. An       */
+/*    explicit ZVX_THREADS is honoured exactly as before for both   */
+/*    directions, machines with >= 16 CPUs are unchanged, and       */
+/*    thread count never changes output bytes. The pool may grow    */
+/*    to the decode worker count in a process that also encodes;    */
+/*    encode batches ticket-limit their wakeups (v0.75), so the     */
+/*    extra idle workers cost no per-phase wakeups.                 */
+/* ------------------------------------------------------------------ */
+
+static int tile_job_area_cmp(const void *pa, const void *pb)
+{
+    const tile_job *a = (const tile_job *)pa;
+    const tile_job *b = (const tile_job *)pb;
+    uint32_t aa = a->tw * a->th;
+    uint32_t ab = b->tw * b->th;
+
+    if (aa != ab)
+        return aa > ab ? -1 : 1;
+    if (a->ty0 != b->ty0)
+        return a->ty0 < b->ty0 ? -1 : 1;
+    if (a->tx0 != b->tx0)
+        return a->tx0 < b->tx0 ? -1 : 1;
+    return 0;
+}
+
+static long thread_count_decode(void)
+{
+    long tc = thread_count();
+    const char *env = getenv("ZVX_THREADS");
+
+    if (env != NULL) {
+        char *end = NULL;
+        long v = strtol(env, &end, 10);
+        if (end != env && v >= 1 && v <= 64)
+            return tc; /* explicit cap: honoured as before */
+    }
+    /* tc is min(16, online CPUs) here (or 16 without
+     * unistd); 1.5x of it, still capped at 16, equals
+     * min(16, 1.5x online CPUs) for every CPU count. */
+    tc += tc / 2;
+    return tc > 16 ? 16 : tc;
+}
+
+/* parallel_jobs with the decode cap; body mirrors
+ * parallel_jobs exactly apart from max_threads. */
+#if ZVX_CODEC25
+void zvx_codec25_parallel_jobs_decode(void *jobs, size_t job_size,
+#elif ZVX_CODEC24
+void zvx_codec24_parallel_jobs_decode(void *jobs, size_t job_size,
+#else
+void zvx_codec23_parallel_jobs_decode(void *jobs, size_t job_size,
+#endif
+                                 size_t njobs, void (*fn)(void *))
+{
+    long max_threads = thread_count_decode();
+    size_t t, i;
+
+    if (njobs > 1)
+        qsort(jobs, njobs, job_size, tile_job_area_cmp);
+
+    if (njobs <= 1 || max_threads <= 1 || parallel_depth > 0) {
+        for (i = 0; i < njobs; i++)
+            fn((char *)jobs + i * job_size);
+        return;
+    }
+    if (parallel_jobs_pool(jobs, job_size, njobs, fn,
+                           max_threads))
+        return;
+    t = njobs < (size_t)max_threads ? njobs : (size_t)max_threads;
+    {
+        pthread_t threads[64];
+        parallel_arg arg;
+        int alive[64] = { 0 };
+        arg.jobs = (char *)jobs;
+        arg.job_size = job_size;
+        arg.count = njobs;
+        arg.fn = fn;
+        atomic_init(&arg.next, 0);
+        for (i = 0; i + 1 < t; i++) {
+            if (pthread_create(&threads[i], NULL,
+                               parallel_thread, &arg) == 0)
+                alive[i] = 1;
+        }
+        parallel_run(&arg);
+        for (i = 0; i + 1 < t; i++)
+            if (alive[i])
+                pthread_join(threads[i], NULL);
+    }
+}

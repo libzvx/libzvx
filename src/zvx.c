@@ -1,4 +1,11 @@
-/* zvx.c - libzvx implementation (v0.76: speed recovery,
+/* zvx.c - libzvx implementation (v0.77: speed recovery,
+ * bitstream unchanged, byte-identical to v0.76 -- audio
+ * interval-first pitch selection (modes 12/13/16 costed
+ * by proven ideal-length interval before any arithmetic
+ * encode, only possible winners encoded), video
+ * largest-tile-first decode job order + decode default
+ * thread cap min(16, 1.5x online CPUs); containers
+ * v41/v32/v3. v0.76: speed recovery,
  * bitstream unchanged, byte-identical to v0.75;
  * v0.75: container v41
  * for streams with audio, coded audio payload v15 /
