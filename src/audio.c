@@ -3440,6 +3440,11 @@ static size_t encode_channel_adaptive(const int32_t *x, size_t n,
 {
     size_t pos = 0, i, rn, warm_bytes, len_pos;
     size_t prefix = 0; /* costing macro parameter, unused */
+    size_t dummy_lo, dummy_hi;
+    int dummy_dlo, dummy_dhi;
+    size_t *lo_out = &dummy_lo, *hi_out = &dummy_hi;
+    int *delta_lo_out = &dummy_dlo;
+    int *delta_hi_out = &dummy_dhi;
     adapt_state st;
     arith_enc ae;
     bit_writer bw;
@@ -3507,6 +3512,8 @@ static size_t encode_channel_adaptive(const int32_t *x, size_t n,
     ae.nbits = 0;
     ae.err = 0;
     rn = n - (size_t)ch->order;
+    (void)lo_out; (void)hi_out;
+    (void)delta_lo_out; (void)delta_hi_out;
     /* Residual loop specialised per mode. The context
      * inputs (pc, zero pattern, sign classes) are hoisted
      * into locals updated once per residual; the context
@@ -3654,8 +3661,24 @@ static size_t encode_channel_adaptive(const int32_t *x, size_t n,
                                        (8ull << 20));                \
                     if (prefix + len_pos + 1 + warm_bytes +          \
                             alen_lb >                                \
-                        w_max)                                       \
+                        w_max) {                                     \
+                        /* Partial proven lo (v0.82): the    \
+                         * ideal length only grows from here, \
+                         * so the finished length is at       \
+                         * least this; hi unknown (huge),     \
+                         * delta 0..4. Callers cache it with  \
+                         * the bound: a later bound below lo  \
+                         * skips re-costing, a bound at or     \
+                         * above lo enters interval-first     \
+                         * selection and is exact-checked on  \
+                         * encode, as with a full interval. */ \
+                        *lo_out = prefix + len_pos + 1 +      \
+                                  warm_bytes + alen_lb;       \
+                        *hi_out = (size_t)-1 / 4;             \
+                        *delta_lo_out = 0;                    \
+                        *delta_hi_out = 4;                    \
                         return 0;                                    \
+                    }                                                \
                 } else {                                             \
                     size_t alen_lb =                                 \
                         (size_t)((8 * (ae.pos - bw.pos) +            \
@@ -3745,18 +3768,26 @@ static int cost_channel_adaptive(const int32_t *x, size_t n,
         return -1;
     if (ch->type == 5) {
         size_t w = prefix + 2 + ((size_t)depth + 7) / 8;
-        if (w > w_max)
-            return 0;
+        /* Exact length known even above w_max (v0.82):
+         * callers caching the interval on a zero return
+         * can skip re-costing this candidate later. */
         *lo_out = *hi_out = w;
         *delta_lo_out = *delta_hi_out = 4;
+        if (w > w_max)
+            return 0;
         return 1;
     }
     len_pos = 1 + (ch->type == 4 ? 1 + 2 * (size_t)ch->order
                    : ch->type == 6 ? 2 + 2 * (size_t)ch->order
                                    : 0);
     warm_bytes = ((size_t)ch->order * (size_t)depth + 7) / 8;
-    if (prefix + len_pos + 1 + warm_bytes + 1 > w_max)
+    if (prefix + len_pos + 1 + warm_bytes + 1 > w_max) {
+        *lo_out = prefix + len_pos + warm_bytes + 2;
+        *hi_out = (size_t)-1 / 4;
+        *delta_lo_out = 0;
+        *delta_hi_out = 4;
         return 0;
+    }
     bw.pos = len_pos + 5 + warm_bytes; /* macro dummy */
     {
         int filled4 = 0;
@@ -3839,6 +3870,11 @@ static size_t encode_channel_seg_adaptive(const int32_t *x,
                                           int *delta_out)
 {
     size_t pos = 0, i, si2, len_pos, warm_bytes;
+    size_t dummy_lo, dummy_hi;
+    int dummy_dlo, dummy_dhi;
+    size_t *lo_out = &dummy_lo, *hi_out = &dummy_hi;
+    int *delta_lo_out = &dummy_dlo;
+    int *delta_hi_out = &dummy_dhi;
     size_t seg_len = seg->seg_len;
     size_t nseg = (n + seg_len - 1) / seg_len;
     int seg_code = 0;
@@ -3908,6 +3944,8 @@ static size_t encode_channel_seg_adaptive(const int32_t *x,
     ae.acc = 0;
     ae.nbits = 0;
     ae.err = 0;
+    (void)lo_out; (void)hi_out;
+    (void)delta_lo_out; (void)delta_hi_out;
 #define SEG_ADAPT_LOOP(MODE, AE_BIT, COST)                                  \
     do {                                                              \
         int pc = 0, pc2 = 0, zpat = 15, s1 = 1, s2 = 1, s3 = 1;      \
@@ -4006,8 +4044,14 @@ static size_t encode_channel_seg_adaptive(const int32_t *x,
                                  : 0;                                 \
                     alen_lb = (size_t)((acc_lo + (8ull << 20) - 1) /  \
                                        (8ull << 20));                 \
-                    if (len_pos + 1 + warm_bytes + alen_lb > w_max)   \
+                    if (len_pos + 1 + warm_bytes + alen_lb > w_max) { \
+                        *lo_out = len_pos + 1 + warm_bytes +  \
+                                  alen_lb;                    \
+                        *hi_out = (size_t)-1 / 4;             \
+                        *delta_lo_out = 0;                    \
+                        *delta_hi_out = 4;                    \
                         return 0;                                     \
+                    }                                         \
                 } else {                                              \
                     alen_lb =                                         \
                         (size_t)((8 * (ae.pos - bw.pos) +             \
@@ -4093,8 +4137,13 @@ static int cost_channel_seg_adaptive(const int32_t *x,
                       (size_t)depth +
                   7) /
                  8;
-    if (len_pos + 1 + warm_bytes + 1 > w_max)
+    if (len_pos + 1 + warm_bytes + 1 > w_max) {
+        *lo_out = len_pos + warm_bytes + 2;
+        *hi_out = (size_t)-1 / 4;
+        *delta_lo_out = 0;
+        *delta_hi_out = 4;
         return 0;
+    }
     bw.pos = len_pos + 5 + warm_bytes; /* macro dummy */
     adapt_init(&st, ctx_mode);
     ae.low = 0;
@@ -4930,6 +4979,8 @@ static int pitch_trial_cost(const int32_t *x, size_t n,
                             pitch_prep *prep,
                             size_t seg_len, int lag_max,
                             int variant_byte, int copy_f,
+                            size_t known_lo, size_t known_hi,
+                            int known_dlo, int known_dhi,
                             pitch_trial_state *st)
 {
     size_t rn, nseg, s, i, prefix;
@@ -4938,8 +4989,8 @@ static int pitch_trial_cost(const int32_t *x, size_t n,
     int seg3[128];
     int any = 0, done_flag = 1;
     double tot_base = 0, tot_best = 0;
-    size_t lo, hi, w;
-    int dlo, dhi, rc;
+    size_t lo = 0, hi = 0, w;
+    int dlo = 0, dhi = 0, rc;
     int hist12 = 1; /* filtered history == mode 12's */
     memset(st, 0, sizeof(*st));
     st->waste = waste;
@@ -5321,8 +5372,16 @@ have_e:
     }
     if (prefix + 3 > w_max) {
         /* Finished length is prefix plus an adaptive
-         * substream of at least 3 bytes. */
-        st->lb = w_max;
+         * substream of at least 3 bytes. Record that
+         * proven lo (hi unknown, hence huge; delta is
+         * 0..4 as for any adaptive substream) so a
+         * later trial with a bound below it can skip
+         * re-costing (v0.82). */
+        st->lo = prefix + 3;
+        st->hi = (size_t)-1 / 4;
+        st->dlo = 0;
+        st->dhi = 4;
+        st->lb = prefix + 2 > w_max ? prefix + 2 : w_max;
         if (prep == NULL) {
             free(e);
             free(f);
@@ -5345,6 +5404,13 @@ have_e:
              * above w_max (the caller then rejects it but
              * caches it); mirror that bound exactly. */
             if (w13 > w_max + 4) {
+                /* Exact finished length already known
+                 * (v0.82): record it as the interval so
+                 * a later trial can enter interval-first
+                 * selection (or skip) without re-costing
+                 * the gain search. */
+                st->lo = st->hi = w13;
+                st->dlo = st->dhi = prep->delta12;
                 st->lb = w13 - 1;
                 return 0;
             }
@@ -5376,14 +5442,44 @@ have_e:
              * which produces the identical substream. */
         }
     }
-    rc = cost_channel_adaptive(x, n, depth, cand, 4, w_max,
-                               prefix, f, &done_flag, NULL,
-                               NULL, &lo, &hi, &dlo, &dhi);
+    if (known_lo != 0 && known_lo <= w_max) {
+        /* Interval proven by an earlier trial of this
+         * stream/candidate/mode/variant with the same
+         * lag source (v0.82), full or partial (hi
+         * huge): the costing pass is side-effect free
+         * here (it only reads the filtered residuals)
+         * and selection exact-checks the encode
+         * against w_max, so skip it. The
+         * gains/residuals above are rebuilt exactly
+         * as before. */
+        lo = known_lo;
+        hi = known_hi;
+        dlo = known_dlo;
+        dhi = known_dhi;
+        rc = 1;
+    } else
+        rc = cost_channel_adaptive(x, n, depth, cand, 4,
+                                   w_max, prefix, f,
+                                   &done_flag, NULL, NULL,
+                                   &lo, &hi, &dlo, &dhi);
     if (rc <= 0) {
         /* rc == 0: proven ideal-length interval lies
-         * above w_max. rc < 0 proves nothing. */
-        if (rc == 0)
-            st->lb = w_max;
+         * above w_max. rc < 0 proves nothing. Keep
+         * the interval when costing produced one
+         * (full, or partial with hi huge from the
+         * early abort) so the caller can cache it
+         * (v0.82): a later trial whose bound is still
+         * below lo then skips this whole costing. */
+        if (rc == 0) {
+            st->lb = lo > 0 && lo - 1 > w_max ? lo - 1
+                                              : w_max;
+            if (lo != 0) {
+                st->lo = lo;
+                st->hi = hi;
+                st->dlo = dlo;
+                st->dhi = dhi;
+            }
+        }
         if (prep == NULL) {
             free(e);
             free(f);
@@ -5479,16 +5575,23 @@ static size_t pitch_trial_channel(const int32_t *x, size_t n,
                                   pitch_prep *prep,
                                   size_t *lb_out,
                                   size_t seg_len, int lag_max,
-                                  int variant_byte)
+                                  int variant_byte,
+                                  size_t *lo_out,
+                                  size_t *hi_out,
+                                  int *dlo_out, int *dhi_out)
 {
     pitch_trial_state st;
     int kind = pitch_trial_cost(x, n, depth, waste, cand,
                                 w_max, lags, lags_done,
                                 taps3, prep, seg_len,
                                 lag_max, variant_byte, 0,
-                                &st);
+                                0, 0, 0, 0, &st);
     size_t w = 0;
     *lb_out = st.lb;
+    *lo_out = st.lo;
+    *hi_out = st.hi;
+    *dlo_out = st.dlo;
+    *dhi_out = st.dhi;
     if (kind == 2) {
         memcpy(out, st.bytes, st.w);
         *delta_out = st.delta;
@@ -5518,7 +5621,15 @@ static size_t pitch_seg_trial_channel(const int32_t *x, size_t n,
                                       const seg_cands *seg,
                                       size_t w_max, uint8_t *out,
                                       int *delta_out,
-                                      size_t *lb_out)
+                                      size_t *lb_out,
+                                      size_t known_lo,
+                                      size_t known_hi,
+                                      int known_dlo,
+                                      int known_dhi,
+                                      size_t *lo_out,
+                                      size_t *hi_out,
+                                      int *dlo_out,
+                                      int *dhi_out)
 {
     size_t rn, nseg, s, i, prefix, pos;
     int order0 = seg->cand[0].order;
@@ -5530,6 +5641,8 @@ static size_t pitch_seg_trial_channel(const int32_t *x, size_t n,
     double tot_base = 0, tot_best = 0;
     size_t w;
     *lb_out = 0;
+    *lo_out = *hi_out = 0;
+    *dlo_out = *dhi_out = 0;
     if (seg->seg_len != PITCH_SEG || (size_t)order0 >= n ||
         n < 2048 || n > 262144 || w_max < 8) {
         if (w_max >= 8)
@@ -5770,26 +5883,51 @@ static size_t pitch_seg_trial_channel(const int32_t *x, size_t n,
                   (have ? (seg3[s] ? 3 : 1) : 0);
     }
     if (prefix + 3 > w_max) {
-        *lb_out = w_max;
+        /* Proven lo, unknown hi (see pitch_trial_cost). */
+        *lo_out = prefix + 3;
+        *hi_out = (size_t)-1 / 4;
+        *dlo_out = 0;
+        *dhi_out = 4;
+        *lb_out = prefix + 2 > w_max ? prefix + 2 : w_max;
         free(e);
         free(f);
         return 0;
     }
-    {
+    if (known_lo != 0 && known_lo <= w_max) {
+        /* Interval proven by an earlier trial of this
+         * stream/variant (v0.82), full or partial:
+         * the costing pass only reads the filtered
+         * residuals and the encode below exact-checks
+         * against w_max, so skip it; residuals/gains
+         * above are rebuilt exactly as before. */
+        *lo_out = known_lo;
+        *hi_out = known_hi;
+        *dlo_out = known_dlo;
+        *dhi_out = known_dhi;
+    } else {
         /* Ideal-length interval first, as in
          * pitch_trial_channel: a trial whose proven
          * interval lies above w_max skips the
          * arithmetic encode entirely (the interval is
          * about a byte wide, so this is nearly always
-         * decisive for a losing trial). */
-        size_t lo, hi;
-        int dlo, dhi, rc = cost_channel_adaptive(
+         * decisive for a losing trial). The interval
+         * is returned even on that zero return so the
+         * caller can cache it (v0.82). */
+        size_t lo = 0, hi = 0;
+        int dlo = 0, dhi = 0, rc = cost_channel_adaptive(
             x, n, depth, &seg->cand[0], 4, w_max, prefix,
             f, &done_flag, NULL, NULL, &lo, &hi, &dlo,
             &dhi);
+        if (lo != 0) {
+            *lo_out = lo;
+            *hi_out = hi;
+            *dlo_out = dlo;
+            *dhi_out = dhi;
+        }
         if (rc <= 0) {
             if (rc == 0)
-                *lb_out = w_max;
+                *lb_out = lo > 0 && lo - 1 > w_max
+                              ? lo - 1 : w_max;
             free(e);
             free(f);
             return 0;
@@ -7573,17 +7711,16 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                  * stream/candidate/mode in an
                                  * earlier coupling (v0.80,
                                  * encode speed only): the
-                                 * interval is a deterministic
-                                 * function of the stream, its
-                                 * depth/waste, the candidate
-                                 * and the context mode -- all
-                                 * fixed by (data_id,
-                                 * acache_mode, candidate), the
-                                 * same key the exact/lb cache
-                                 * uses, and the prefix byte is
-                                 * fixed by acache_mode -- so
-                                 * re-costing would reproduce it
-                                 * exactly. Selection below is
+                                 * interval brackets the true
+                                 * length of this stream/
+                                 * candidate/mode (all fixed
+                                 * by the cache key); a
+                                 * partial-lo interval (v0.82)
+                                 * depends on the abort bound
+                                 * that produced it, but
+                                 * selection only needs
+                                 * lo <= true <= hi. Selection
+                                 * below is
                                  * the interval-first selection
                                  * the re-costed candidate would
                                  * have entered; a candidate the
@@ -7694,10 +7831,49 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                             break;
                         }
                         if (rc == 0) {
-                            if (acache != NULL && data_id >= 0)
-                                adapt_cache_store_lb(
-                                    acache, &nacache, data_id,
-                                    acache_mode, cand[ci], limit);
+                            /* Proven interval above the
+                             * (possibly gbest-tightened)
+                             * limit (v0.82): cache it
+                             * with the bound, in the same
+                             * entry the bound store would
+                             * create, so a later coupling
+                             * whose bound is still below
+                             * clo skips re-costing via the
+                             * interval hit above instead
+                             * of only learning lb = limit.
+                             * clo is zero when costing
+                             * returned early without an
+                             * interval. Skipping this
+                             * candidate now is exact: its
+                             * true length is at least clo,
+                             * above the limit, so it cannot
+                             * displace the gbest entry. */
+                            if (acache != NULL && data_id >= 0) {
+                                adapt_cache_entry *ce =
+                                    adapt_cache_entry_for(
+                                        acache, &nacache,
+                                        data_id, acache_mode,
+                                        cand[ci]);
+                                if (ce != NULL && ce->w == 0) {
+                                    if (limit > ce->lb)
+                                        ce->lb = limit;
+                                    if (clo[ci] > 0 &&
+                                        clo[ci] - 1 > ce->lb)
+                                        ce->lb = clo[ci] - 1;
+                                    if (clo[ci] != 0 &&
+                                        (ce->clo == 0 ||
+                                         (ce->chi >=
+                                              (size_t)-1 / 8 &&
+                                          clo[ci] > ce->clo))) {
+                                        ce->clo = clo[ci];
+                                        ce->chi = chi[ci];
+                                        ce->cdelta_lo =
+                                            cdelta_lo[ci];
+                                        ce->cdelta_hi =
+                                            cdelta_hi[ci];
+                                    }
+                                }
+                            }
                             continue;
                         }
                         clo_known[ci] = 1;
@@ -8001,6 +8177,13 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                             break;
                         }
                         if (rc == 0) {
+                            /* Cache the proven interval
+                             * with the bound (v0.82, as
+                             * in the plain path above):
+                             * a later coupling still
+                             * below slo then hits the
+                             * interval instead of
+                             * re-costing. */
                             if (acache != NULL &&
                                 data_id >= 0) {
                                 adapt_cache_entry *ce =
@@ -8008,9 +8191,25 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                         acache, &nacache,
                                         data_id, acache_mode,
                                         ci, cand[ci], 1);
-                                if (ce != NULL && ce->w == 0 &&
-                                    limit > ce->lb)
-                                    ce->lb = limit;
+                                if (ce != NULL && ce->w == 0) {
+                                    if (limit > ce->lb)
+                                        ce->lb = limit;
+                                    if (slo[ci] > 0 &&
+                                        slo[ci] - 1 > ce->lb)
+                                        ce->lb = slo[ci] - 1;
+                                    if (slo[ci] != 0 &&
+                                        (ce->clo == 0 ||
+                                         (ce->chi >=
+                                              (size_t)-1 / 8 &&
+                                          slo[ci] > ce->clo))) {
+                                        ce->clo = slo[ci];
+                                        ce->chi = shi[ci];
+                                        ce->cdelta_lo =
+                                            sdelta_lo[ci];
+                                        ce->cdelta_hi =
+                                            sdelta_hi[ci];
+                                    }
+                                }
                             }
                             continue;
                         }
@@ -8576,20 +8775,20 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                              * candidate/mode/
                                              * variant with the
                                              * same lag source
-                                             * proved [clo, chi];
-                                             * the interval is a
-                                             * deterministic
-                                             * function of that
-                                             * key (depth/waste
-                                             * fixed per
-                                             * pitch_id, lags
+                                             * proved [clo, chi]
+                                             * bracketing the true
+                                             * length for that key
+                                             * (depth/waste fixed
+                                             * per pitch_id, lags
                                              * fixed by the lag
                                              * source and
                                              * established above
                                              * as for an exact/lb
-                                             * hit), so
-                                             * re-costing would
-                                             * reproduce it.
+                                             * hit); a partial-lo
+                                             * interval depends on
+                                             * its abort bound, but
+                                             * selection only needs
+                                             * lo <= true <= hi.
                                              * Enter interval-
                                              * first selection
                                              * with the cached
@@ -8799,7 +8998,7 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                      * residuals be copied. */
                                     trial_mode >= 16 &&
                                         ncand >= 6,
-                                    &pst[ei]);
+                                    0, 0, 0, 0, &pst[ei]);
                                 if (*lags_done_ptr &&
                                     (variant16 >= 0
                                          ? lag_src16
@@ -8923,10 +9122,40 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                             pce->lb =
                                                 pst[ei].w - 1;
                                         }
-                                    } else if (kind == 0 &&
-                                               pst[ei].lb >
-                                                   pce->lb) {
-                                        pce->lb = pst[ei].lb;
+                                    } else if (kind == 0) {
+                                        if (pst[ei].lb >
+                                            pce->lb)
+                                            pce->lb =
+                                                pst[ei].lb;
+                                        /* Kind-0 interval
+                                         * (v0.82): splice
+                                         * exact length,
+                                         * costing interval
+                                         * above the limit,
+                                         * or prefix lo.
+                                         * Later lookups
+                                         * enter interval-
+                                         * first selection
+                                         * with it (the
+                                         * v0.81 hit path)
+                                         * instead of
+                                         * re-running the
+                                         * gain search. */
+                                        if (pst[ei].lo != 0 &&
+                                            (pce->clo == 0 ||
+                                             (pce->chi >=
+                                                  (size_t)-1 / 8 &&
+                                              pst[ei].lo >
+                                                  pce->clo))) {
+                                            pce->clo =
+                                                pst[ei].lo;
+                                            pce->chi =
+                                                pst[ei].hi;
+                                            pce->cdlo =
+                                                pst[ei].dlo;
+                                            pce->cdhi =
+                                                pst[ei].dhi;
+                                        }
                                     }
                                 }
                                 if (acache != NULL &&
@@ -9151,6 +9380,8 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                             dvar,
                                             trial_mode >= 16 &&
                                                 ncand >= 6,
+                                            plo[ei], phi[ei],
+                                            pdlo[ei], pdhi[ei],
                                             &pst[ei]);
                                     if (dkind == 2) {
                                         w = pst[ei].w;
@@ -9289,6 +9520,8 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                       : 0;
                     int gen_failed = 0;
                     size_t trial_lb = 0;
+                    size_t trial_lo = 0, trial_hi = 0;
+                    int trial_dlo = 0, trial_dhi = 0;
                     int trial_lag_alt = 0;
                     int dup = 0, cj;
                     int data_id = ch_count == 2
@@ -9408,6 +9641,18 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                                     : pitch_lags_done)
                                           ? ce->lb_alt
                                           : ce->lb))
+                            continue;
+                        /* Mode 14 interval (v0.82): the
+                         * segmented pitch trial is
+                         * deterministic in the stream and
+                         * segment candidates (no shared
+                         * lag state), so a cached proven
+                         * lo above w_max skips the whole
+                         * trial, segment generation
+                         * included, exactly as the lb
+                         * skip above. */
+                        if (trial_mode == 14 && ce != NULL &&
+                            ce->clo != 0 && ce->clo > w_max)
                             continue;
                     }
                     /* Residual caches (v0.57: extended to the
@@ -9530,7 +9775,16 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                     w = pitch_seg_trial_channel(
                                         sx, n, sdepth, waste,
                                         entry, w_max, adapt_chan,
-                                        &delta, &trial_lb);
+                                        &delta, &trial_lb,
+                                        ce != NULL ? ce->clo : 0,
+                                        ce != NULL ? ce->chi : 0,
+                                        ce != NULL
+                                            ? ce->cdelta_lo : 0,
+                                        ce != NULL
+                                            ? ce->cdelta_hi : 0,
+                                        &trial_lo, &trial_hi,
+                                        &trial_dlo,
+                                        &trial_dhi);
                                     if (w == 0 && trial_lb == 0)
                                         gen_failed = 1;
                                 }
@@ -9830,7 +10084,9 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                                 : PITCH_SEG,
                                 variant16 == 1 ? 2048
                                                 : PITCH_LAG_MAX,
-                                variant16);
+                                variant16, &trial_lo,
+                                &trial_hi, &trial_dlo,
+                                &trial_dhi);
                         }
                         if (*lags_done_ptr &&
                             (variant16 >= 0
@@ -9901,10 +10157,16 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                                pce->lb) {
                                         pce->lb = w - 1;
                                     }
-                                } else if (w == 0 &&
-                                           variant_lb >
-                                               pce->lb) {
-                                    pce->lb = variant_lb;
+                                } else if (w == 0) {
+                                    if (variant_lb > pce->lb)
+                                        pce->lb = variant_lb;
+                                    if (trial_lo != 0 &&
+                                        pce->clo == 0) {
+                                        pce->clo = trial_lo;
+                                        pce->chi = trial_hi;
+                                        pce->cdlo = trial_dlo;
+                                        pce->cdhi = trial_dhi;
+                                    }
                                 }
                             }
                         }
@@ -10027,6 +10289,23 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                         : &ce->lb;
                                 if (lb > *lbp)
                                     *lbp = lb;
+                                /* Mode 14: cache the proven
+                                 * interval with the bound
+                                 * (v0.82). Only mode 14
+                                 * sets trial_lo here; its
+                                 * interval is lag-state
+                                 * free, unlike modes
+                                 * 12/13/16 above. */
+                                if (trial_mode == 14 &&
+                                    trial_lo != 0 &&
+                                    (ce->clo == 0 ||
+                                     (ce->chi >= (size_t)-1 / 8 &&
+                                      trial_lo > ce->clo))) {
+                                    ce->clo = trial_lo;
+                                    ce->chi = trial_hi;
+                                    ce->cdelta_lo = trial_dlo;
+                                    ce->cdelta_hi = trial_dhi;
+                                }
                             }
                         }
                     }
