@@ -4450,14 +4450,18 @@ static adapt_cache_entry *adapt_cache_entry_variant(
  * so every repeated stream re-ran the full candidate x
  * variant trial family; modes 12/13 under the weighted
  * couplings likewise re-ran under separate ids 5/7.
- * Lookups happen for mode 16 everywhere and for modes
- * 12/13 only under the weighted couplings: in a repeated
- * plain coupling candidate 0 may be skipped by the
- * adaptive cache, making the extra candidate the lag
- * source there, and that trial must run exactly as
- * before (it only populates this cache, keyed by the
- * extra candidate, which a weighted lookup -- lag source
- * candidate 0 -- never matches). A lookup hit on the
+ * Lookups happen for mode 16 everywhere, for modes
+ * 12/13 under the weighted couplings (v0.76), and in
+ * the interval-first path for plain couplings too
+ * (v0.83): in a repeated plain coupling candidate 0
+ * may be skipped by the adaptive cache, making the
+ * extra candidate the lag source there; that trial
+ * still runs exactly as before unless the lag cache
+ * holds the extra candidate's own lags, in which case
+ * establishing them from the cache is what the
+ * uncached trial does before costing, and the
+ * lag-source key matches the entry it would hit.
+ * A lookup hit on the
  * first candidate of a channel trial still establishes
  * the lags from the lag cache before skipping, so later
  * candidates see the same lags the uncached trial would
@@ -7741,8 +7745,24 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                 cdelta_hi[ci] =
                                     cce[ci]->cdelta_hi;
                                 clo_known[ci] = 1;
+                                /* A hit whose lo exceeds
+                                 * the gbest limit cannot
+                                 * win (v0.83): its true
+                                 * length is at least
+                                 * gbest_hi, the gbest
+                                 * entry is earlier and
+                                 * cap-accepted by its
+                                 * gbest update check, so
+                                 * encoding this entry in
+                                 * the pick loop (as
+                                 * before) only wasted
+                                 * work; re-costing it
+                                 * would have aborted on
+                                 * that limit. */
                                 cstate[ci] =
-                                    clo[ci] <= w_max_bound
+                                    clo[ci] <= w_max_bound &&
+                                            (gbest_ci < 0 ||
+                                             clo[ci] < gbest_hi)
                                         ? 1
                                         : 0;
                                 goto have_interval;
@@ -8106,8 +8126,13 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                 sdelta_hi[ci] =
                                     sce[ci]->cdelta_hi;
                                 slo_known[ci] = 1;
+                                /* gbest-limit exclusion
+                                 * as in the plain
+                                 * interval hit (v0.83). */
                                 sstate[ci] =
-                                    slo[ci] <= w_max_bound
+                                    slo[ci] <= w_max_bound &&
+                                            (gbest_ci < 0 ||
+                                             slo[ci] < gbest_hi)
                                         ? 1
                                         : 0;
                                 goto seg_have_interval;
@@ -8369,9 +8394,23 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                             acache_mode, ci,
                                             cand[ci], 1);
                                     if (ce != NULL &&
-                                        ce->w == 0 &&
-                                        w_max_bound > ce->lb)
-                                        ce->lb = w_max_bound;
+                                        ce->w == 0) {
+                                        if (w_max_bound >
+                                            ce->lb)
+                                            ce->lb =
+                                                w_max_bound;
+                                        /* Partial-lo
+                                         * refinement as in
+                                         * the pitch pick
+                                         * loop (v0.83). */
+                                        if (ce->clo != 0 &&
+                                            ce->chi >=
+                                                (size_t)-1 / 8 &&
+                                            w_max_bound + 1 >
+                                                ce->clo)
+                                            ce->clo =
+                                                w_max_bound + 1;
+                                    }
                                 }
                                 continue;
                             }
@@ -8643,9 +8682,36 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                 pitch_id >= 0 &&
                                 cand[ci]->type != 5 &&
                                 (size_t)cand[ci]->order < n;
-                            int pcache_lookup =
-                                trial_mode >= 16 ||
-                                coupling >= 4;
+                            /* Pitch-cache lookup also
+                             * for plain couplings
+                             * (v0.83, encode speed
+                             * only): entries are keyed
+                             * by lag source, and a hit
+                             * is used only when the
+                             * lags it was proven under
+                             * are the lags this trial
+                             * establishes -- already
+                             * done (lag_src is their
+                             * source), or established
+                             * from the lag cache under
+                             * this candidate below,
+                             * exactly as the uncached
+                             * trial establishes them
+                             * before costing. When the
+                             * lag cache holds different
+                             * lags (candidate 0 was
+                             * adaptive-cache-skipped,
+                             * so the extra candidate
+                             * would search its own),
+                             * establish fails and the
+                             * trial runs normally.
+                             * Exact/lb/interval hits
+                             * then enter selection
+                             * with proven values only,
+                             * as under the weighted
+                             * couplings since v0.76/
+                             * v0.81. */
+                            int pcache_lookup = 1;
                             int cache_done = 0;
                             int *lags_ptr =
                                 variant16 >= 0
@@ -8828,9 +8894,20 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                                 pce->cdlo;
                                             pdhi[ei] =
                                                 pce->cdhi;
+                                            /* gbest-limit
+                                             * exclusion as
+                                             * in the plain
+                                             * interval hit
+                                             * (v0.83): limit
+                                             * is the
+                                             * gbest-tightened
+                                             * bound, and a
+                                             * hit above it
+                                             * would only be
+                                             * defer-encoded
+                                             * to lose. */
                                             pstate[ei] =
-                                                plo[ei] <=
-                                                        w_max_bound
+                                                plo[ei] <= limit
                                                     ? 1
                                                     : 0;
                                             pdefer[ei] = 1;
@@ -9437,9 +9514,24 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                                    pce->lb) {
                                             pce->lb = w - 1;
                                         }
-                                    } else if (w == 0 &&
-                                               elb > pce->lb) {
-                                        pce->lb = elb;
+                                    } else if (w == 0) {
+                                        if (elb > pce->lb)
+                                            pce->lb = elb;
+                                        /* Refine a partial
+                                         * interval's lo with
+                                         * the proven abort
+                                         * bound (v0.83), so a
+                                         * later repeat skips
+                                         * or excludes on the
+                                         * raised lo instead of
+                                         * defer-encoding to
+                                         * lose again. */
+                                        if (pce->clo != 0 &&
+                                            pce->chi >=
+                                                (size_t)-1 / 8 &&
+                                            elb < (size_t)-1 / 4 &&
+                                            elb + 1 > pce->clo)
+                                            pce->clo = elb + 1;
                                     }
                                 }
                                 if (pce_ac[ei] != NULL) {

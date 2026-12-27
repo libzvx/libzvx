@@ -66,13 +66,19 @@ bit-exact (sha256 of the decoded raw matches the source).
 | FFV1 | 27.87 MiB | 35.23% | — | 2.08 s | 2.28 s |
 | x264rgb lossless | 44.76 MiB | 56.59% | 1.61x | 10.85 s | 8.47 s |
 
-(ZVX size unchanged in v0.59-v0.82 -- v0.59/v0.61/v0.63/
+(ZVX size unchanged in v0.59-v0.83 -- v0.59/v0.61/v0.63/
 v0.66/v0.68/v0.70/v0.71/v0.73/v0.75/v0.78 are audio
 container bumps (v33/v34/v35/v36/v37/v38/v39/v40/v41/
 v42) with video payloads unchanged (v0.78 video encode
 tile order is byte-identical LPT), v0.60/v0.62/v0.64/
-v0.65/v0.67/v0.69/v0.72/v0.74/v0.76/v0.77/v0.79/v0.80/v0.81/v0.82 byte-identical
-speed recovery (v0.82: audio partial proven-interval caching,
+v0.65/v0.67/v0.69/v0.72/v0.74/v0.76/v0.77/v0.79/v0.80/v0.81/v0.82/v0.83 byte-identical
+speed recovery (v0.83: audio plain-coupling pitch-cache lookup +
+gbest-limit exclusion + partial-lo refinement, level-15 encode
+0.972-0.991x v0.82 on ambient/music/live-room/rock/piano paired
+A/B (electronic 1.000x, mono 1.018x disclosed; level 14 mostly
+faster, music 1.012x disclosed, decode untouched); video
+unchanged (packed encode neighbour-feature rows measured slower,
+rejected); no new bench table times measured. v0.82: audio partial proven-interval caching,
 level-15 encode 0.967-0.978x v0.81 on electronic/piano/rock/
 music paired A/B (ambient 0.996x, live-room 1.012x, mono 1.029x
 bimodal disclosed; level 14 neutral disclosed, decode untouched);

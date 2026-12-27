@@ -11,7 +11,7 @@ decodes faster.
 
 | | |
 |---|---|
-| **Version** | v0.82 (container v42 with audio; v32/v3 video-only) |
+| **Version** | v0.83 (container v42 with audio; v32/v3 video-only) |
 | **Extension / magic** | `.zvx` / `ZVX1` |
 | **Implementation** | C11, no dependencies |
 | **License** | MIT |
@@ -255,6 +255,10 @@ ERR_BUFFER. Intra residuals are now wrapped modulo the
 alphabet size and unwrapped on decode (a no-op for every
 previously valid pixel, so bench output is unchanged);
 a correlated-noise regression test covers it.
+v0.83 is speed recovery only, bitstream unchanged, every output
+byte-identical to v0.82 (containers stay v42 with audio, v32/v3
+video-only; bench sizes unchanged, footage 24,831,859 bytes, 29.94%
+of raw, 0.85x FFV1). Audio: plain-coupling pitch-cache lookup in the interval-first pitch path (plain mode 12/13 re-costings in later couplings now hit the already-populated pitch cache instead of re-running trial costing; the establish-from-lag-cache guard preserves candidate-0 lag semantics exactly), gbest-limit exclusion for plain/segmented/pitch interval hits whose proven lower bound already exceeds the tightened limit, and partial-lo refinement of the cached interval on pitch/segmented encode abort; exact, no heuristic skipping. Level-15 encode paired-median ambient 0.972x, music 0.986x, live-room 0.987x, rock 0.989x, piano 24-bit 0.991x v0.82; electronic 1.000x and mono speech 1.018x disclosed; level 14 piano 24-bit 0.956x, electronic 0.965x, ambient 0.968x, rock 0.979x, live-room 0.997x, music 1.012x disclosed; decode untouched. Encode-abort partial-lo capture was scouted and rejected as nearly empty (0-3 aborts per 2 frames at level 15, ~99% through the loop). Video unchanged: packed encode neighbour-feature rows were measured byte-identical but net slower on footage encode (CPU 1.017x single-thread, 1.034x default; tile_residuals is ALU-bound, unpack cost exceeds the saved memory ops) and rejected.
 v0.82 is speed recovery only, bitstream unchanged, every output
 byte-identical to v0.81 (containers stay v42 with audio, v32/v3
 video-only; bench sizes unchanged, footage 24,831,859 bytes, 29.94%
@@ -1575,9 +1579,17 @@ ideas that were measured and rejected, is in [SPEC.md](SPEC.md).
 
 ZVX is developed in small, measured, incremental releases
 (v0.2, v0.3, …), each one benchmarked against FFV1 and lossless
-x264rgb before it ships. Current state: **v0.82** — smaller than
+x264rgb before it ships. Current state: **v0.83** — smaller than
 FFV1 on real footage (0.85×), still slower; closing the speed
-gap is the active work. (v0.82 is byte-identical speed
+gap is the active work. (v0.83 is byte-identical speed
+recovery: audio plain-coupling pitch-cache lookup + gbest-limit
+exclusion + partial-lo refinement, level-15 encode 0.972-0.991x
+v0.82 on ambient/music/live-room/rock/piano (electronic 1.000x,
+mono 1.018x disclosed; level 14 mostly faster, music 1.012x
+disclosed, decode untouched); video unchanged, packed encode
+neighbour-feature rows measured slower and rejected, sizes
+unchanged.
+v0.82 is byte-identical speed
 recovery: audio partial proven-interval caching, level-15 encode
 0.967-0.978x v0.81 on electronic/piano/rock/music (ambient 0.996x,
 live-room 1.012x, mono 1.029x bimodal disclosed; level 14 neutral

@@ -11,7 +11,7 @@ extern "C" {
 #endif
 
 #define ZVX_VERSION_MAJOR 0
-#define ZVX_VERSION_MINOR 82
+#define ZVX_VERSION_MINOR 83
 #define ZVX_VERSION_PATCH 0
 
 /* Magic bytes at the start of every .zvx file: "ZVX1" */
@@ -90,10 +90,14 @@ typedef struct {
 typedef struct zvx_encoder zvx_encoder;
 typedef struct zvx_decoder zvx_decoder;
 
-/* Library version as "0.82.0". */
+/* Library version as "0.83.0". */
 const char *zvx_version_string(void);
 
-/* --- Encoder (v0.82: speed recovery only, bitstream
+/* --- Encoder (v0.83: speed recovery only, bitstream
+ * unchanged, every output byte-identical to v0.82 (containers
+ * stay v42 with audio, v32/v3 video-only; bench sizes unchanged,
+ * footage 24,831,859 bytes, 29.94% of raw, 0.85x FFV1). Audio: plain-coupling pitch-cache lookup in the interval-first pitch path (plain mode 12/13 re-costings in later couplings now hit the already-populated pitch cache instead of re-running trial costing; the establish-from-lag-cache guard preserves candidate-0 lag semantics exactly), gbest-limit exclusion for plain/segmented/pitch interval hits whose proven lower bound already exceeds the tightened limit, and partial-lo refinement of the cached interval on pitch/segmented encode abort; exact, no heuristic skipping. Level-15 encode paired-median ambient 0.972x, music 0.986x, live-room 0.987x, rock 0.989x, piano 24-bit 0.991x v0.82; electronic 1.000x and mono speech 1.018x disclosed; level 14 piano 24-bit 0.956x, electronic 0.965x, ambient 0.968x, rock 0.979x, live-room 0.997x, music 1.012x disclosed; decode untouched. Encode-abort partial-lo capture was scouted and rejected as nearly empty (0-3 aborts per 2 frames at level 15, ~99% through the loop). Video unchanged: packed encode neighbour-feature rows were measured byte-identical but net slower on footage encode (CPU 1.017x single-thread, 1.034x default; tile_residuals is ALU-bound, unpack cost exceeds the saved memory ops) and rejected.
+ * v0.82: speed recovery only, bitstream
  * unchanged, every output byte-identical to v0.81 (containers
  * stay v42 with audio, v32/v3 video-only; bench sizes unchanged,
  * footage 24,831,859 bytes, 29.94% of raw, 0.85x FFV1). Audio: partial proven-interval caching. The adaptive costing passes early-abort once a trial provably cannot win, but previously reported only failure, so callers cached just the abort limit and a repeat of the same stream/candidate/mode in a later coupling re-ran the costing. The proven partial lower bound from the aborted pass is now captured as a length interval and cached everywhere an interval is already stored (plain and segmented adaptive paths, pitch kind-0 trials, mode 14), so repeats enter the existing interval-first selection instead of re-costing; exact, no heuristic skipping. Level-15 encode paired-median electronic 0.967x, piano 24-bit 0.973x, rock 0.976x, music 0.978x v0.81; ambient 0.996x, live-room 1.012x and mono speech 1.029x (bimodal; absolute time unchanged, the pristine side moved) disclosed; level 14 neutral to slightly slower (electronic 0.987x, ambient 1.002x, music 1.008x, live-room 1.010x) disclosed; decode untouched. Video unchanged: snap-candidate pruning and swap-scan skipping were measured byte-identical but net slower on texture/footage (per-symbol bound overhead exceeds the few candidate evaluations saved; pan 0.998x in one attempt) and rejected.
@@ -529,7 +533,7 @@ void zvx_decoder_destroy(zvx_decoder *dec);
  * 34 (v0.61/v0.62 with audio; same video dispatch),
  * 33 (v0.59/v0.60 with audio; same video dispatch),
  * 32 (v0.58 8-bit RGB and video-only 8-bit RGB
- * v0.59-v0.82, v25 payload codec),
+ * v0.59-v0.83, v25 payload codec),
  * 31 (v0.56/v0.57 with audio; v24 payload codec for
  * 8-bit RGB, v3 payload codec for HDR/alpha),
  * 30 (v0.55 8-bit RGB, v24 payload codec),

@@ -1,4 +1,12 @@
-/* zvx.c - libzvx implementation (v0.82: speed recovery,
+/* zvx.c - libzvx implementation (v0.83: speed recovery,
+ * bitstream unchanged, byte-identical to v0.82 -- audio
+ * plain-coupling pitch-cache lookup + gbest-limit exclusion
+ * + partial-lo refinement (level-15 encode 0.972-0.991x on
+ * ambient/music/live-room/rock/piano, electronic/mono and
+ * level-14 music disclosed), video unchanged (packed encode
+ * neighbour-feature rows measured slower, rejected);
+ * containers v42/v32/v3.
+ * v0.82: speed recovery,
  * bitstream unchanged, byte-identical to v0.81 -- audio
  * partial proven-interval caching (level-15 encode
  * 0.967-0.978x on electronic/piano/rock/music, ambient/
