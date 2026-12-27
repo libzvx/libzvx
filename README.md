@@ -11,7 +11,7 @@ decodes faster.
 
 | | |
 |---|---|
-| **Version** | v0.80 (container v42 with audio; v32/v3 video-only) |
+| **Version** | v0.81 (container v42 with audio; v32/v3 video-only) |
 | **Extension / magic** | `.zvx` / `ZVX1` |
 | **Implementation** | C11, no dependencies |
 | **License** | MIT |
@@ -255,6 +255,11 @@ ERR_BUFFER. Intra residuals are now wrapped modulo the
 alphabet size and unwrapped on decode (a no-op for every
 previously valid pixel, so bench output is unchanged);
 a correlated-noise regression test covers it.
+v0.81 is speed recovery only, bitstream unchanged, every output
+byte-identical to v0.80 (containers stay v42 with audio, v32/v3
+video-only; bench sizes unchanged, footage 24,831,859 bytes, 29.94%
+of raw, 0.85x FFV1). Audio: pitch-trial interval caching with deferred reconstruction (a costed pitch trial now stores its proven length interval; a later lookup that cannot use an exact/lower-bound result enters interval-first selection from the cached interval and only rebuilds the trial state if the encode phase actually picks it; exact, no heuristic skipping): level-15 encode paired-median electronic 0.957x, ambient 0.978x, live-room 0.984x, music 0.984x, piano 24-bit 0.988x v0.80; rock 1.001x and mono speech 1.002x disclosed as neutral (the mechanism predicts ~zero there); level 14 music 0.966x, electronic 0.975x, ambient 0.979x, live-room 0.984x; decode untouched. Bucketed cache lookup and larger adaptive/pitch caches were measured and rejected (full-cache costs are distinct keys, scan steps negligible).
+Video: two quadratic scans removed from exact_cost_counts on wide rows (npresent > 24; magnitude rows keep the original code): the normalized-row excess adjustment is computed directly from its water level instead of rescanning all present symbols per unit of excess, and the freq-opt swap scan caches per-block best gain/loss with the scan's exact tie rules, refreshing only touched blocks; identical final rows and costs. Texture encode CLI single-thread 0.787x / default 0.846x v0.80 (harness single-thread texture 0.723x, noise 0.723x, footage 0.949x, pan 0.948x, ball 0.968x); footage encode CLI single-thread 0.991x, default 1.002x and ball 1.017x disclosed as neutral within noise; decode untouched.
 v0.80 is speed recovery only, bitstream unchanged, every output
 byte-identical to v0.79 (containers stay v42 with audio, v32/v3
 video-only; bench sizes unchanged, footage 24,831,859 bytes, 29.94%
@@ -1566,9 +1571,17 @@ ideas that were measured and rejected, is in [SPEC.md](SPEC.md).
 
 ZVX is developed in small, measured, incremental releases
 (v0.2, v0.3, …), each one benchmarked against FFV1 and lossless
-x264rgb before it ships. Current state: **v0.80** — smaller than
+x264rgb before it ships. Current state: **v0.81** — smaller than
 FFV1 on real footage (0.85×), still slower; closing the speed
-gap is the active work. (v0.80 is byte-identical speed
+gap is the active work. (v0.81 is byte-identical speed
+recovery: audio pitch-trial interval caching with deferred
+reconstruction, level-15 encode 0.957-0.988x v0.80 on most stereo
+signals (rock 1.001x / mono 1.002x neutral disclosed, decode
+untouched); video exact_cost wide-row water-level adjustment +
+block swap scan, texture encode CLI single-thread 0.787x /
+default 0.846x, footage default 1.002x / ball 1.017x neutral
+disclosed, sizes unchanged.
+v0.80 is byte-identical speed
 recovery: audio plain-adaptive interval caching, level-15 encode
 0.965-0.984x v0.79 on live-room/music/electronic/rock (ambient
 1.003x / piano 24-bit 1.018x / mono 1.009x neutral disclosed,

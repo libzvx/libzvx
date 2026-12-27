@@ -66,13 +66,20 @@ bit-exact (sha256 of the decoded raw matches the source).
 | FFV1 | 27.87 MiB | 35.23% | — | 2.08 s | 2.28 s |
 | x264rgb lossless | 44.76 MiB | 56.59% | 1.61x | 10.85 s | 8.47 s |
 
-(ZVX size unchanged in v0.59-v0.80 -- v0.59/v0.61/v0.63/
+(ZVX size unchanged in v0.59-v0.81 -- v0.59/v0.61/v0.63/
 v0.66/v0.68/v0.70/v0.71/v0.73/v0.75/v0.78 are audio
 container bumps (v33/v34/v35/v36/v37/v38/v39/v40/v41/
 v42) with video payloads unchanged (v0.78 video encode
 tile order is byte-identical LPT), v0.60/v0.62/v0.64/
-v0.65/v0.67/v0.69/v0.72/v0.74/v0.76/v0.77/v0.79/v0.80 byte-identical
-speed recovery (v0.80: audio plain-adaptive interval
+v0.65/v0.67/v0.69/v0.72/v0.74/v0.76/v0.77/v0.79/v0.80/v0.81 byte-identical
+speed recovery (v0.81: audio pitch-trial interval caching
+with deferred reconstruction, level-15 encode 0.957-0.988x
+v0.80 on most stereo signals paired A/B (rock 1.001x /
+mono 1.002x neutral disclosed, decode untouched); video
+exact_cost wide-row water-level adjustment + block swap
+scan, texture encode CLI single-thread 0.787x / default
+0.846x, footage default 1.002x / ball 1.017x neutral
+disclosed; no new bench table times measured. v0.80: audio plain-adaptive interval
 caching, level-15 encode 0.965-0.984x v0.79 on
 live-room/music/electronic/rock paired A/B (ambient
 1.003x / piano 24-bit 1.018x / mono 1.009x neutral

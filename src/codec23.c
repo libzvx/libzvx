@@ -7359,6 +7359,76 @@ static uint64_t exact_cost_counts_scalar(const uint32_t *counts, int nctx,
                     (uint64_t)cc[s] * bits[f << quant_shift];
             }
         }
+        if (sum > (uint32_t)psize && npresent > 24) {
+            /* Water-level form of the decrement-max loop
+             * below (v0.81 encode speed): that loop rescans
+             * every present symbol per unit of excess, which
+             * dominates exact costing on wide rows (tail /
+             * old-mode rows on textured content). Greedy
+             * max-decrement (ties to the lowest present
+             * index) takes its steps in (level descending,
+             * index ascending) order: all steps from level
+             * L to L-1 happen before any step from L-1, in
+             * index order. So with E = sum - psize and
+             * S(L) = sum_s max(0, frow[s] - L), the level T
+             * with S(T) <= E < S(T-1) gives the final row
+             * directly: symbols above T land on T, and the
+             * remaining R = E - S(T) steps decrement the R
+             * lowest-index symbols at level >= T. The final
+             * row is identical, and the qent delta telescopes
+             * per symbol to the same total. T == 1 with
+             * R > 0 is the old loop's infeasible case
+             * (npresent > psize, every freq already 1). */
+            static _Thread_local uint32_t ec_hist[4097];
+            uint16_t touched[ZVX_SYMS_YCOCG];
+            int ntouched = 0, maxf = 0, lev;
+            uint64_t excess = (uint64_t)sum - (uint32_t)psize;
+            uint64_t s_at_lev = 0, r_left;
+            uint32_t cnt_ge;
+            for (j = 0; j < npresent; j++) {
+                int f = frow[present[j]];
+                if (ec_hist[f] == 0)
+                    touched[ntouched++] = (uint16_t)f;
+                ec_hist[f]++;
+                if (f > maxf)
+                    maxf = f;
+            }
+            lev = maxf;
+            cnt_ge = ec_hist[maxf];
+            while (lev > 1) {
+                uint64_t s_below = s_at_lev + cnt_ge;
+                if (s_below > excess)
+                    break;
+                s_at_lev = s_below;
+                lev--;
+                cnt_ge += ec_hist[lev];
+            }
+            r_left = excess - s_at_lev;
+            for (j = 0; j < ntouched; j++)
+                ec_hist[touched[j]] = 0;
+            if (lev == 1 && r_left > 0)
+                return UINT64_MAX;
+            for (j = 0; j < npresent; j++) {
+                int f, nf;
+                s = present[j];
+                f = frow[s];
+                if (f < lev)
+                    continue;
+                nf = lev;
+                if (r_left > 0) {
+                    nf = lev - 1;
+                    r_left--;
+                }
+                if (nf != f) {
+                    qent_norm += (uint64_t)(
+                        (int64_t)cc[s] *
+                        ((int64_t)bits[nf << quant_shift] -
+                         bits[f << quant_shift]));
+                    frow[s] = (uint16_t)nf;
+                }
+            }
+            sum = (uint32_t)psize;
+        }
         while (sum > (uint32_t)psize) {
             int best = -1;
             for (j = 0; j < npresent; j++) {
@@ -7544,6 +7614,21 @@ static uint64_t exact_cost_counts_scalar(const uint32_t *counts, int nctx,
              * sequential; scan order and tie rules are
              * unchanged, so every swap choice is identical. */
             int64_t gain[ZVX_SYMS_YCOCG], loss[ZVX_SYMS_YCOCG];
+            /* v0.81 encode speed: block decomposition of
+             * the swap scan for wide rows. Blocks of 8
+             * present positions cache their best gain /
+             * loss (first position attaining each, the
+             * scan's tie rule); a query scans the block
+             * winners in order (strict comparisons, so
+             * ties keep the lowest position exactly as
+             * the full scan does) and a marginal refresh
+             * rescans only the touched blocks. The
+             * bj == bi runner-up rescan below is unchanged.
+             * Every swap choice is identical. */
+            int64_t blk_gain[128], blk_loss[128];
+            int blk_gpos[128], blk_lpos[128];
+            int nblk = (npresent + 7) >> 3;
+            int use_blk = npresent > 24;
             int iter;
             for (j = 0; j < npresent; j++) {
                 int f;
@@ -7566,6 +7651,27 @@ static uint64_t exact_cost_counts_scalar(const uint32_t *counts, int nctx,
                                              ? 0
                                              : -eg_d[f - 1]);
             }
+            if (use_blk) {
+                int b, j0, j1;
+                for (b = 0; b < nblk; b++) {
+                    j0 = b << 3;
+                    j1 = j0 + 8 < npresent ? j0 + 8 : npresent;
+                    blk_gain[b] = INT64_MIN / 4;
+                    blk_loss[b] = INT64_MAX / 4;
+                    blk_gpos[b] = -1;
+                    blk_lpos[b] = -1;
+                    for (j = j0; j < j1; j++) {
+                        if (gain[j] > blk_gain[b]) {
+                            blk_gain[b] = gain[j];
+                            blk_gpos[b] = j;
+                        }
+                        if (loss[j] < blk_loss[b]) {
+                            blk_loss[b] = loss[j];
+                            blk_lpos[b] = j;
+                        }
+                    }
+                }
+            }
             for (iter = 0; iter < 96; iter++) {
                 int bj, bi2;
                 int bj_pos = -1, bi_pos = -1;
@@ -7581,6 +7687,19 @@ static uint64_t exact_cost_counts_scalar(const uint32_t *counts, int nctx,
                  * what tracking them during the scan
                  * found), so every swap choice, tie rule
                  * and frequency is identical. */
+                if (use_blk) {
+                    int b;
+                    for (b = 0; b < nblk; b++) {
+                        if (blk_gain[b] > best_gain) {
+                            best_gain = blk_gain[b];
+                            bj_pos = blk_gpos[b];
+                        }
+                        if (blk_loss[b] < best_loss) {
+                            best_loss = blk_loss[b];
+                            bi_pos = blk_lpos[b];
+                        }
+                    }
+                } else
                 for (j = 0; j < npresent; j++) {
                     if (gain[j] > best_gain) {
                         best_gain = gain[j];
@@ -7676,6 +7795,32 @@ static uint64_t exact_cost_counts_scalar(const uint32_t *counts, int nctx,
                                           cost_dbits[quant_shift][f - 1] +
                                       (int64_t)COST_SCALE *
                                           (s == last_s ? 0 : -eg_d[f - 1]);
+                    }
+                }
+                if (use_blk) {
+                    int t2;
+                    for (t2 = 0; t2 < 2; t2++) {
+                        int b = (t2 ? bj_pos : bi_pos) >> 3;
+                        int j0, j1;
+                        if (t2 && b == (bi_pos >> 3))
+                            continue;
+                        j0 = b << 3;
+                        j1 = j0 + 8 < npresent ? j0 + 8
+                                               : npresent;
+                        blk_gain[b] = INT64_MIN / 4;
+                        blk_loss[b] = INT64_MAX / 4;
+                        blk_gpos[b] = -1;
+                        blk_lpos[b] = -1;
+                        for (j = j0; j < j1; j++) {
+                            if (gain[j] > blk_gain[b]) {
+                                blk_gain[b] = gain[j];
+                                blk_gpos[b] = j;
+                            }
+                            if (loss[j] < blk_loss[b]) {
+                                blk_loss[b] = loss[j];
+                                blk_lpos[b] = j;
+                            }
+                        }
                     }
                 }
             }
@@ -22148,6 +22293,76 @@ static uint64_t __attribute__((aligned(64), hot,
                     (uint64_t)cc[s] * bits[f << quant_shift];
             }
         }
+        if (sum > (uint32_t)psize && npresent > 24) {
+            /* Water-level form of the decrement-max loop
+             * below (v0.81 encode speed): that loop rescans
+             * every present symbol per unit of excess, which
+             * dominates exact costing on wide rows (tail /
+             * old-mode rows on textured content). Greedy
+             * max-decrement (ties to the lowest present
+             * index) takes its steps in (level descending,
+             * index ascending) order: all steps from level
+             * L to L-1 happen before any step from L-1, in
+             * index order. So with E = sum - psize and
+             * S(L) = sum_s max(0, frow[s] - L), the level T
+             * with S(T) <= E < S(T-1) gives the final row
+             * directly: symbols above T land on T, and the
+             * remaining R = E - S(T) steps decrement the R
+             * lowest-index symbols at level >= T. The final
+             * row is identical, and the qent delta telescopes
+             * per symbol to the same total. T == 1 with
+             * R > 0 is the old loop's infeasible case
+             * (npresent > psize, every freq already 1). */
+            static _Thread_local uint32_t ec_hist[4097];
+            uint16_t touched[ZVX_SYMS_YCOCG];
+            int ntouched = 0, maxf = 0, lev;
+            uint64_t excess = (uint64_t)sum - (uint32_t)psize;
+            uint64_t s_at_lev = 0, r_left;
+            uint32_t cnt_ge;
+            for (j = 0; j < npresent; j++) {
+                int f = frow[present[j]];
+                if (ec_hist[f] == 0)
+                    touched[ntouched++] = (uint16_t)f;
+                ec_hist[f]++;
+                if (f > maxf)
+                    maxf = f;
+            }
+            lev = maxf;
+            cnt_ge = ec_hist[maxf];
+            while (lev > 1) {
+                uint64_t s_below = s_at_lev + cnt_ge;
+                if (s_below > excess)
+                    break;
+                s_at_lev = s_below;
+                lev--;
+                cnt_ge += ec_hist[lev];
+            }
+            r_left = excess - s_at_lev;
+            for (j = 0; j < ntouched; j++)
+                ec_hist[touched[j]] = 0;
+            if (lev == 1 && r_left > 0)
+                return UINT64_MAX;
+            for (j = 0; j < npresent; j++) {
+                int f, nf;
+                s = present[j];
+                f = frow[s];
+                if (f < lev)
+                    continue;
+                nf = lev;
+                if (r_left > 0) {
+                    nf = lev - 1;
+                    r_left--;
+                }
+                if (nf != f) {
+                    qent_norm += (uint64_t)(
+                        (int64_t)cc[s] *
+                        ((int64_t)bits[nf << quant_shift] -
+                         bits[f << quant_shift]));
+                    frow[s] = (uint16_t)nf;
+                }
+            }
+            sum = (uint32_t)psize;
+        }
         while (sum > (uint32_t)psize) {
             int best = -1;
             for (j = 0; j < npresent; j++) {
@@ -22333,6 +22548,21 @@ static uint64_t __attribute__((aligned(64), hot,
              * sequential; scan order and tie rules are
              * unchanged, so every swap choice is identical. */
             int64_t gain[ZVX_SYMS_YCOCG], loss[ZVX_SYMS_YCOCG];
+            /* v0.81 encode speed: block decomposition of
+             * the swap scan for wide rows. Blocks of 8
+             * present positions cache their best gain /
+             * loss (first position attaining each, the
+             * scan's tie rule); a query scans the block
+             * winners in order (strict comparisons, so
+             * ties keep the lowest position exactly as
+             * the full scan does) and a marginal refresh
+             * rescans only the touched blocks. The
+             * bj == bi runner-up rescan below is unchanged.
+             * Every swap choice is identical. */
+            int64_t blk_gain[128], blk_loss[128];
+            int blk_gpos[128], blk_lpos[128];
+            int nblk = (npresent + 7) >> 3;
+            int use_blk = npresent > 24;
             int iter;
             for (j = 0; j < npresent; j++) {
                 int f;
@@ -22355,6 +22585,27 @@ static uint64_t __attribute__((aligned(64), hot,
                                              ? 0
                                              : -eg_d[f - 1]);
             }
+            if (use_blk) {
+                int b, j0, j1;
+                for (b = 0; b < nblk; b++) {
+                    j0 = b << 3;
+                    j1 = j0 + 8 < npresent ? j0 + 8 : npresent;
+                    blk_gain[b] = INT64_MIN / 4;
+                    blk_loss[b] = INT64_MAX / 4;
+                    blk_gpos[b] = -1;
+                    blk_lpos[b] = -1;
+                    for (j = j0; j < j1; j++) {
+                        if (gain[j] > blk_gain[b]) {
+                            blk_gain[b] = gain[j];
+                            blk_gpos[b] = j;
+                        }
+                        if (loss[j] < blk_loss[b]) {
+                            blk_loss[b] = loss[j];
+                            blk_lpos[b] = j;
+                        }
+                    }
+                }
+            }
             for (iter = 0; iter < 96; iter++) {
                 int bj, bi2;
                 int bj_pos = -1, bi_pos = -1;
@@ -22370,6 +22621,19 @@ static uint64_t __attribute__((aligned(64), hot,
                  * what tracking them during the scan
                  * found), so every swap choice, tie rule
                  * and frequency is identical. */
+                if (use_blk) {
+                    int b;
+                    for (b = 0; b < nblk; b++) {
+                        if (blk_gain[b] > best_gain) {
+                            best_gain = blk_gain[b];
+                            bj_pos = blk_gpos[b];
+                        }
+                        if (blk_loss[b] < best_loss) {
+                            best_loss = blk_loss[b];
+                            bi_pos = blk_lpos[b];
+                        }
+                    }
+                } else
                 for (j = 0; j < npresent; j++) {
                     if (gain[j] > best_gain) {
                         best_gain = gain[j];
@@ -22465,6 +22729,32 @@ static uint64_t __attribute__((aligned(64), hot,
                                           cost_dbits[quant_shift][f - 1] +
                                       (int64_t)COST_SCALE *
                                           (s == last_s ? 0 : -eg_d[f - 1]);
+                    }
+                }
+                if (use_blk) {
+                    int t2;
+                    for (t2 = 0; t2 < 2; t2++) {
+                        int b = (t2 ? bj_pos : bi_pos) >> 3;
+                        int j0, j1;
+                        if (t2 && b == (bi_pos >> 3))
+                            continue;
+                        j0 = b << 3;
+                        j1 = j0 + 8 < npresent ? j0 + 8
+                                               : npresent;
+                        blk_gain[b] = INT64_MIN / 4;
+                        blk_loss[b] = INT64_MAX / 4;
+                        blk_gpos[b] = -1;
+                        blk_lpos[b] = -1;
+                        for (j = j0; j < j1; j++) {
+                            if (gain[j] > blk_gain[b]) {
+                                blk_gain[b] = gain[j];
+                                blk_gpos[b] = j;
+                            }
+                            if (loss[j] < blk_loss[b]) {
+                                blk_loss[b] = loss[j];
+                                blk_lpos[b] = j;
+                            }
+                        }
                     }
                 }
             }

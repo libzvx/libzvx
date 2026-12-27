@@ -11,7 +11,7 @@ extern "C" {
 #endif
 
 #define ZVX_VERSION_MAJOR 0
-#define ZVX_VERSION_MINOR 80
+#define ZVX_VERSION_MINOR 81
 #define ZVX_VERSION_PATCH 0
 
 /* Magic bytes at the start of every .zvx file: "ZVX1" */
@@ -90,10 +90,18 @@ typedef struct {
 typedef struct zvx_encoder zvx_encoder;
 typedef struct zvx_decoder zvx_decoder;
 
-/* Library version as "0.80.0". */
+/* Library version as "0.81.0". */
 const char *zvx_version_string(void);
 
-/* --- Encoder (v0.80: speed recovery only, bitstream
+/* --- Encoder (v0.81: speed recovery only, bitstream
+ * unchanged, every output byte-identical to v0.80 (containers
+ * stay v42 with audio, v32/v3 video-only; bench sizes unchanged,
+ * footage 24,831,859 bytes, 29.94% of raw, 0.85x FFV1). Audio:
+ * pitch-trial interval caching with deferred reconstruction (a costed pitch trial now stores its proven length interval; a later lookup that cannot use an exact/lower-bound result enters interval-first selection from the cached interval and only rebuilds the trial state if the encode phase actually picks it; exact, no heuristic skipping): level-15 encode paired-median electronic 0.957x, ambient 0.978x, live-room 0.984x, music 0.984x, piano 24-bit 0.988x v0.80; rock 1.001x and mono speech 1.002x disclosed as neutral (the mechanism predicts ~zero there); level 14 music 0.966x, electronic 0.975x, ambient 0.979x, live-room 0.984x; decode untouched.
+ * Bucketed cache lookup and larger adaptive/pitch caches were measured and rejected (full-cache costs are distinct keys, scan steps negligible).
+ * Video: two quadratic scans removed from exact_cost_counts on wide rows (npresent > 24; magnitude rows keep the original code): the normalized-row excess adjustment is computed directly from its water level instead of rescanning all present symbols per unit of excess, and the freq-opt swap scan caches per-block best gain/loss with the scan's exact tie rules, refreshing only touched blocks; identical final rows and costs.
+ * Texture encode CLI single-thread 0.787x / default 0.846x v0.80 (harness single-thread texture 0.723x, noise 0.723x, footage 0.949x, pan 0.948x, ball 0.968x); footage encode CLI single-thread 0.991x, default 1.002x and ball 1.017x disclosed as neutral within noise; decode untouched.
+ * v0.80: speed recovery only, bitstream
  * unchanged, every output byte-identical to v0.79 (containers
  * stay v42 with audio, v32/v3 video-only; bench sizes unchanged,
  * footage 24,831,859 bytes, 29.94% of raw, 0.85x FFV1). Audio:
@@ -517,7 +525,7 @@ void zvx_decoder_destroy(zvx_decoder *dec);
  * 34 (v0.61/v0.62 with audio; same video dispatch),
  * 33 (v0.59/v0.60 with audio; same video dispatch),
  * 32 (v0.58 8-bit RGB and video-only 8-bit RGB
- * v0.59-v0.80, v25 payload codec),
+ * v0.59-v0.81, v25 payload codec),
  * 31 (v0.56/v0.57 with audio; v24 payload codec for
  * 8-bit RGB, v3 payload codec for HDR/alpha),
  * 30 (v0.55 8-bit RGB, v24 payload codec),

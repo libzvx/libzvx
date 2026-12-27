@@ -4423,6 +4423,8 @@ typedef struct {
     size_t w;    /* exact substream length, 0 if unknown */
     int delta;
     size_t lb;   /* proven lower bound: true length > lb */
+    size_t clo, chi; /* proven length interval, 0 if none */
+    int cdlo, cdhi;  /* write-through delta range */
     uint8_t *bytes;
 } pitch_cache_entry;
 
@@ -8261,6 +8263,7 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                     size_t plo[24], phi[24];
                     int pdlo[24], pdhi[24], pstate[24];
                     int pci[24], pvar[24], plag_alt[24];
+                    int pdefer[24];
                     int pinit[24];
                     int nent = 0, ei, nv = trial_mode >= 16
                                                ? 2 : 1;
@@ -8282,6 +8285,7 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                         pstate[ei] = 0;
                         pci[ei] = pvar[ei] = -1;
                         plag_alt[ei] = 0;
+                        pdefer[ei] = 0;
                     }
                     if (w_max_bound >= 8)
                     for (ci = 0; ci < ncand; ci++) {
@@ -8476,7 +8480,8 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                     lag_src, 0);
                                 if (pce != NULL &&
                                     (pce->w != 0 ||
-                                     limit <= pce->lb)) {
+                                     limit <= pce->lb ||
+                                     pce->clo != 0)) {
                                     int establish = 1;
                                     if (!lags_were_done) {
                                         const adapt_cand
@@ -8559,6 +8564,129 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                                 pce->delta;
                                             pbytes[ei] =
                                                 pce->bytes;
+                                        } else if (
+                                            pce->w == 0 &&
+                                            limit > pce->lb &&
+                                            pce->clo != 0) {
+                                            /* Interval hit
+                                             * (v0.81, encode
+                                             * speed only): a
+                                             * previous trial of
+                                             * this stream/
+                                             * candidate/mode/
+                                             * variant with the
+                                             * same lag source
+                                             * proved [clo, chi];
+                                             * the interval is a
+                                             * deterministic
+                                             * function of that
+                                             * key (depth/waste
+                                             * fixed per
+                                             * pitch_id, lags
+                                             * fixed by the lag
+                                             * source and
+                                             * established above
+                                             * as for an exact/lb
+                                             * hit), so
+                                             * re-costing would
+                                             * reproduce it.
+                                             * Enter interval-
+                                             * first selection
+                                             * with the cached
+                                             * interval; defer
+                                             * building the
+                                             * trial state until
+                                             * the encode phase
+                                             * picks this entry,
+                                             * then reconstruction
+                                             * reruns
+                                             * pitch_trial_cost
+                                             * at w_max_bound
+                                             * (prep caches hold
+                                             * only deterministic
+                                             * values; a mode 13
+                                             * splice that has
+                                             * become available
+                                             * emits the
+                                             * identical
+                                             * substream). A
+                                             * candidate re-
+                                             * costing would have
+                                             * aborted on the
+                                             * gbest limit has
+                                             * clo above it and
+                                             * cannot be picked
+                                             * over the gbest
+                                             * entry, as in the
+                                             * plain adaptive
+                                             * interval cache.
+                                             * The proven bound
+                                             * clo - 1 is stored
+                                             * at once. */
+                                            plo[ei] = pce->clo;
+                                            phi[ei] = pce->chi;
+                                            pdlo[ei] =
+                                                pce->cdlo;
+                                            pdhi[ei] =
+                                                pce->cdhi;
+                                            pstate[ei] =
+                                                plo[ei] <=
+                                                        w_max_bound
+                                                    ? 1
+                                                    : 0;
+                                            pdefer[ei] = 1;
+                                            if (plo[ei] > 0 &&
+                                                plo[ei] - 1 >
+                                                    pce->lb)
+                                                pce->lb =
+                                                    plo[ei] - 1;
+                                            if (acache != NULL &&
+                                                data_id >= 0 &&
+                                                trial_mode < 16 &&
+                                                ce == NULL &&
+                                                nacache <
+                                                    ADAPT_CACHE_MAX) {
+                                                ce = &acache
+                                                         [nacache++];
+                                                ce->data_id =
+                                                    data_id;
+                                                ce->mode =
+                                                    acache_mode;
+                                                ce->variant = 0;
+                                                ce->type =
+                                                    cand[ci]->type;
+                                                ce->order =
+                                                    cand[ci]->order;
+                                                ce->shift =
+                                                    cand[ci]->shift;
+                                                memcpy(
+                                                    ce->coef,
+                                                    cand[ci]->coef,
+                                                    sizeof(
+                                                        ce->coef));
+                                                ce->w = 0;
+                                                ce->delta = 0;
+                                                ce->lb = 0;
+                                                ce->lb_alt = 0;
+                                                ce->clo =
+                                                    ce->chi = 0;
+                                                ce->cdelta_lo =
+                                                    ce->cdelta_hi =
+                                                        0;
+                                                ce->bytes = NULL;
+                                            }
+                                            if (ce != NULL &&
+                                                ci > 0 &&
+                                                plo[ei] > 0) {
+                                                size_t *lbp =
+                                                    plag_alt[ei]
+                                                        ? &ce->lb_alt
+                                                        : &ce->lb;
+                                                if (plo[ei] - 1 >
+                                                    *lbp)
+                                                    *lbp =
+                                                        plo[ei] - 1;
+                                            }
                                         }
                                     }
                                 }
@@ -8763,6 +8891,13 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                  * once; a costed entry's
                                  * store waits for the
                                  * encode phase. */
+                                if (pce != NULL && kind == 1 &&
+                                    pce->clo == 0) {
+                                    pce->clo = plo[ei];
+                                    pce->chi = phi[ei];
+                                    pce->cdlo = pdlo[ei];
+                                    pce->cdhi = pdhi[ei];
+                                }
                                 if (pce != NULL &&
                                     kind != 1) {
                                     if (kind == 2 &&
@@ -8926,15 +9061,131 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                             }
                             {
                                 size_t elb = 0;
-                                w = pitch_trial_encode(
-                                    &pst[ei],
-                                    adapt_waste > 0
-                                        ? adapt_shifted
-                                        : work +
-                                              (size_t)c * n,
-                                    n, adapt_chan,
-                                    w_max_bound, &delta,
-                                    &elb);
+                                if (pdefer[ei]) {
+                                    /* Deferred interval
+                                     * hit picked for
+                                     * encoding: rebuild
+                                     * the trial state
+                                     * now (see the
+                                     * interval-hit
+                                     * comment above).
+                                     * w_max_bound >=
+                                     * plo[ei] here, so
+                                     * costing reproduces
+                                     * kind 1 (or a
+                                     * splice kind 2 with
+                                     * the identical
+                                     * substream); kind 0
+                                     * is only an OOM
+                                     * path. */
+                                    int dci = pci[ei];
+                                    int dvar = pvar[ei];
+                                    int pitch_id =
+                                        ch_count == 2
+                                            ? stereo_data_id(
+                                                  coupling, c)
+                                        : ch_count == 1
+                                            ? 9
+                                            : -1;
+                                    pitch_prep *prep = NULL;
+                                    int *lags_ptr =
+                                        dvar >= 0
+                                            ? pitch_lags16[dvar]
+                                            : pitch_lags;
+                                    int *lags_done_ptr =
+                                        dvar >= 0
+                                            ? &pitch_lags16_done
+                                                  [dvar]
+                                            : &pitch_lags_done;
+                                    int dkind;
+                                    if (pitch_id >= 0 &&
+                                        n <= 65536) {
+                                        int role =
+                                            dvar >= 0
+                                                ? 2 + dvar * 5 +
+                                                      (dci < 4
+                                                           ? dci
+                                                           : 4)
+                                                : dci == 0 ? 0
+                                                           : 1;
+                                        if (pitch_preps
+                                                [pitch_id]
+                                                [role] == NULL)
+                                            pitch_preps
+                                                [pitch_id]
+                                                [role] =
+                                                (pitch_prep *)
+                                                    calloc(
+                                                        1,
+                                                        sizeof(
+                                                            pitch_prep));
+                                        prep = pitch_preps
+                                                   [pitch_id]
+                                                   [role];
+                                    }
+                                    pinit[ei] = 1;
+                                    dkind =
+                                        pitch_trial_cost(
+                                            adapt_waste > 0
+                                                ? adapt_shifted
+                                                : work +
+                                                      (size_t)c *
+                                                          n,
+                                            n,
+                                            depth -
+                                                adapt_waste,
+                                            adapt_waste,
+                                            cand[dci],
+                                            w_max_bound,
+                                            lags_ptr,
+                                            lags_done_ptr,
+                                            trial_mode == 13 ||
+                                                dvar >= 0,
+                                            prep,
+                                            dvar == 0
+                                                ? 2048
+                                                : PITCH_SEG,
+                                            dvar == 1
+                                                ? 2048
+                                                : PITCH_LAG_MAX,
+                                            dvar,
+                                            trial_mode >= 16 &&
+                                                ncand >= 6,
+                                            &pst[ei]);
+                                    if (dkind == 2) {
+                                        w = pst[ei].w;
+                                        delta =
+                                            pst[ei].delta;
+                                        memcpy(adapt_chan,
+                                               pst[ei].bytes,
+                                               w);
+                                    } else if (dkind == 1) {
+                                        w =
+                                            pitch_trial_encode(
+                                                &pst[ei],
+                                                adapt_waste > 0
+                                                    ? adapt_shifted
+                                                    : work +
+                                                          (size_t)c *
+                                                              n,
+                                                n, adapt_chan,
+                                                w_max_bound,
+                                                &delta, &elb);
+                                    } else {
+                                        w = 0;
+                                        elb = pst[ei].lb;
+                                    }
+                                } else {
+                                    w = pitch_trial_encode(
+                                        &pst[ei],
+                                        adapt_waste > 0
+                                            ? adapt_shifted
+                                            : work +
+                                                  (size_t)c * n,
+                                        n, adapt_chan,
+                                        w_max_bound, &delta,
+                                        &elb);
+                                }
                                 pstate[ei] = 3;
                                 if (pce_pc[ei] != NULL) {
                                     pitch_cache_entry *pce =

@@ -1,4 +1,12 @@
-/* zvx.c - libzvx implementation (v0.80: speed recovery,
+/* zvx.c - libzvx implementation (v0.81: speed recovery,
+ * bitstream unchanged, byte-identical to v0.80 -- audio
+ * pitch-trial interval caching with deferred reconstruction
+ * (level-15 encode 0.957-0.988x on most stereo signals,
+ * rock/mono neutral disclosed), video exact_cost wide-row
+ * water-level adjustment + block swap scan (texture encode
+ * CLI single-thread 0.787x, footage/ball neutral disclosed);
+ * containers v42/v32/v3.
+ * v0.80: speed recovery,
  * bitstream unchanged, byte-identical to v0.79 -- audio
  * plain-adaptive interval caching (level-15 encode
  * 0.965-0.984x on several stereo signals, neutral
