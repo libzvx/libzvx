@@ -6802,6 +6802,15 @@ static uint64_t exact_cost_counts_scalar(const uint32_t *counts, int nctx,
     int bcand[64], nbcand = 0;
     uint32_t bcand_b0[64], bcand_b1[64];
     uint64_t bcand_tab[64];
+    /* v0.79: boundary-candidate visit orders:
+     * bcand_ord[0] ascending bcand_b0, bcand_ord[1]
+     * ascending bcand_b1 (invalid candidates excluded,
+     * ties by original index), built once per call.
+     * Visiting in ascending larger-count qent-term
+     * order turns the per-candidate part >= best prune
+     * into a break; tie priority is preserved by
+     * carrying the original index (see the search). */
+    int bcand_ord[2][64], nbcand_ord = 0;
     /* v0.41 encode speed: bin_table_bits_q(f1, psize,
      * eg_order) via the EG length table for eg_order
      * (bin_eg_tab[v - 1] is egk_bits(v - 1, eg_order))
@@ -6871,6 +6880,31 @@ static uint64_t exact_cost_counts_scalar(const uint32_t *counts, int nctx,
                                            eg_order) *
                 COST_SCALE;
         }
+        {
+            int oi, oj;
+            for (bi = 0; bi < nbcand; bi++)
+                if (bcand_tab[bi] != UINT64_MAX) {
+                    bcand_ord[0][nbcand_ord] = bi;
+                    bcand_ord[1][nbcand_ord] = bi;
+                    nbcand_ord++;
+                }
+            for (oi = 0; oi < 2; oi++)
+                for (bi = 1; bi < nbcand_ord; bi++) {
+                    int v = bcand_ord[oi][bi];
+                    uint32_t kv =
+                        oi ? bcand_b1[v] : bcand_b0[v];
+                    for (oj = bi - 1; oj >= 0; oj--) {
+                        int u = bcand_ord[oi][oj];
+                        uint32_t ku =
+                            oi ? bcand_b1[u] : bcand_b0[u];
+                        if (ku < kv ||
+                            (ku == kv && u < v))
+                            break;
+                        bcand_ord[oi][oj + 1] = u;
+                    }
+                    bcand_ord[oi][oj + 1] = v;
+                }
+        }
     }
 
     uint64_t ab_last_qent = 0, ab_last_table = 0;
@@ -6934,17 +6968,31 @@ static uint64_t exact_cost_counts_scalar(const uint32_t *counts, int nctx,
                                   : freq_row;
         v065_slot = NULL;
         if (v065_memo) {
-            uint64_t h = (uint64_t)cc[0] * 0x9e3779b97f4a7c15ull;
-            int j9;
+            /* v0.79: 4-multiply hash of the 9 counts
+             * instead of 9 chained multiplies. Hit
+             * verification (params + memcmp) is
+             * unchanged, so any hash is exact; footage
+             * hit rate 237108 vs 237831 for the old
+             * hash. (Mixing params into the index was
+             * measured and dropped: hit rate fell to
+             * 232856.) */
+            uint64_t x0, x1, x2, x3, h;
             uint32_t params =
                 (uint32_t)quant_shift |
                 ((uint32_t)eg_order << 4) |
                 ((uint32_t)set_kind << 8) |
                 ((uint32_t)count_order << 12);
-            for (j9 = 1; j9 < 9; j9++)
-                h = (h ^ (uint64_t)cc[j9] *
-                             0xbf58476d1ce4e5b9ull) *
-                    0x94d049bb133111ebull;
+            memcpy(&x0, cc, 8);
+            memcpy(&x1, cc + 2, 8);
+            memcpy(&x2, cc + 4, 8);
+            memcpy(&x3, cc + 6, 8);
+            h = x0 * 0x9e3779b97f4a7c15ull ^
+                x1 * 0xbf58476d1ce4e5b9ull ^
+                x2 * 0x94d049bb133111ebull ^
+                x3 * 0x2545f4914f6cdd1dull ^
+                (uint64_t)cc[8] * 0x9fb21c651e98df25ull;
+            h ^= h >> 29;
+            h *= 0xbf58476d1ce4e5b9ull;
             v065_slot =
                 &v065_mag_memo[(h >> 32) & 16383u];
             if (v065_slot->params == params &&
@@ -7136,27 +7184,49 @@ static uint64_t exact_cost_counts_scalar(const uint32_t *counts, int nctx,
                         table_opt = tab_q;
                     }
                 }
-                for (bi = 0; bi < nbcand; bi++) {
-                    uint64_t cost, part;
-                    if (bcand_tab[bi] == UINT64_MAX)
-                        continue;
-                    /* Already evaluated in the fstar +- 2
-                     * loop above (same split, same cost,
-                     * strict < cannot replace). */
-                    if (bcand[bi] >= fstar - 2 &&
-                        bcand[bi] <= fstar + 2)
-                        continue;
-                    part = (uint64_t)c_big * b_big[bi];
-                    if (part >= best)
-                        continue;
-                    cost = part +
-                           (uint64_t)c_small * b_small[bi] +
-                           bcand_tab[bi];
-                    if (cost < best) {
-                        best = cost;
-                        f1_best = bcand[bi];
-                        table_opt = (size_t)(bcand_tab[bi] /
-                                             COST_SCALE);
+                {
+                    /* v0.79: sorted visit order (see
+                     * bcand_ord). best_prio carries the
+                     * original candidate index so exact
+                     * ties resolve exactly as the
+                     * original-order strict-< scan did
+                     * (fstar candidates keep priority -1
+                     * and are never tie-replaced). */
+                    const int *ord =
+                        bcand_ord[c1 >= c0 ? 1 : 0];
+                    int best_prio = -1, oi2;
+                    for (oi2 = 0; oi2 < nbcand_ord; oi2++) {
+                        uint64_t cost, part;
+                        bi = ord[oi2];
+                        /* Already evaluated in the fstar
+                         * +- 2 loop above (same split,
+                         * same cost, strict < cannot
+                         * replace). */
+                        if (bcand[bi] >= fstar - 2 &&
+                            bcand[bi] <= fstar + 2)
+                            continue;
+                        part = (uint64_t)c_big * b_big[bi];
+                        if (part >= best)
+                            /* Sorted: every later part is
+                             * at least this large and the
+                             * remaining terms are positive,
+                             * so none can strictly improve
+                             * or tie-replace. */
+                            break;
+                        cost = part +
+                               (uint64_t)c_small *
+                                   b_small[bi] +
+                               bcand_tab[bi];
+                        if (cost < best ||
+                            (cost == best &&
+                             bi < best_prio)) {
+                            best = cost;
+                            best_prio = bi;
+                            f1_best = bcand[bi];
+                            table_opt =
+                                (size_t)(bcand_tab[bi] /
+                                         COST_SCALE);
+                        }
                     }
                 }
             }
@@ -21440,6 +21510,15 @@ static uint64_t __attribute__((aligned(64), hot,
     int bcand[64], nbcand = 0;
     uint32_t bcand_b0[64], bcand_b1[64];
     uint64_t bcand_tab[64];
+    /* v0.79: boundary-candidate visit orders:
+     * bcand_ord[0] ascending bcand_b0, bcand_ord[1]
+     * ascending bcand_b1 (invalid candidates excluded,
+     * ties by original index), built once per call.
+     * Visiting in ascending larger-count qent-term
+     * order turns the per-candidate part >= best prune
+     * into a break; tie priority is preserved by
+     * carrying the original index (see the search). */
+    int bcand_ord[2][64], nbcand_ord = 0;
     /* v0.41 encode speed: bin_table_bits_q(f1, psize,
      * eg_order) via the EG length table for eg_order
      * (bin_eg_tab[v - 1] is egk_bits(v - 1, eg_order))
@@ -21509,6 +21588,31 @@ static uint64_t __attribute__((aligned(64), hot,
                                            eg_order) *
                 COST_SCALE;
         }
+        {
+            int oi, oj;
+            for (bi = 0; bi < nbcand; bi++)
+                if (bcand_tab[bi] != UINT64_MAX) {
+                    bcand_ord[0][nbcand_ord] = bi;
+                    bcand_ord[1][nbcand_ord] = bi;
+                    nbcand_ord++;
+                }
+            for (oi = 0; oi < 2; oi++)
+                for (bi = 1; bi < nbcand_ord; bi++) {
+                    int v = bcand_ord[oi][bi];
+                    uint32_t kv =
+                        oi ? bcand_b1[v] : bcand_b0[v];
+                    for (oj = bi - 1; oj >= 0; oj--) {
+                        int u = bcand_ord[oi][oj];
+                        uint32_t ku =
+                            oi ? bcand_b1[u] : bcand_b0[u];
+                        if (ku < kv ||
+                            (ku == kv && u < v))
+                            break;
+                        bcand_ord[oi][oj + 1] = u;
+                    }
+                    bcand_ord[oi][oj + 1] = v;
+                }
+        }
     }
 
     uint64_t ab_last_qent = 0, ab_last_table = 0;
@@ -21572,17 +21676,31 @@ static uint64_t __attribute__((aligned(64), hot,
                                   : freq_row;
         v065_slot = NULL;
         if (v065_memo) {
-            uint64_t h = (uint64_t)cc[0] * 0x9e3779b97f4a7c15ull;
-            int j9;
+            /* v0.79: 4-multiply hash of the 9 counts
+             * instead of 9 chained multiplies. Hit
+             * verification (params + memcmp) is
+             * unchanged, so any hash is exact; footage
+             * hit rate 237108 vs 237831 for the old
+             * hash. (Mixing params into the index was
+             * measured and dropped: hit rate fell to
+             * 232856.) */
+            uint64_t x0, x1, x2, x3, h;
             uint32_t params =
                 (uint32_t)quant_shift |
                 ((uint32_t)eg_order << 4) |
                 ((uint32_t)set_kind << 8) |
                 ((uint32_t)count_order << 12);
-            for (j9 = 1; j9 < 9; j9++)
-                h = (h ^ (uint64_t)cc[j9] *
-                             0xbf58476d1ce4e5b9ull) *
-                    0x94d049bb133111ebull;
+            memcpy(&x0, cc, 8);
+            memcpy(&x1, cc + 2, 8);
+            memcpy(&x2, cc + 4, 8);
+            memcpy(&x3, cc + 6, 8);
+            h = x0 * 0x9e3779b97f4a7c15ull ^
+                x1 * 0xbf58476d1ce4e5b9ull ^
+                x2 * 0x94d049bb133111ebull ^
+                x3 * 0x2545f4914f6cdd1dull ^
+                (uint64_t)cc[8] * 0x9fb21c651e98df25ull;
+            h ^= h >> 29;
+            h *= 0xbf58476d1ce4e5b9ull;
             v065_slot =
                 &v065_mag_memo[(h >> 32) & 16383u];
             if (v065_slot->params == params &&
@@ -21774,27 +21892,49 @@ static uint64_t __attribute__((aligned(64), hot,
                         table_opt = tab_q;
                     }
                 }
-                for (bi = 0; bi < nbcand; bi++) {
-                    uint64_t cost, part;
-                    if (bcand_tab[bi] == UINT64_MAX)
-                        continue;
-                    /* Already evaluated in the fstar +- 2
-                     * loop above (same split, same cost,
-                     * strict < cannot replace). */
-                    if (bcand[bi] >= fstar - 2 &&
-                        bcand[bi] <= fstar + 2)
-                        continue;
-                    part = (uint64_t)c_big * b_big[bi];
-                    if (part >= best)
-                        continue;
-                    cost = part +
-                           (uint64_t)c_small * b_small[bi] +
-                           bcand_tab[bi];
-                    if (cost < best) {
-                        best = cost;
-                        f1_best = bcand[bi];
-                        table_opt = (size_t)(bcand_tab[bi] /
-                                             COST_SCALE);
+                {
+                    /* v0.79: sorted visit order (see
+                     * bcand_ord). best_prio carries the
+                     * original candidate index so exact
+                     * ties resolve exactly as the
+                     * original-order strict-< scan did
+                     * (fstar candidates keep priority -1
+                     * and are never tie-replaced). */
+                    const int *ord =
+                        bcand_ord[c1 >= c0 ? 1 : 0];
+                    int best_prio = -1, oi2;
+                    for (oi2 = 0; oi2 < nbcand_ord; oi2++) {
+                        uint64_t cost, part;
+                        bi = ord[oi2];
+                        /* Already evaluated in the fstar
+                         * +- 2 loop above (same split,
+                         * same cost, strict < cannot
+                         * replace). */
+                        if (bcand[bi] >= fstar - 2 &&
+                            bcand[bi] <= fstar + 2)
+                            continue;
+                        part = (uint64_t)c_big * b_big[bi];
+                        if (part >= best)
+                            /* Sorted: every later part is
+                             * at least this large and the
+                             * remaining terms are positive,
+                             * so none can strictly improve
+                             * or tie-replace. */
+                            break;
+                        cost = part +
+                               (uint64_t)c_small *
+                                   b_small[bi] +
+                               bcand_tab[bi];
+                        if (cost < best ||
+                            (cost == best &&
+                             bi < best_prio)) {
+                            best = cost;
+                            best_prio = bi;
+                            f1_best = bcand[bi];
+                            table_opt =
+                                (size_t)(bcand_tab[bi] /
+                                         COST_SCALE);
+                        }
                     }
                 }
             }

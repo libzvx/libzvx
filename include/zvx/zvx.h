@@ -11,7 +11,7 @@ extern "C" {
 #endif
 
 #define ZVX_VERSION_MAJOR 0
-#define ZVX_VERSION_MINOR 78
+#define ZVX_VERSION_MINOR 79
 #define ZVX_VERSION_PATCH 0
 
 /* Magic bytes at the start of every .zvx file: "ZVX1" */
@@ -90,10 +90,33 @@ typedef struct {
 typedef struct zvx_encoder zvx_encoder;
 typedef struct zvx_decoder zvx_decoder;
 
-/* Library version as "0.78.0". */
+/* Library version as "0.79.0". */
 const char *zvx_version_string(void);
 
-/* --- Encoder (v0.78: container v42 for streams with
+/* --- Encoder (v0.79: speed recovery only, bitstream
+ * unchanged, every output byte-identical to v0.78 (containers
+ * stay v42 with audio, v32/v3 video-only; bench sizes unchanged,
+ * footage 24,831,859 bytes, 29.94% of raw, 0.85x FFV1). Audio:
+ * audio level-15 encode 0.777-0.933x v0.78 stereo (paired
+ * interleaved A/B; rock 0.777, ambient 0.827, piano 24-bit
+ * 0.888, electronic 0.889, live-room 0.925, music 0.933; mono
+ * speech 0.986 untouched path, noise) by exact gain-search
+ * sharing (fine forms seeded/reused from the coarse search), an
+ * int32/AVX2 gain proxy scan, and skipping couplings 6/7 when
+ * their side stream is identical to the mode-15 one (proven
+ * unable to win); level 14 also improves on most signals
+ * (0.943-0.989x stereo; electronic 1.014x and mono 1.011x
+ * disclosed as noise-level), decode untouched. A heuristic gate
+ * on couplings 6/7 was measured (piano 24-bit +5,100 bytes) and
+ * rejected -- only exact pruning ships. Video: exact_cost
+ * candidate ordering (boundary candidates visited in ascending
+ * larger-count order, turning the prune into a break with tie
+ * priority preserved) + cheaper mag-memo hash, in both
+ * exact_cost copies: harness single-thread encode CPU texture
+ * 0.978x, ball 0.974x v0.78, footage 1.004-1.013x in the harness
+ * but 1.000x CPU in the full CLI build (neutral/layout effect
+ * disclosed; pan/noise neutral, decode untouched).
+ * v0.78: container v42 for streams with
  * audio -- coded audio payload v16 (entropy mode 17,
  * fine-gain weighted coupling) exact-chosen at encode
  * level 15, so no audio frame regresses vs v0.77 and
@@ -472,7 +495,7 @@ void zvx_decoder_destroy(zvx_decoder *dec);
  * 34 (v0.61/v0.62 with audio; same video dispatch),
  * 33 (v0.59/v0.60 with audio; same video dispatch),
  * 32 (v0.58 8-bit RGB and video-only 8-bit RGB
- * v0.59-v0.78, v25 payload codec),
+ * v0.59-v0.79, v25 payload codec),
  * 31 (v0.56/v0.57 with audio; v24 payload codec for
  * 8-bit RGB, v3 payload codec for HDR/alpha),
  * 30 (v0.55 8-bit RGB, v24 payload codec),

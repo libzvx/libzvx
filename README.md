@@ -11,7 +11,7 @@ decodes faster.
 
 | | |
 |---|---|
-| **Version** | v0.78 (container v42 with audio; v32/v3 video-only) |
+| **Version** | v0.79 (container v42 with audio; v32/v3 video-only) |
 | **Extension / magic** | `.zvx` / `ZVX1` |
 | **Implementation** | C11, no dependencies |
 | **License** | MIT |
@@ -255,6 +255,26 @@ ERR_BUFFER. Intra residuals are now wrapped modulo the
 alphabet size and unwrapped on decode (a no-op for every
 previously valid pixel, so bench output is unchanged);
 a correlated-noise regression test covers it.
+v0.79 is speed recovery only, bitstream unchanged, every output
+byte-identical to v0.78 (containers stay v42 with audio, v32/v3
+video-only; bench sizes unchanged, footage 24,831,859 bytes, 29.94%
+of raw, 0.85x FFV1). Audio: level-15 encode 0.777-0.933x v0.78
+stereo (paired interleaved A/B; rock 0.777, ambient 0.827, piano
+24-bit 0.888, electronic 0.889, live-room 0.925, music 0.933; mono
+speech 0.986 untouched path, noise) by exact gain-search sharing
+(fine forms seeded/reused from the coarse search), an int32/AVX2
+gain proxy scan, and skipping couplings 6/7 when their side stream
+is identical to the mode-15 one (proven unable to win); level 14
+also improves on most signals (0.943-0.989x stereo; electronic
+1.014x and mono 1.011x disclosed as noise-level), decode untouched.
+A heuristic gate on couplings 6/7 was measured (piano 24-bit +5,100
+bytes) and rejected -- only exact pruning ships. Video: exact_cost candidate ordering (boundary candidates visited in
+ascending larger-count order, turning the prune into a break with
+tie priority preserved) + cheaper mag-memo hash, in both exact_cost
+copies: harness single-thread encode CPU texture 0.978x, ball 0.974x
+v0.78, footage 1.004-1.013x in the harness but 1.000x CPU in the
+full CLI build (neutral/layout effect disclosed; pan/noise neutral,
+decode untouched).
 v0.78 adds container v42 for streams with audio
 (v1-v41 files still decode bit-exact): audio payload
 v16 at encode level 15, exact-chosen per frame against
@@ -1518,9 +1538,18 @@ ideas that were measured and rejected, is in [SPEC.md](SPEC.md).
 
 ZVX is developed in small, measured, incremental releases
 (v0.2, v0.3, …), each one benchmarked against FFV1 and lossless
-x264rgb before it ships. Current state: **v0.78** — smaller than
+x264rgb before it ships. Current state: **v0.79** — smaller than
 FFV1 on real footage (0.85×), still slower; closing the speed
-gap is the active work. (v0.78, container v42 with
+gap is the active work. (v0.79 is byte-identical speed
+recovery: audio level-15 encode 0.777-0.933x v0.78 stereo
+(exact gain-search sharing, AVX2 proxy scan, identical-side
+coupling skip; level 14 0.943-0.989x on most signals,
+electronic 1.014x / mono 1.011x disclosed as noise, decode
+untouched); video exact_cost candidate ordering + mag-memo
+hash, harness single-thread texture 0.978x / ball 0.974x,
+footage neutral in the full build (1.000x CPU; harness
+1.004-1.013x layout effect disclosed), sizes unchanged.
+v0.78, container v42 with
 audio, adds fine-gain weighted-coupling (mode 17)
 audio payload v16: piano 24-bit -0.624%, suite
 aggregate -0.053% vs v0.77 level 14, piano 24-bit

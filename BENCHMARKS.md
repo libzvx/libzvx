@@ -66,13 +66,22 @@ bit-exact (sha256 of the decoded raw matches the source).
 | FFV1 | 27.87 MiB | 35.23% | — | 2.08 s | 2.28 s |
 | x264rgb lossless | 44.76 MiB | 56.59% | 1.61x | 10.85 s | 8.47 s |
 
-(ZVX size unchanged in v0.59-v0.78 -- v0.59/v0.61/v0.63/
+(ZVX size unchanged in v0.59-v0.79 -- v0.59/v0.61/v0.63/
 v0.66/v0.68/v0.70/v0.71/v0.73/v0.75/v0.78 are audio
 container bumps (v33/v34/v35/v36/v37/v38/v39/v40/v41/
 v42) with video payloads unchanged (v0.78 video encode
 tile order is byte-identical LPT), v0.60/v0.62/v0.64/
-v0.65/v0.67/v0.69/v0.72/v0.74/v0.76/v0.77 byte-identical
-speed recovery (v0.78: audio mode 17 fine-gain weighted
+v0.65/v0.67/v0.69/v0.72/v0.74/v0.76/v0.77/v0.79 byte-identical
+speed recovery (v0.79: audio level-15 encode
+0.777-0.933x v0.78 stereo paired A/B (exact gain-search
+sharing + AVX2 proxy scan + identical-side coupling skip;
+level 14 0.943-0.989x most signals, electronic 1.014x /
+mono 1.011x noise disclosed, decode untouched); video
+exact_cost candidate ordering + mag-memo hash, harness
+single-thread texture 0.978x / ball 0.974x, footage
+neutral in full build (1.000x CPU; harness 1.004-1.013x
+layout disclosed); no new bench table times measured.
+v0.78: audio mode 17 fine-gain weighted
 coupling at level 15, piano 24-bit -0.624% / suite
 -0.053% vs level 14, encode 1.29-1.35x stereo
 disclosed; video encode LPT tile order, encode wall

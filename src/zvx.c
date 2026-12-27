@@ -1,4 +1,11 @@
-/* zvx.c - libzvx implementation (v0.78: container v42
+/* zvx.c - libzvx implementation (v0.79: speed recovery,
+ * bitstream unchanged, byte-identical to v0.78 -- audio
+ * level-15 encode 0.777-0.933x stereo (exact gain-search
+ * sharing + AVX2 proxy scan + identical-side coupling
+ * skip), video exact_cost candidate ordering + mag-memo
+ * hash (texture/ball encode ~0.97x harness, footage
+ * neutral in full build); containers v42/v32/v3.
+ * v0.78: container v42
  * for streams with audio, coded audio payload v16 /
  * entropy mode 17 (fine-gain weighted coupling: mode 15
  * with gain a/128 instead of a/32, inner modes

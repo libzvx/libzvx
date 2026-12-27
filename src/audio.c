@@ -6064,6 +6064,193 @@ static void gen_extra_candidates(const int32_t *x, size_t n,
     }
 }
 
+/* Weighted-coupling gain proxy scan (v0.79, encode speed
+ * only; the chosen gain is exactly the v0.78 one).
+ * proxy(a) = sum_{i=1}^{n-1} f(r_i) with
+ * r_i = doth[i] - (t_i - t_{i-1}),
+ * t_i = floor(a * base[i] / 2^gshift), doth the first
+ * difference of the other channel, and f(0) = 4,
+ * f(r) = 8 * bitlen(|r|) + (|r| >> max(bitlen-3, 0)).
+ * Writing a = a1 * 2^gshift + a0 with 0 <= a0 < 2^gshift
+ * gives t_i = a1 * base[i] + ((a0 * base[i]) >> gshift)
+ * (arithmetic shift), all in int32: |base| <= 2^23
+ * (16/24-bit samples), a0 <= 127, |a1| <= 2.
+ * The scan aborts once the partial sum plus the minimum
+ * possible remainder (4 per remaining term) proves the
+ * gain cannot replace the incumbent (best, besta) under
+ * the smallest-a tie rule; *lb_out then holds that
+ * proven lower bound on proxy(a). */
+static uint64_t wa_proxy_block_scalar(const int32_t *base,
+                                      const int32_t *doth,
+                                      size_t start, size_t end,
+                                      int a1, int a0, int gshift)
+{
+    uint64_t proxy = 0;
+    size_t i;
+    int32_t tprev = a1 * base[start - 1] +
+                    ((a0 * base[start - 1]) >> gshift);
+    for (i = start; i < end; i++) {
+        int32_t t = a1 * base[i] + ((a0 * base[i]) >> gshift);
+        int32_t r = doth[i] - (t - tprev);
+        uint32_t m = r > 0 ? (uint32_t)r : (uint32_t)(-r);
+        tprev = t;
+        if (m == 0) {
+            proxy += 4;
+        } else {
+            int bl = bitlen64(m);
+            proxy += (uint64_t)(8 * bl) +
+                     (m >> (bl > 3 ? bl - 3 : 0));
+        }
+    }
+    return proxy;
+}
+
+static uint64_t wa_proxy_scan_scalar(const int32_t *base,
+                                     const int32_t *doth,
+                                     size_t n, int a, int gshift,
+                                     uint64_t best, int besta,
+                                     int *aborted,
+                                     uint64_t *lb_out)
+{
+    int a1 = a >= 0 ? a >> gshift
+                    : -((-a + (1 << gshift) - 1) >> gshift);
+    int a0 = a - a1 * (1 << gshift);
+    uint64_t proxy = 0;
+    size_t i = 1;
+    *aborted = 0;
+    while (i < n) {
+        size_t end = i + 256 < n ? i + 256 : n;
+        proxy += wa_proxy_block_scalar(base, doth, i, end,
+                                       a1, a0, gshift);
+        i = end;
+        if (i < n && best != (uint64_t)-1) {
+            uint64_t floor_sum = proxy + 4 * (uint64_t)(n - i);
+            if (a > besta ? floor_sum >= best
+                          : floor_sum > best) {
+                *aborted = 1;
+                *lb_out = floor_sum;
+                return proxy;
+            }
+        }
+    }
+    return proxy;
+}
+
+#if AUDIO_HAVE_AVX2_RT
+/* AVX2 form of the scan above: identical integer terms.
+ * bitlen(m) for m >= 1 comes from the float exponent
+ * (bl = exponent - 126); conversion rounding can push
+ * m just below a power of two up to that power, which
+ * the pow2 comparison detects and corrects. m == 0
+ * blends in the term 4. */
+static __attribute__((target("avx2"))) uint64_t
+wa_proxy_scan_avx2(const int32_t *base, const int32_t *doth,
+                   size_t n, int a, int gshift, uint64_t best,
+                   int besta, int *aborted, uint64_t *lb_out)
+{
+    int a1 = a >= 0 ? a >> gshift
+                    : -((-a + (1 << gshift) - 1) >> gshift);
+    int a0 = a - a1 * (1 << gshift);
+    const __m256i va0 = _mm256_set1_epi32(a0);
+    const __m256i va1 = _mm256_set1_epi32(a1);
+    const __m256i vzero = _mm256_setzero_si256();
+    const __m256i vone = _mm256_set1_epi32(1);
+    const __m256i vthree = _mm256_set1_epi32(3);
+    const __m256i vfour = _mm256_set1_epi32(4);
+    uint64_t proxy = 0;
+    size_t i = 1;
+    *aborted = 0;
+    while (i < n) {
+        size_t end = i + 256 < n ? i + 256 : n;
+        __m256i sum = vzero;
+        size_t j = i;
+        for (; j + 8 <= end; j += 8) {
+            __m256i b = _mm256_loadu_si256(
+                (const __m256i *)(base + j));
+            __m256i bp = _mm256_loadu_si256(
+                (const __m256i *)(base + j - 1));
+            __m256i d = _mm256_loadu_si256(
+                (const __m256i *)(doth + j));
+            __m256i t = _mm256_add_epi32(
+                _mm256_mullo_epi32(va1, b),
+                gshift == 5
+                    ? _mm256_srai_epi32(
+                          _mm256_mullo_epi32(va0, b), 5)
+                    : _mm256_srai_epi32(
+                          _mm256_mullo_epi32(va0, b), 7));
+            __m256i tp = _mm256_add_epi32(
+                _mm256_mullo_epi32(va1, bp),
+                gshift == 5
+                    ? _mm256_srai_epi32(
+                          _mm256_mullo_epi32(va0, bp), 5)
+                    : _mm256_srai_epi32(
+                          _mm256_mullo_epi32(va0, bp), 7));
+            __m256i r = _mm256_sub_epi32(
+                d, _mm256_sub_epi32(t, tp));
+            __m256i m = _mm256_abs_epi32(r);
+            __m256i e = _mm256_and_si256(
+                _mm256_srli_epi32(
+                    _mm256_castps_si256(
+                        _mm256_cvtepi32_ps(m)),
+                    23),
+                _mm256_set1_epi32(255));
+            __m256i bl = _mm256_sub_epi32(
+                e, _mm256_set1_epi32(126));
+            __m256i pow2 = _mm256_sllv_epi32(
+                vone, _mm256_sub_epi32(bl, vone));
+            bl = _mm256_sub_epi32(
+                bl, _mm256_and_si256(
+                        _mm256_cmpgt_epi32(pow2, m), vone));
+            __m256i sh = _mm256_max_epi32(
+                _mm256_sub_epi32(bl, vthree), vzero);
+            __m256i term = _mm256_add_epi32(
+                _mm256_slli_epi32(bl, 3),
+                _mm256_srlv_epi32(m, sh));
+            term = _mm256_blendv_epi8(
+                term, vfour, _mm256_cmpeq_epi32(m, vzero));
+            sum = _mm256_add_epi32(sum, term);
+        }
+        {
+            int32_t lanes[8];
+            int k;
+            _mm256_storeu_si256((__m256i *)lanes, sum);
+            for (k = 0; k < 8; k++)
+                proxy += (uint32_t)lanes[k];
+        }
+        if (j < end)
+            proxy += wa_proxy_block_scalar(base, doth, j, end,
+                                           a1, a0, gshift);
+        i = end;
+        if (i < n && best != (uint64_t)-1) {
+            uint64_t floor_sum = proxy + 4 * (uint64_t)(n - i);
+            if (a > besta ? floor_sum >= best
+                          : floor_sum > best) {
+                *aborted = 1;
+                *lb_out = floor_sum;
+                return proxy;
+            }
+        }
+    }
+    return proxy;
+}
+#endif
+
+static uint64_t wa_proxy_scan(const int32_t *base,
+                              const int32_t *doth, size_t n,
+                              int a, int gshift, uint64_t best,
+                              int besta, int *aborted,
+                              uint64_t *lb_out)
+{
+#if AUDIO_HAVE_AVX2_RT
+    if (n >= 64 && audio_cpu_avx2_fma())
+        return wa_proxy_scan_avx2(base, doth, n, a, gshift,
+                                  best, besta, aborted,
+                                  lb_out);
+#endif
+    return wa_proxy_scan_scalar(base, doth, n, a, gshift,
+                                best, besta, aborted, lb_out);
+}
+
 size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                            const zvx_audio_info *ai, uint8_t *out,
                            size_t out_cap, int allow_level)
@@ -6071,6 +6258,11 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
     size_t frame_bytes, n, i;
     int ch_count, bps, coupling, best_coupling = 0, best_p = 0;
     int wa_form[4] = { 10000, 10000, 10000, 10000 };
+    /* Retained mode-15 side streams (forms 0/1), for the
+     * exact coupling 6/7 skip below; NULL/!valid disables
+     * it (allocation failure keeps the v0.78 path). */
+    int32_t *wa_side15 = NULL;
+    int wa_side15_valid[2] = { 0, 0 };
     int best_entropy = 0, max_coupling;
     int pmax;
     int32_t *chan = NULL;   /* channels * n samples */
@@ -6296,8 +6488,26 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
         int form;
         /* First-difference correlation, used only to
          * order the gain evaluations below (the result
-         * is independent of the order; see there). */
+         * is independent of the order; see there), and
+         * the channel first differences the proxy scans
+         * consume (work is unused until the coupling
+         * loop). */
         double s_ll = 0, s_rr = 0, s_lr = 0;
+        int32_t *diff_l = work, *diff_r = work + n;
+        /* Per-form proxy minimum and minimiser before the
+         * side-range gate, and for forms 0/1 the exact
+         * proxy (or proven lower bound, when the scan
+         * aborted) of every gain: form 2/3 gain 4k has
+         * the identical side stream and proxy as form
+         * 0/1 gain k, so those values seed and prune the
+         * fine search exactly (v0.79). */
+        uint64_t wa_best_proxy[4] = { 0, 0, 0, 0 };
+        int wa_raw[4] = { 0, 0, 0, 0 };
+        uint64_t gain_lb[2][128];
+        unsigned char gain_exact[2][128];
+        memset(gain_lb, 0, sizeof(gain_lb));
+        memset(gain_exact, 0, sizeof(gain_exact));
+        diff_l[0] = diff_r[0] = 0;
         for (i = 1; i < n; i++) {
             double dl = (double)chan[i] - (double)chan[i - 1];
             double dr = (double)chan[n + i] -
@@ -6305,6 +6515,8 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
             s_ll += dl * dl;
             s_rr += dr * dr;
             s_lr += dl * dr;
+            diff_l[i] = chan[i] - chan[i - 1];
+            diff_r[i] = chan[n + i] - chan[n + i - 1];
         }
         for (form = 0; form < (allow_level >= 15 ? 4 : 2);
              form++) {
@@ -6319,6 +6531,7 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
             int gamax = form >= 2 ? 256 : 64;
             const int32_t *base = chan + ((form & 1) ? 0 : n);
             const int32_t *oth = chan + ((form & 1) ? n : 0);
+            const int32_t *doth = (form & 1) ? diff_r : diff_l;
             /* Exact integer form of the proxy sum:
              * pitch_proxy(r) is a multiple of 1/8, and
              * 8 * pitch_proxy(r) is 4 for r == 0 and
@@ -6329,16 +6542,25 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
              * from the correlation estimate and expanding
              * outward, with the original tie rule (the
              * smallest a among minimisers wins) applied
-             * explicitly, and a gain's scan aborts once
-             * its partial sum plus the minimum possible
-             * remainder (4 per remaining term) proves it
-             * cannot replace the incumbent: final >=
-             * partial + 4 * remaining, so aborting at
-             * >= best (a > besta, needs strictly
-             * smaller) or > best (a < besta, a tie would
-             * replace) never changes the chosen gain. */
-            uint64_t best = (uint64_t)-1;
-            int besta = 32, d, aest;
+             * explicitly; wa_proxy_scan aborts a gain
+             * once its proven lower bound cannot replace
+             * the incumbent. Forms 2/3 start from the
+             * coarse optimum (gain 4 * wa_raw, proxy
+             * wa_best_proxy of the matching form 0/1):
+             * that gain is in the fine grid, so the seed
+             * is an evaluated incumbent and every abort
+             * and skip below is against a bound at least
+             * as tight as the unseeded search would
+             * reach. A fine gain that is a multiple of 4
+             * reuses the coarse exact proxy when known,
+             * and is skipped when the coarse lower bound
+             * already proves it cannot replace the
+             * incumbent (same tie rule). */
+            uint64_t best = form >= 2
+                                ? wa_best_proxy[form - 2]
+                                : (uint64_t)-1;
+            int besta = form >= 2 ? 4 * wa_raw[form - 2] : 32;
+            int d, aest;
             double den = (form & 1) ? s_ll : s_rr;
             double est = den > 0 ? (double)(1 << gshift) * s_lr / den : 0;
             aest = est >= 0 ? (int)(est + 0.5)
@@ -6354,39 +6576,34 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                     cand_a[ncand_a++] = aest - d;
                 for (ai2 = 0; ai2 < ncand_a; ai2++) {
                     int a = cand_a[ai2];
-                    uint64_t proxy = 0;
-                    int64_t prev;
+                    uint64_t proxy, lb = 0;
                     int aborted = 0;
                     if (a < -gamax || a > gamax - 1)
                         continue;
-                    prev = (int64_t)oth[0] -
-                        floor_shift((int64_t)a * base[0], gshift);
-                    for (i = 1; i < n; i++) {
-                        int64_t side = (int64_t)oth[i] -
-                            floor_shift((int64_t)a * base[i],
-                                        gshift);
-                        int64_t r = side - prev;
-                        uint64_t m = r > 0 ? (uint64_t)r
-                                           : (uint64_t)(-r);
-                        prev = side;
-                        if (m == 0) {
-                            proxy += 4;
-                        } else {
-                            int bl = bitlen64(m);
-                            proxy += (uint64_t)(8 * bl) +
-                                (m >> (bl > 3 ? bl - 3 : 0));
-                        }
-                        if ((i & 255) == 0 &&
-                            best != (uint64_t)-1) {
-                            uint64_t floor_sum = proxy +
-                                4 * (uint64_t)(n - 1 - i);
-                            if (a > besta
-                                    ? floor_sum >= best
-                                    : floor_sum > best) {
-                                aborted = 1;
-                                break;
+                    if (form >= 2 && (a & 3) == 0) {
+                        int k = a / 4 + 64;
+                        if (gain_exact[form - 2][k]) {
+                            proxy = gain_lb[form - 2][k];
+                            if (proxy < best ||
+                                (proxy == best && a < besta)) {
+                                best = proxy;
+                                besta = a;
                             }
+                            continue;
                         }
+                        lb = gain_lb[form - 2][k];
+                        if (lb > best ||
+                            (lb == best && a > besta))
+                            continue;
+                    }
+                    proxy = wa_proxy_scan(base, doth, n, a,
+                                          gshift, best, besta,
+                                          &aborted, &lb);
+                    if (form < 2) {
+                        gain_lb[form][a + 64] =
+                            aborted ? lb : proxy;
+                        gain_exact[form][a + 64] =
+                            (unsigned char)!aborted;
                     }
                     if (!aborted &&
                         (proxy < best ||
@@ -6396,6 +6613,8 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                     }
                 }
             }
+            wa_best_proxy[form] = best;
+            wa_raw[form] = besta;
             /* Side-range gate: the side is coded at
              * depth+1, range [-(1<<bps), (1<<bps)-1], but
              * for |a| > 32 an opposite-extreme outlier can
@@ -6425,6 +6644,9 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
             }
             wa_form[form] = besta;
         }
+        if (allow_level >= 15)
+            wa_side15 = (int32_t *)malloc(
+                2 * n * sizeof(int32_t));
     }
     max_coupling = ch_count == 2
                        ? (allow_level >= 15 &&
@@ -6444,6 +6666,33 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
         if (coupling >= 4 &&
             wa_form[coupling - 4] > (coupling >= 6 ? 255 : 64))
             continue;
+        /* Exact skip (v0.79): when the fine-gain side
+         * stream is identical to the mode-15 side stream
+         * of the same form (always when the fine gain is
+         * 4x the coarse gain; also when the base channel
+         * is small enough that the floors agree), every
+         * inner-mode payload of coupling 6/7 is the
+         * corresponding coupling 4/5 payload plus the
+         * 2 extra header bytes (form + i16 gain against
+         * i8 gain), with the same base and side
+         * substreams. Coupling 4/5 was trialled earlier
+         * under a trial_cap and adapt_total at least as
+         * large as the current ones (best_total is fixed
+         * after coupling 3 and adapt_total only shrinks),
+         * so each such payload either already set
+         * adapt_total at most its coupling-4/5 length,
+         * or failed to beat the then-current bound; the
+         * 2-bytes-longer coupling-6/7 payload therefore
+         * cannot strictly beat the current adapt_total
+         * or trial_cap, and skipping it leaves the
+         * emitted payload byte-identical. Caches the
+         * skipped trials would have populated hold exact
+         * per-stream values and are regenerated
+         * identically if a later coupling needs them. */
+        if (coupling >= 6 && wa_side15_valid[coupling - 6] &&
+            wa_form[coupling - 4] ==
+                4 * wa_form[coupling - 6])
+            continue;
         int p, c, combo;
         size_t coupling_best = 0;
         if (ch_count == 2) {
@@ -6451,6 +6700,19 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                            coupling >= 4
                                ? wa_form[coupling - 4]
                                : 32);
+            if ((coupling == 4 || coupling == 5) &&
+                wa_side15 != NULL) {
+                memcpy(wa_side15 + (size_t)(coupling - 4) * n,
+                       work + n, n * sizeof(int32_t));
+                wa_side15_valid[coupling - 4] = 1;
+            } else if (coupling >= 6 &&
+                       wa_side15_valid[coupling - 6] &&
+                       memcmp(work + n,
+                              wa_side15 +
+                                  (size_t)(coupling - 6) * n,
+                              n * sizeof(int32_t)) == 0) {
+                continue;
+            }
         } else {
             memcpy(work, chan,
                    (size_t)ch_count * n * sizeof(int32_t));
@@ -9489,6 +9751,7 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
     if (adapt_total != 0 && adapt_total < best_total) {
         memcpy(out, adapt_best, adapt_total);
         free(chan);
+        free(wa_side15);
         free(work);
         free(costs);
         free(best_choices);
@@ -9537,6 +9800,7 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
         }
     }
     free(chan);
+    free(wa_side15);
     free(work);
     free(costs);
     free(best_choices);
@@ -9557,6 +9821,7 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
     return pos;
 fail:
     free(chan);
+    free(wa_side15);
     free(work);
     free(costs);
     free(best_choices);
