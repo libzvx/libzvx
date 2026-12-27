@@ -14747,6 +14747,20 @@ static void parallel_jobs(void *jobs, size_t job_size, size_t njobs,
 static void parallel_jobs_tiles(tile_enc_job *jobs, size_t njobs,
                                 void (*fn)(void *));
 
+/* v0.80: adaptive-skip redo job. When a skip speculation
+ * is not proved, the skipped tiles are redone unskipped;
+ * that redo used to run serially on the calling thread
+ * even at the default thread count. Tile jobs are
+ * independent and merged in raster order, so running the
+ * redo through parallel_jobs_tiles (only tiles that
+ * actually skipped do work) cannot change output bytes. */
+static void __attribute__((unused)) tile_phase_b_redo(void *arg)
+{
+    tile_enc_job *job = (tile_enc_job *)arg;
+    if (job->sign_skipped || job->flag_skipped)
+        tile_phase_b(job);
+}
+
 static uint32_t cost_bits[4097];
 static uint8_t ctxmap234[ZVX_NCTX234];
 
@@ -16197,7 +16211,31 @@ static uint16_t *build_cost_order(const uint32_t *counts,
  * invalidate the bound) and every coded tile skipped.
  * Length prefixes contribute at least 1 byte per tile,
  * and at least uvarint_bytes(ceil(LB/ntiles)) for the
- * largest tile. */
+ * largest tile.
+ *
+ * v0.80 tightening (encode speed, byte-identical): the
+ * 96/65536-bits-per-symbol eps charge above is the
+ * dominant slack (~506 B on 720p footage, where the
+ * adaptive flag margin is only ~260-600 B, so the flag
+ * skip almost never proved and the flag rANS stream was
+ * encoded in the fused pass and then discarded). Split
+ * the two eps terms by renorm count k. A k = 0 step has
+ * x_r = x exactly (second eps term zero) and
+ * f/x_r <= f/2^23, so its first eps term is at most
+ * -log2(1 - f/2^23) <= f * 0.01128/65536 bits; summed
+ * over the frame that is (3/256) * sum_i f_i in
+ * 1/65536-bit units, and sum_i f_i is known exactly
+ * from the pooled counts and frequencies already
+ * walked here. A k >= 1 step keeps the full
+ * 2*eps < 0.00141 bits, but there are at most B such
+ * steps in total (each emits at least one of the B
+ * renorm bytes), so that charge moves to the
+ * denominator: B >= (CE - potentials - eps_f) / 8.002.
+ * The result is ~295 B tighter on footage (the bound
+ * then proves on nearly every frame, so the flag skip
+ * arms and stays armed); the code takes the maximum of
+ * the old and new forms, both proven, so the bound
+ * never loosens on any input. */
 /* si: 0 = flag (events = symbols), 2 = sign (events =
  * nonzeros); the proof above is stream-generic. */
 static size_t ad_rans_lb(int si,
@@ -16209,7 +16247,7 @@ static size_t ad_rans_lb(int si,
                          size_t ntiles_coded,
                          uint64_t events_total)
 {
-    uint64_t ce_q = 0, lb;
+    uint64_t ce_q = 0, sum_f = 0, lb;
     int dom, c;
     if (ntiles_coded == 0)
         return 0;
@@ -16237,12 +16275,14 @@ static size_t ad_rans_lb(int si,
                 if (frow[c * 2] == 0)
                     return 0;
                 ce_q += (uint64_t)c0 * cost_bits[frow[c * 2]];
+                sum_f += (uint64_t)c0 * frow[c * 2];
             }
             if (c1 != 0) {
                 if (frow[c * 2 + 1] == 0)
                     return 0;
                 ce_q += (uint64_t)c1 *
                         cost_bits[frow[c * 2 + 1]];
+                sum_f += (uint64_t)c1 * frow[c * 2 + 1];
             }
         }
     }
@@ -16255,6 +16295,25 @@ static size_t ad_rans_lb(int si,
             return 0;
         streams = (uint64_t)ntiles_coded * 12u +
                   (ce_q - sub) / (8u * 65536u);
+        /* v0.80 form (see the proof note): eps charge
+         * (3/256) * sum_f + events/2 (cost_bits rounding)
+         * + 33 bits/tile potentials, all in 1/65536-bit
+         * units, renorm bytes B >= (ce_q - sub2) /
+         * (8.002 * 65536), streams = 16/tile + B. */
+        {
+            uint64_t sub2 = ((sum_f * 3u + 255u) >> 8) +
+                            (events_total + 1u) / 2u +
+                            (uint64_t)ntiles_coded * 33u *
+                                65536u;
+            if (ce_q > sub2) {
+                uint64_t streams2 =
+                    (uint64_t)ntiles_coded * 16u +
+                    (ce_q - sub2) * 1000u /
+                        (8002u * 65536u);
+                if (streams2 > streams)
+                    streams = streams2;
+            }
+        }
         if (streams < (uint64_t)ntiles_coded * 16u)
             streams = (uint64_t)ntiles_coded * 16u;
         /* Length prefixes: >= 1 byte per tile, and the
@@ -19552,6 +19611,12 @@ size_t zvx_codec23_encode_frame_hint(const uint8_t *rgb,
         int flag_bound_proved = 0;
         int sign_redid = 0;
         int flag_redid = 0;
+        /* v0.80: bound miss amount (ad - lb) when a skip
+         * speculation was not proved; a near miss retries
+         * after a couple of frames instead of backing off
+         * for 32 (footage missed by 6 bytes once and lost
+         * the skip for the rest of the clip). */
+        size_t sign_miss = 0, flag_miss = 0;
         {
             /* v0.57/v0.59: tiles that skipped an rANS stream
              * hold a placeholder instead of that stream, so
@@ -19677,6 +19742,12 @@ size_t zvx_codec23_encode_frame_hint(const uint8_t *rgb,
                                 lb_total += (set_bits + 7) / 8;
                             }
                             *proved[k] = ad2 < lb_total;
+                            if (!*proved[k])
+                                *(k == 0 ? &flag_miss
+                                         : &sign_miss) =
+                                    ad2 > lb_total
+                                        ? ad2 - lb_total
+                                        : 0;
                         }
                     }
                     if (getenv(k == 0 ? "ZVX_FLAG_AD_LOG"
@@ -19703,10 +19774,13 @@ size_t zvx_codec23_encode_frame_hint(const uint8_t *rgb,
                                 jobs[t].sign_skip = 0;
                             if (!flag_bound_proved)
                                 jobs[t].flag_skip = 0;
-                            tile_phase_b(&jobs[t]);
-                            if (jobs[t].failed)
-                                goto done;
                         }
+                    /* v0.80: parallel redo (was serial). */
+                    parallel_jobs_tiles(jobs, ntiles,
+                                        tile_phase_b_redo);
+                    for (t = 0; t < ntiles; t++)
+                        if (jobs[t].failed)
+                            goto done;
                 }
             }
         }
@@ -19886,7 +19960,8 @@ size_t zvx_codec23_encode_frame_hint(const uint8_t *rgb,
                 else if (sign_bound_proved)
                     state->sign_ad_hint = 1;
                 else if (sign_redid)
-                    state->sign_ad_hint = 34;
+                    state->sign_ad_hint =
+                        sign_miss <= 64 + ntiles * 8 ? 4 : 34;
                 else if (state->sign_ad_hint > 2)
                     state->sign_ad_hint--;
                 else
@@ -19895,25 +19970,31 @@ size_t zvx_codec23_encode_frame_hint(const uint8_t *rgb,
             if (state != NULL && !force_flag) {
                 /* v0.59: same machine for the flag skip,
                  * except arming is margin-gated: the flag
-                 * bound's slack is ~96/65536 bits per symbol
-                 * plus per-tile constants (~720 B on 720p
-                 * footage, where the adaptive flag margin is
-                 * only ~260-500 B and the bound cannot
-                 * prove, so speculating would just pay a
-                 * redo). Arm only when the last win margin
-                 * exceeds the slack estimate. */
+                 * bound's slack was ~96/65536 bits per
+                 * symbol plus per-tile constants (~720 B on
+                 * 720p footage, where the adaptive flag
+                 * margin is only ~260-600 B and the bound
+                 * could not prove, so speculating would
+                 * just pay a redo). v0.80 tightened the
+                 * bound (eps charge (3/256)*sum f_i, at
+                 * most 48/65536 bits per symbol since
+                 * f <= 4096), so the slack estimate halves
+                 * and the skip arms on footage-class
+                 * margins. Arm only when the last win
+                 * margin exceeds the slack estimate. */
                 if (!flag_adaptive)
                     state->flag_ad_hint = 0;
                 else if (flag_bound_proved)
                     state->flag_ad_hint = 1;
                 else if (flag_redid)
-                    state->flag_ad_hint = 34;
+                    state->flag_ad_hint =
+                        flag_miss <= 64 + ntiles * 8 ? 4 : 34;
                 else if (state->flag_ad_hint > 2)
                     state->flag_ad_hint--;
                 else if (flag_rans_total > flag_ad_total &&
                          flag_rans_total - flag_ad_total >
                              (size_t)((uint64_t)w * h * 3 *
-                                          96u /
+                                          48u /
                                           (65536u * 8u)) +
                                  ntiles * 8 + 64)
                     state->flag_ad_hint = 1;

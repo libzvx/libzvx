@@ -11,7 +11,7 @@ decodes faster.
 
 | | |
 |---|---|
-| **Version** | v0.79 (container v42 with audio; v32/v3 video-only) |
+| **Version** | v0.80 (container v42 with audio; v32/v3 video-only) |
 | **Extension / magic** | `.zvx` / `ZVX1` |
 | **Implementation** | C11, no dependencies |
 | **License** | MIT |
@@ -255,6 +255,34 @@ ERR_BUFFER. Intra residuals are now wrapped modulo the
 alphabet size and unwrapped on decode (a no-op for every
 previously valid pixel, so bench output is unchanged);
 a correlated-noise regression test covers it.
+v0.80 is speed recovery only, bitstream unchanged, every output
+byte-identical to v0.79 (containers stay v42 with audio, v32/v3
+video-only; bench sizes unchanged, footage 24,831,859 bytes, 29.94%
+of raw, 0.85x FFV1). Audio: plain-adaptive proven-interval caching
+(the segmented-adaptive path has cached its proven length interval
+since v0.69; the plain adaptive path now stores and reuses it too,
+so a repeated stream/candidate/mode in a later coupling enters
+interval-first selection instead of re-running the whole
+ideal-length costing pass; exact, no heuristic skipping):
+level-15 encode paired-median live-room 0.965x, music 0.971x,
+electronic 0.978x, rock 0.984x v0.79; ambient 1.003x, piano
+24-bit 1.018x and mono speech 1.009x disclosed as neutral within
+A/A noise (the mechanism predicts ~zero there); level 14 music
+0.953x, electronic 0.989x, rock 0.991x, ambient 1.000x; decode
+untouched. Raising the adaptive-cache size was measured and
+rejected (linear-scan lookup eats the extra hits). Video:
+tightened provable rANS lower bound for the adaptive flag/sign
+streams (the per-symbol slack charge split by renorm count, the
+code taking the max of the old and new proven bounds, ~295 bytes
+tighter on footage) + halved flag-hint gate slack + near-miss
+short backoff + parallel redo of unproved-skip tiles, so the
+adaptive flag skip -- which wins the exact choice on nearly
+every footage frame but previously could not be proven -- now
+proves on 22 of 23 speculated footage frames (1 near-miss redo,
+missed by 6 bytes, then re-armed): footage encode single-thread
+wall 0.951x / CPU 0.956x v0.79, default threads wall 0.993x /
+CPU 0.983x; pan/ball/texture/noise encode neutral within noise,
+decode untouched.
 v0.79 is speed recovery only, bitstream unchanged, every output
 byte-identical to v0.78 (containers stay v42 with audio, v32/v3
 video-only; bench sizes unchanged, footage 24,831,859 bytes, 29.94%
@@ -1538,9 +1566,16 @@ ideas that were measured and rejected, is in [SPEC.md](SPEC.md).
 
 ZVX is developed in small, measured, incremental releases
 (v0.2, v0.3, …), each one benchmarked against FFV1 and lossless
-x264rgb before it ships. Current state: **v0.79** — smaller than
+x264rgb before it ships. Current state: **v0.80** — smaller than
 FFV1 on real footage (0.85×), still slower; closing the speed
-gap is the active work. (v0.79 is byte-identical speed
+gap is the active work. (v0.80 is byte-identical speed
+recovery: audio plain-adaptive interval caching, level-15 encode
+0.965-0.984x v0.79 on live-room/music/electronic/rock (ambient
+1.003x / piano 24-bit 1.018x / mono 1.009x neutral disclosed,
+decode untouched); video tightened provable flag-skip bound +
+parallel redo, footage encode single-thread wall 0.951x / CPU
+0.956x, default CPU 0.983x, other clips neutral, sizes unchanged.
+v0.79 is byte-identical speed
 recovery: audio level-15 encode 0.777-0.933x v0.78 stereo
 (exact gain-search sharing, AVX2 proxy scan, identical-side
 coupling skip; level 14 0.943-0.989x on most signals,

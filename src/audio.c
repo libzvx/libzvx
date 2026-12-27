@@ -7565,6 +7565,49 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                             if (cce[ci] != NULL &&
                                 w_max_bound <= cce[ci]->lb)
                                 continue;
+                            if (cce[ci] != NULL &&
+                                cce[ci]->clo != 0) {
+                                /* Interval proven for this
+                                 * stream/candidate/mode in an
+                                 * earlier coupling (v0.80,
+                                 * encode speed only): the
+                                 * interval is a deterministic
+                                 * function of the stream, its
+                                 * depth/waste, the candidate
+                                 * and the context mode -- all
+                                 * fixed by (data_id,
+                                 * acache_mode, candidate), the
+                                 * same key the exact/lb cache
+                                 * uses, and the prefix byte is
+                                 * fixed by acache_mode -- so
+                                 * re-costing would reproduce it
+                                 * exactly. Selection below is
+                                 * the interval-first selection
+                                 * the re-costed candidate would
+                                 * have entered; a candidate the
+                                 * old path would have aborted
+                                 * on the gbest limit provably
+                                 * cannot win (its lo exceeds
+                                 * that limit) and the encode
+                                 * loop's exact check excludes
+                                 * it the same way. Residual
+                                 * caches are left unset, so a
+                                 * picked candidate re-derives
+                                 * its residuals in the trial
+                                 * encode, byte-identically. */
+                                clo[ci] = cce[ci]->clo;
+                                chi[ci] = cce[ci]->chi;
+                                cdelta_lo[ci] =
+                                    cce[ci]->cdelta_lo;
+                                cdelta_hi[ci] =
+                                    cce[ci]->cdelta_hi;
+                                clo_known[ci] = 1;
+                                cstate[ci] =
+                                    clo[ci] <= w_max_bound
+                                        ? 1
+                                        : 0;
+                                goto have_interval;
+                            }
                         }
                         /* Residual caches, as in the encode
                          * loop below. */
@@ -7657,6 +7700,23 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                         }
                         clo_known[ci] = 1;
                         cstate[ci] = 1;
+                        if (acache != NULL && data_id >= 0) {
+                            adapt_cache_entry *ce =
+                                cce[ci] != NULL
+                                    ? cce[ci]
+                                    : adapt_cache_entry_for(
+                                          acache, &nacache,
+                                          data_id, acache_mode,
+                                          cand[ci]);
+                            if (ce != NULL && ce->clo == 0) {
+                                ce->clo = clo[ci];
+                                ce->chi = chi[ci];
+                                ce->cdelta_lo =
+                                    cdelta_lo[ci];
+                                ce->cdelta_hi =
+                                    cdelta_hi[ci];
+                            }
+                        }
                     have_interval:
                         if (tpos + clo[ci] +
                                 (size_t)cdelta_lo[ci] >

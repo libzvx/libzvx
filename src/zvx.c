@@ -1,4 +1,12 @@
-/* zvx.c - libzvx implementation (v0.79: speed recovery,
+/* zvx.c - libzvx implementation (v0.80: speed recovery,
+ * bitstream unchanged, byte-identical to v0.79 -- audio
+ * plain-adaptive interval caching (level-15 encode
+ * 0.965-0.984x on several stereo signals, neutral
+ * piano/ambient/mono disclosed), video tightened provable
+ * flag-skip bound + parallel redo (footage encode
+ * single-thread wall 0.951x / CPU 0.956x, other clips
+ * neutral); containers v42/v32/v3.
+ * v0.79: speed recovery,
  * bitstream unchanged, byte-identical to v0.78 -- audio
  * level-15 encode 0.777-0.933x stereo (exact gain-search
  * sharing + AVX2 proxy scan + identical-side coupling

@@ -11,7 +11,7 @@ extern "C" {
 #endif
 
 #define ZVX_VERSION_MAJOR 0
-#define ZVX_VERSION_MINOR 79
+#define ZVX_VERSION_MINOR 80
 #define ZVX_VERSION_PATCH 0
 
 /* Magic bytes at the start of every .zvx file: "ZVX1" */
@@ -90,10 +90,32 @@ typedef struct {
 typedef struct zvx_encoder zvx_encoder;
 typedef struct zvx_decoder zvx_decoder;
 
-/* Library version as "0.79.0". */
+/* Library version as "0.80.0". */
 const char *zvx_version_string(void);
 
-/* --- Encoder (v0.79: speed recovery only, bitstream
+/* --- Encoder (v0.80: speed recovery only, bitstream
+ * unchanged, every output byte-identical to v0.79 (containers
+ * stay v42 with audio, v32/v3 video-only; bench sizes unchanged,
+ * footage 24,831,859 bytes, 29.94% of raw, 0.85x FFV1). Audio:
+ * plain-adaptive proven-interval caching (the segmented path
+ * has cached its interval since v0.69; the plain path now does
+ * too, so repeated stream/candidate/mode trials in later
+ * couplings reuse it instead of re-costing): level-15 encode
+ * paired-median live-room 0.965x, music 0.971x, electronic
+ * 0.978x, rock 0.984x v0.79, ambient 1.003x / piano 24-bit
+ * 1.018x / mono speech 1.009x neutral within A/A noise
+ * disclosed; level 14 music 0.953x, electronic 0.989x, rock
+ * 0.991x, ambient 1.000x; decode untouched. Video: tightened
+ * provable rANS lower bound for the adaptive flag/sign streams
+ * (per-symbol slack split by renorm count, max of old/new
+ * proven bounds) + halved flag-hint gate slack + near-miss
+ * short backoff + parallel redo, so the flag skip now proves
+ * on 22 of 23 speculated footage frames instead of rarely
+ * arming: footage encode single-thread wall 0.951x / CPU
+ * 0.956x v0.79, default threads wall 0.993x / CPU 0.983x;
+ * pan/ball/texture/noise encode neutral within noise, decode
+ * untouched.
+ * v0.79: speed recovery only, bitstream
  * unchanged, every output byte-identical to v0.78 (containers
  * stay v42 with audio, v32/v3 video-only; bench sizes unchanged,
  * footage 24,831,859 bytes, 29.94% of raw, 0.85x FFV1). Audio:
@@ -495,7 +517,7 @@ void zvx_decoder_destroy(zvx_decoder *dec);
  * 34 (v0.61/v0.62 with audio; same video dispatch),
  * 33 (v0.59/v0.60 with audio; same video dispatch),
  * 32 (v0.58 8-bit RGB and video-only 8-bit RGB
- * v0.59-v0.79, v25 payload codec),
+ * v0.59-v0.80, v25 payload codec),
  * 31 (v0.56/v0.57 with audio; v24 payload codec for
  * 8-bit RGB, v3 payload codec for HDR/alpha),
  * 30 (v0.55 8-bit RGB, v24 payload codec),
