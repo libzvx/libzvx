@@ -11,28 +11,29 @@ extern "C" {
 #endif
 
 #define ZVX_VERSION_MAJOR 0
-#define ZVX_VERSION_MINOR 83
+#define ZVX_VERSION_MINOR 84
 #define ZVX_VERSION_PATCH 0
 
 /* Magic bytes at the start of every .zvx file: "ZVX1" */
 #define ZVX_MAGIC "ZVX1"
 #define ZVX_MAGIC_LEN 4
 
-/* Newest container version (v42). v42 is the packed v24
+/* Newest container version (v43). v43 is the packed v24
  * framing (header/descriptors, frame headers, index/footer,
  * SPEC.md section 3) written only for streams with audio,
  * for every video type: the v25 payload codec for 8-bit RGB
  * (as v32) or the v3 payload codec for HDR/alpha (as v31),
- * plus coded audio payload v16 (entropy mode 17,
- * fine-gain weighted coupling: mode 15 with gain a/128
- * instead of a/32, a in [-256,255], inner modes
- * 4/5/8/11/12/13/14/16), exact-chosen per frame against
- * payload v15/v14/v13/v12/v11/v10/v9/v8/v7/v6/v5/v4/v3/
- * v2/v1 and PCM, so no audio frame regresses vs v41.
+ * plus coded audio payload v17 (entropy mode 18,
+ * FIR weighted coupling: mode 17's single gain extended
+ * to a 3-tap cross-channel FIR (c, a, b)/128, gains in
+ * [-512,511], inner modes 4/5/8/11/12/13/14/16),
+ * exact-chosen per frame against
+ * payload v16/v15/v14/v13/v12/v11/v10/v9/v8/v7/v6/v5/v4/v3/
+ * v2/v1 and PCM, so no audio frame regresses vs v42.
  * Video-only streams stay v32 (8-bit RGB) / v3 (HDR/alpha),
- * byte-identical to v0.58. Older containers (v1-v41)
+ * byte-identical to v0.58. Older containers (v1-v42)
  * still decode bit-exact. */
-#define ZVX_CONTAINER_VERSION 42
+#define ZVX_CONTAINER_VERSION 43
 
 /* Error codes (0 = ok, negative = error). */
 #define ZVX_OK 0
@@ -90,10 +91,26 @@ typedef struct {
 typedef struct zvx_encoder zvx_encoder;
 typedef struct zvx_decoder zvx_decoder;
 
-/* Library version as "0.83.0". */
+/* Library version as "0.84.0". */
 const char *zvx_version_string(void);
 
-/* --- Encoder (v0.83: speed recovery only, bitstream
+/* --- Encoder (v0.84: container v43 for streams with
+ * audio -- coded audio payload v17 (entropy mode 18,
+ * FIR weighted coupling) exact-chosen at encode
+ * level 16, so no audio frame regresses vs v0.83 and
+ * levels 0-15 are byte-identical to v0.83; suite
+ * -1,981 bytes (-0.035%) vs level 15, piano 24-bit
+ * -1,624 bytes (-0.185%, ~0.941x FLAC-12 derived),
+ * live-room -231, electronic -115, music -11 bytes,
+ * rest unchanged; level-16 encode 1.32-1.48x level 15
+ * stereo disclosed (1.01x mono), decode ~unchanged.
+ * Video unchanged: flag-adaptive packed-count
+ * repacking and fused-encode prefetch gating were
+ * measured byte-identical but neutral-to-slower on
+ * footage (CPU 1.001-1.022x paired) and rejected;
+ * bench sizes unchanged, footage 24,831,859 bytes,
+ * 29.94% of raw, 0.85x FFV1.
+ * v0.83: speed recovery only, bitstream
  * unchanged, every output byte-identical to v0.82 (containers
  * stay v42 with audio, v32/v3 video-only; bench sizes unchanged,
  * footage 24,831,859 bytes, 29.94% of raw, 0.85x FFV1). Audio: plain-coupling pitch-cache lookup in the interval-first pitch path (plain mode 12/13 re-costings in later couplings now hit the already-populated pitch cache instead of re-running trial costing; the establish-from-lag-cache guard preserves candidate-0 lag semantics exactly), gbest-limit exclusion for plain/segmented/pitch interval hits whose proven lower bound already exceeds the tightened limit, and partial-lo refinement of the cached interval on pitch/segmented encode abort; exact, no heuristic skipping. Level-15 encode paired-median ambient 0.972x, music 0.986x, live-room 0.987x, rock 0.989x, piano 24-bit 0.991x v0.82; electronic 1.000x and mono speech 1.018x disclosed; level 14 piano 24-bit 0.956x, electronic 0.965x, ambient 0.968x, rock 0.979x, live-room 0.997x, music 1.012x disclosed; decode untouched. Encode-abort partial-lo capture was scouted and rejected as nearly empty (0-3 aborts per 2 frames at level 15, ~99% through the loop). Video unchanged: packed encode neighbour-feature rows were measured byte-identical but net slower on footage encode (CPU 1.017x single-thread, 1.034x default; tile_residuals is ALU-bound, unpack cost exceeds the saved memory ops) and rejected.
@@ -509,7 +526,7 @@ size_t zvx_encode_frame_max_size(const zvx_video_info *video);
  * mode-shift intra bias); HDR or
  * alpha still use the v3 codec. (The coded frame payload
  * does not depend on the container version; the container
- * only frames it -- v42 with audio, v32/v3 video-only.) */
+ * only frames it -- v43 with audio, v32/v3 video-only.) */
 int zvx_encode_frame(zvx_encoder *enc, const zvx_frame *frame,
                      uint8_t *out, size_t out_cap, size_t *out_len);
 /* Encode one frame as a keyframe (intra-only, no reference). */
@@ -519,11 +536,13 @@ int zvx_encode_keyframe(zvx_encoder *enc, const zvx_frame *frame,
 /* --- Decoder --- */
 zvx_decoder *zvx_decoder_create(void);
 void zvx_decoder_destroy(zvx_decoder *dec);
-/* Container version of the files this decoder reads: 42
+/* Container version of the files this decoder reads: 43
  * (current with audio; v25 payload codec for 8-bit RGB,
  * v3 payload codec for HDR/alpha -- set the stream's video
- * info with zvx_decoder_set_video_info so HDR/alpha v42
+ * info with zvx_decoder_set_video_info so HDR/alpha v43
  * payloads dispatch to the v3 codec, or set version 3),
+ * 42 (v0.78-v0.83 with audio; same video dispatch),
+ * 41 (v0.75-v0.77 with audio; same video dispatch),
  * 40 (v0.73/v0.74 with audio; same video dispatch),
  * 39 (v0.71/v0.72 with audio; same video dispatch),
  * 38 (v0.70 with audio; same video dispatch),
@@ -533,7 +552,7 @@ void zvx_decoder_destroy(zvx_decoder *dec);
  * 34 (v0.61/v0.62 with audio; same video dispatch),
  * 33 (v0.59/v0.60 with audio; same video dispatch),
  * 32 (v0.58 8-bit RGB and video-only 8-bit RGB
- * v0.59-v0.83, v25 payload codec),
+ * v0.59-v0.84, v25 payload codec),
  * 31 (v0.56/v0.57 with audio; v24 payload codec for
  * 8-bit RGB, v3 payload codec for HDR/alpha),
  * 30 (v0.55 8-bit RGB, v24 payload codec),
@@ -566,11 +585,11 @@ void zvx_decoder_destroy(zvx_decoder *dec);
  * info is set). */
 void zvx_decoder_set_container_version(zvx_decoder *dec, int version);
 /* Stream descriptors for payload dispatch: containers
- * v26-v42 carry the v25/v24/v23 payload codec for 8-bit
+ * v26-v43 carry the v25/v24/v23 payload codec for 8-bit
  * RGB and the v3 payload codec for HDR/alpha, which the
  * frame payload alone does not distinguish. Call this with
  * the video info from zvx_read_header_ex (zvxdec does);
- * without it, v33-v42 dispatch as 8-bit RGB except that an
+ * without it, v33-v43 dispatch as 8-bit RGB except that an
  * alpha
  * plane pointer selects the v3 codec. */
 void zvx_decoder_set_video_info(zvx_decoder *dec,
@@ -592,8 +611,8 @@ int zvx_check_magic(const uint8_t *data, size_t len);
  * for HDR or alpha. */
 int zvx_container_version_for(const zvx_video_info *video);
 /* Container version for a stream with this audio (NULL for
- * none): 42 whenever audio is present, for every video
- * type (coded audio payload v15; v25 video payload for
+ * none): 43 whenever audio is present, for every video
+ * type (coded audio payload v17; v25 video payload for
  * 8-bit RGB, v3 video payload for HDR/alpha); video-only
  * 32 for 8-bit RGB, 3 for HDR/alpha. Pair with
  * zvx_write_header / zvx_write_header_ex and a container
@@ -605,11 +624,11 @@ int zvx_write_header(FILE *f, const zvx_video_info *video,
                      const zvx_audio_info *audio);
 /* Like zvx_write_header, with an explicit container version:
  * either zvx_container_version_for_stream(video, audio)
- * (42 with audio, 32/3 video-only; the zvx_write_header
+ * (43 with audio, 32/3 video-only; the zvx_write_header
  * behaviour), or 25, 26, 27, 28, 29, 30, 31, 32, 33, 34,
- * 35, 36, 37, 38, 39, 40, 41 or 42 for compatibility writing (25,
+ * 35, 36, 37, 38, 39, 40, 41, 42 or 43 for compatibility writing (25,
  * 30 and 32 are 8-bit RGB without alpha only; 31, 33, 34,
- * 35, 36, 37, 38, 39, 40, 41 and 42 carry
+ * 35, 36, 37, 38, 39, 40, 41, 42 and 43 carry
  * every video
  * type).
  * Old-version
@@ -636,12 +655,12 @@ int zvx_write_header_ex(FILE *f, const zvx_video_info *video,
  * versions <= 22 the _ex functions read/write the legacy
  * 12-byte frame header and keep the counters in sync. */
 typedef struct {
-    int version;                 /* container version, 1..42 */
+    int version;                 /* container version, 1..43 */
     uint32_t next_video_frame_no;
     uint32_t next_audio_frame_no;
     int last_audio_coded;        /* set by zvx_read_frame_ex:
                                     the frame just read was a
-                                    coded audio frame (v25-v42) */
+                                    coded audio frame (v25-v43) */
 } zvx_container_state;
 
 void zvx_container_state_init(zvx_container_state *state, int version);
@@ -659,7 +678,7 @@ int zvx_write_frame_header(FILE *f, uint8_t type, uint32_t frame_no,
                            uint32_t payload_len);
 /* Read the file header + stream descriptors. audio is filled only
  * when *has_audio comes back 1. *version reports the container
- * version (1..42). */
+ * version (1..43). */
 int zvx_read_header_ex(FILE *f, zvx_video_info *video,
                        zvx_audio_info *audio, int *has_audio,
                        int *version);
@@ -679,7 +698,7 @@ int zvx_read_frame_ex(FILE *f, zvx_container_state *state,
  * zvx_read_frame_ex with the version from zvx_read_header_ex. */
 int zvx_read_frame(FILE *f, uint8_t *type, uint32_t *frame_no,
                    uint8_t **payload, size_t *payload_len);
-/* Write one audio frame (container v25-v42):
+/* Write one audio frame (container v25-v43):
  * interleaved PCM (16/24-bit LE per the audio descriptor)
  * is lossless-coded (fixed/LPC prediction + Rice
  * residuals, exact-costed per frame; v26 also exact-costs
@@ -699,7 +718,8 @@ int zvx_read_frame(FILE *f, uint8_t *type, uint32_t *frame_no,
  * exact-costs payload v13, mode 13 3-tap
  * pitch-adaptive; v40 also exact-costs payload v14,
  * modes 14 segmented pitch-adaptive and 15 weighted
- * coupling; v42 also exact-costs payload v16, mode 17
+ * coupling; v43 also exact-costs payload v17, mode 18
+ * FIR weighted coupling; v42 exact-costs payload v16, mode 17
  * fine-gain weighted coupling; v41 exact-costs payload v15, mode 16
  * pitch segment/lag variants) and written
  * coded only when strictly smaller than the PCM form

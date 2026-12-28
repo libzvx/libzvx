@@ -66,13 +66,20 @@ bit-exact (sha256 of the decoded raw matches the source).
 | FFV1 | 27.87 MiB | 35.23% | — | 2.08 s | 2.28 s |
 | x264rgb lossless | 44.76 MiB | 56.59% | 1.61x | 10.85 s | 8.47 s |
 
-(ZVX size unchanged in v0.59-v0.83 -- v0.59/v0.61/v0.63/
-v0.66/v0.68/v0.70/v0.71/v0.73/v0.75/v0.78 are audio
+(ZVX size unchanged in v0.59-v0.84 -- v0.59/v0.61/v0.63/
+v0.66/v0.68/v0.70/v0.71/v0.73/v0.75/v0.78/v0.84 are audio
 container bumps (v33/v34/v35/v36/v37/v38/v39/v40/v41/
-v42) with video payloads unchanged (v0.78 video encode
+v42/v43) with video payloads unchanged (v0.78 video encode
 tile order is byte-identical LPT), v0.60/v0.62/v0.64/
 v0.65/v0.67/v0.69/v0.72/v0.74/v0.76/v0.77/v0.79/v0.80/v0.81/v0.82/v0.83 byte-identical
-speed recovery (v0.83: audio plain-coupling pitch-cache lookup +
+speed recovery (v0.84: audio mode 18 FIR weighted
+coupling at level 16, piano 24-bit -0.185% / suite
+-0.035% vs level 15, encode 1.32-1.48x stereo
+disclosed, decode ~unchanged; video unchanged,
+flag-adaptive packed-count repacking and fused-encode
+prefetch gating measured byte-identical but
+neutral-to-slower on footage, rejected; no new bench
+table times measured. v0.83: audio plain-coupling pitch-cache lookup +
 gbest-limit exclusion + partial-lo refinement, level-15 encode
 0.972-0.991x v0.82 on ambient/music/live-room/rock/piano paired
 A/B (electronic 1.000x, mono 1.018x disclosed; level 14 mostly
