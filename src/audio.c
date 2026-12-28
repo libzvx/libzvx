@@ -6438,48 +6438,190 @@ static uint64_t wa_proxy_scan(const int32_t *base,
 }
 
 /* Mode 18 FIR gain proxy: the wa_proxy_scan sum for
- * side[i] = oth[i] - floor((a*base[i] + b*base[i-1]) / 128)
- * (base[-1] = 0), i.e. r_i = doth[i] - (t_i - t_{i-1}) with
- * t_i that floor term. Aborts (returning a value >= best,
+ * side[i] = oth[i] - floor((a*base[i] + b*base[i-1] +
+ * c*base[i+1]) / 128) (base[-1] = base[n] = 0), i.e.
+ * r_i = doth[i] - (t_i - t_{i-1}) with t_i that floor
+ * term. Aborts (returning a proven lower bound >= best,
  * exactness unneeded) once the partial sum plus 4 per
- * remaining term proves the pair cannot strictly beat the
- * incumbent best. */
+ * remaining term proves the triple cannot strictly beat
+ * the incumbent best; the abort checks happen after
+ * terms 256, 512, ... exactly as in v0.84, and every
+ * path below sums identical integer terms, so proxy
+ * values, lower bounds and tap selection are unchanged.
+ * tap_limit bounds |a|+|b|+|c| for the exact int32
+ * paths: the caller sets it to INT32_MAX / max|base|
+ * (at least the v0.84 bound 255, since |base| <= 2^23),
+ * so each tap product and every partial sum stays
+ * inside int32 and arithmetic >> 7 is floor division
+ * by 128. At 16-bit depths this admits every searched
+ * triple; at 24 bits it admits more than the fixed
+ * 255 whenever the base channel does not use full
+ * scale. */
+static uint64_t wa_fir_term(const int32_t *base,
+                            const int32_t *doth, size_t n,
+                            size_t i, int a, int b, int c,
+                            int32_t *tprev_io)
+{
+    int32_t t = (a * base[i] + b * base[i - 1] +
+                 c * (i + 1 < n ? base[i + 1] : 0)) >>
+                7;
+    int32_t r = doth[i] - (t - *tprev_io);
+    uint32_t m = r > 0 ? (uint32_t)r : (uint32_t)(-r);
+    *tprev_io = t;
+    if (m == 0)
+        return 4;
+    {
+        int bl = bitlen64(m);
+        return (uint64_t)(8 * bl) +
+               (m >> (bl > 3 ? bl - 3 : 0));
+    }
+}
+
+#if AUDIO_HAVE_AVX2_RT
+/* AVX2 form of the int32 scan: identical integer terms
+ * (term computation as in wa_proxy_scan_avx2). Vector
+ * lanes cover i with i >= 2 (t_{i-1} needs base[i-2])
+ * and i + 1 < n (the c tap reads base[i+1], never
+ * base[n]); the head and tail terms use wa_fir_term. */
+static __attribute__((target("avx2"))) uint64_t
+wa_fir_proxy_avx2(const int32_t *base, const int32_t *doth,
+                  size_t n, int a, int b, int c,
+                  uint64_t best)
+{
+    const __m256i va = _mm256_set1_epi32(a);
+    const __m256i vb = _mm256_set1_epi32(b);
+    const __m256i vc = _mm256_set1_epi32(c);
+    const __m256i vzero = _mm256_setzero_si256();
+    const __m256i vone = _mm256_set1_epi32(1);
+    const __m256i vthree = _mm256_set1_epi32(3);
+    const __m256i vfour = _mm256_set1_epi32(4);
+    uint64_t proxy = 0;
+    size_t start = 1;
+    int32_t tprev = (a * base[0] +
+                     c * (n > 1 ? base[1] : 0)) >>
+                    7;
+    while (start < n) {
+        size_t end = start + 256 < n ? start + 256 : n;
+        size_t j = start;
+        __m256i sum = vzero;
+        while (j < end && j < 2)
+            proxy += wa_fir_term(base, doth, n, j++, a, b, c,
+                                 &tprev);
+        for (; j + 8 <= end && j + 9 <= n; j += 8) {
+            __m256i b1 = _mm256_loadu_si256(
+                (const __m256i *)(base + j));
+            __m256i b0 = _mm256_loadu_si256(
+                (const __m256i *)(base + j - 1));
+            __m256i bm = _mm256_loadu_si256(
+                (const __m256i *)(base + j - 2));
+            __m256i b2 = _mm256_loadu_si256(
+                (const __m256i *)(base + j + 1));
+            __m256i d = _mm256_loadu_si256(
+                (const __m256i *)(doth + j));
+            __m256i t = _mm256_srai_epi32(
+                _mm256_add_epi32(
+                    _mm256_add_epi32(
+                        _mm256_mullo_epi32(va, b1),
+                        _mm256_mullo_epi32(vb, b0)),
+                    _mm256_mullo_epi32(vc, b2)),
+                7);
+            __m256i tp = _mm256_srai_epi32(
+                _mm256_add_epi32(
+                    _mm256_add_epi32(
+                        _mm256_mullo_epi32(va, b0),
+                        _mm256_mullo_epi32(vb, bm)),
+                    _mm256_mullo_epi32(vc, b1)),
+                7);
+            __m256i r = _mm256_sub_epi32(
+                d, _mm256_sub_epi32(t, tp));
+            __m256i m = _mm256_abs_epi32(r);
+            __m256i e = _mm256_and_si256(
+                _mm256_srli_epi32(
+                    _mm256_castps_si256(
+                        _mm256_cvtepi32_ps(m)),
+                    23),
+                _mm256_set1_epi32(255));
+            __m256i bl = _mm256_sub_epi32(
+                e, _mm256_set1_epi32(126));
+            __m256i pow2 = _mm256_sllv_epi32(
+                vone, _mm256_sub_epi32(bl, vone));
+            bl = _mm256_sub_epi32(
+                bl, _mm256_and_si256(
+                        _mm256_cmpgt_epi32(pow2, m), vone));
+            __m256i sh = _mm256_max_epi32(
+                _mm256_sub_epi32(bl, vthree), vzero);
+            __m256i term = _mm256_add_epi32(
+                _mm256_slli_epi32(bl, 3),
+                _mm256_srlv_epi32(m, sh));
+            term = _mm256_blendv_epi8(
+                term, vfour, _mm256_cmpeq_epi32(m, vzero));
+            sum = _mm256_add_epi32(sum, term);
+        }
+        {
+            int32_t lanes[8];
+            int k;
+            _mm256_storeu_si256((__m256i *)lanes, sum);
+            for (k = 0; k < 8; k++)
+                proxy += (uint32_t)lanes[k];
+        }
+        if (j > start && j < end) {
+            /* Resync the scalar tprev to t_{j-1} for the
+             * tail terms (the vector lanes do not track
+             * it). */
+            tprev = (a * base[j - 1] + b * base[j - 2] +
+                     c * base[j]) >>
+                    7;
+        }
+        while (j < end)
+            proxy += wa_fir_term(base, doth, n, j++, a, b, c,
+                                 &tprev);
+        if (end < n) {
+            /* tprev for the next block's scalar terms,
+             * whether or not this block ended in vector
+             * lanes. */
+            tprev = (a * base[end - 1] +
+                     b * (end >= 2 ? base[end - 2] : 0) +
+                     c * base[end]) >>
+                    7;
+        }
+        if (end < n &&
+            proxy + 4 * (uint64_t)(n - end) >= best)
+            return proxy + 4 * (uint64_t)(n - end);
+        start = end;
+    }
+    return proxy;
+}
+#endif
+
 static uint64_t wa_fir_proxy(const int32_t *base,
                              const int32_t *doth, size_t n,
-                             int a, int b, int c, uint64_t best)
+                             int a, int b, int c, uint64_t best,
+                             int tap_limit)
 {
     uint64_t proxy = 0;
     size_t i;
-    /* Exact int32 path: |a|+|b|+|c| <= 255 and
-     * |base| <= 2^23 keep the tap sum inside int32, and
-     * arithmetic >> 7 is floor division by 128. Proxy
-     * values (hence tap selection) are identical to the
-     * int64 path below. */
     if ((a < 0 ? -a : a) + (b < 0 ? -b : b) +
             (c < 0 ? -c : c) <=
-        255) {
-        int32_t tprev = (a * base[0] +
-                         c * (n > 1 ? base[1] : 0)) >>
-                        7;
-        for (i = 1; i < n; i++) {
-            int32_t t = (a * base[i] + b * base[i - 1] +
-                         c * (i + 1 < n ? base[i + 1] : 0)) >>
-                        7;
-            int32_t r = doth[i] - (t - tprev);
-            uint32_t m = r > 0 ? (uint32_t)r : (uint32_t)(-r);
-            tprev = t;
-            if (m == 0) {
-                proxy += 4;
-            } else {
-                int bl = bitlen64(m);
-                proxy += (uint64_t)(8 * bl) +
-                         (m >> (bl > 3 ? bl - 3 : 0));
+        tap_limit) {
+#if AUDIO_HAVE_AVX2_RT
+        if (n >= 64 && audio_cpu_avx2_fma())
+            return wa_fir_proxy_avx2(base, doth, n, a, b, c,
+                                     best);
+#endif
+        {
+            int32_t tprev = (a * base[0] +
+                             c * (n > 1 ? base[1] : 0)) >>
+                            7;
+            for (i = 1; i < n; i++) {
+                proxy += wa_fir_term(base, doth, n, i, a, b,
+                                     c, &tprev);
+                if ((i & 255) == 0 &&
+                    proxy + 4 * (uint64_t)(n - 1 - i) >= best)
+                    return proxy +
+                           4 * (uint64_t)(n - 1 - i);
             }
-            if ((i & 255) == 0 &&
-                proxy + 4 * (uint64_t)(n - 1 - i) >= best)
-                return proxy + 4 * (uint64_t)(n - 1 - i);
+            return proxy;
         }
-        return proxy;
     }
     {
         int64_t tprev = floor_shift((int64_t)a * base[0] +
@@ -6931,10 +7073,31 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                 const int32_t *doth =
                     (fform & 1) ? diff_r : diff_l;
                 int a0 = wa_form[2 + fform];
+                int tap_limit;
                 uint64_t best;
                 int besta, bestb = 0, bestc = 0, a, b, c, pass;
                 if (a0 > 255)
                     continue;
+                {
+                    /* Exact int32 bound for wa_fir_proxy
+                     * (see there): one scan of the base
+                     * channel against ~1400 proxy scans. */
+                    uint32_t maxabs = 0;
+                    size_t mi;
+                    for (mi = 0; mi < n; mi++) {
+                        uint32_t v = base[mi] < 0
+                                         ? (uint32_t)-base[mi]
+                                         : (uint32_t)base[mi];
+                        if (v > maxabs)
+                            maxabs = v;
+                    }
+                    tap_limit = maxabs
+                                    ? (int)(2147483647u /
+                                            maxabs)
+                                    : 1 << 20;
+                    if (tap_limit > (1 << 20))
+                        tap_limit = 1 << 20;
+                }
                 best = wa_best_proxy[2 + fform];
                 besta = a0;
                 /* Coarse grid (b step 4, a step 4; then c
@@ -6961,7 +7124,7 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                     continue;
                                 proxy = wa_fir_proxy(
                                     base, doth, n, a, b, c,
-                                    best);
+                                    best, tap_limit);
                                 if (proxy < best) {
                                     best = proxy;
                                     besta = a;
@@ -7016,7 +7179,8 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                                 base, doth,
                                                 n, besta,
                                                 bestb, bestc,
-                                                best);
+                                                best,
+                                                tap_limit);
                                         if (proxy < best)
                                             best = proxy;
                                         else
@@ -7041,7 +7205,8 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                             wa_fir_proxy(
                                                 base, doth,
                                                 n, a, b, c,
-                                                best);
+                                                best,
+                                                tap_limit);
                                         if (proxy < best) {
                                             best = proxy;
                                             besta = a;

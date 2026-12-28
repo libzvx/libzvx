@@ -11,7 +11,7 @@ decodes faster.
 
 | | |
 |---|---|
-| **Version** | v0.84 (container v43 with audio; v32/v3 video-only) |
+| **Version** | v0.85 (container v43 with audio; v32/v3 video-only) |
 | **Extension / magic** | `.zvx` / `ZVX1` |
 | **Implementation** | C11, no dependencies |
 | **License** | MIT |
@@ -255,6 +255,12 @@ ERR_BUFFER. Intra residuals are now wrapped modulo the
 alphabet size and unwrapped on decode (a no-op for every
 previously valid pixel, so bench output is unchanged);
 a correlated-noise regression test covers it.
+v0.85 is speed recovery only, bitstream unchanged, every output
+byte-identical to v0.84 (containers stay v43 with audio, v32/v3
+video-only; bench sizes unchanged, footage 24,831,859 bytes, 29.94%
+of raw, 0.85x FFV1). Audio: the mode-18 FIR gain proxy (wa_fir_proxy, 2,764 evaluations per stereo frame, the only scalar proxy scan left) is now AVX2-vectorised with identical integer terms and identical abort points/returns, and its exact int32 admission bound is widened from the fixed |a|+|b|+|c| <= 255 to INT32_MAX / max|base| per form, so at 16-bit depths every searched triple takes the int32/AVX2 path; exact, no heuristic skipping, decoder untouched.
+Level-16 encode paired ratios vs v0.84: piano 24-bit 0.819, live-room 0.910, electronic 0.927, music 0.909, ambient 0.806, rock 0.786, speech stereo 0.927; mono speech 1.010 disclosed as neutral (mono never enters the FIR search); level-16/level-15 overhead ~1.07-1.34x on those slices (was 1.32-1.48x); sizes byte-identical everywhere (suite level 16 5,657,212 bytes, -0.035% vs level 15, piano 24-bit -0.185% vs level 15, unchanged); decode untouched.
+Video unchanged: a previous-frame winner-first scheme-costing ordering hint was measured byte-identical but its apparent gain vanished under a same-binary order-disabled control (footage encode CPU 0.992x vs control 1.001x, pan/ball +0.7-0.8%) and was rejected; bench sizes unchanged (footage 24,831,859 bytes, 29.94% of raw, 0.85x FFV1).
 v0.84 adds container v43 for streams with audio
 (v1-v42 files still decode bit-exact): audio payload
 v17 at encode level 16, exact-chosen per frame against
@@ -1607,9 +1613,17 @@ ideas that were measured and rejected, is in [SPEC.md](SPEC.md).
 
 ZVX is developed in small, measured, incremental releases
 (v0.2, v0.3, …), each one benchmarked against FFV1 and lossless
-x264rgb before it ships. Current state: **v0.84** — smaller than
+x264rgb before it ships. Current state: **v0.85** — smaller than
 FFV1 on real footage (0.85×), still slower; closing the speed
-gap is the active work. (v0.84, container v43 with
+gap is the active work. (v0.85 is byte-identical speed
+recovery: audio level-16 FIR gain proxy AVX2-vectorised +
+widened exact int32 admission bound, level-16 encode
+0.786-0.927x v0.84 stereo paired (mono speech 1.010 disclosed,
+level-16/level-15 overhead ~1.07-1.34x was 1.32-1.48x, decode
+untouched, sizes byte-identical); video unchanged,
+scheme-ordering hint measured byte-identical but gain vanished
+under same-binary control and rejected, sizes unchanged.
+v0.84, container v43 with
 audio, adds FIR weighted-coupling (mode 18) audio
 payload v17: piano 24-bit -0.185%, suite aggregate
 -0.035% vs v0.83 level 15, piano 24-bit ~0.941x

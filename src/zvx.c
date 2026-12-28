@@ -1,4 +1,13 @@
-/* zvx.c - libzvx implementation (v0.84: container v43
+/* zvx.c - libzvx implementation (v0.85: speed recovery,
+ * bitstream unchanged, byte-identical to v0.84 -- audio
+ * level-16 FIR gain proxy AVX2-vectorised + widened
+ * exact int32 admission bound (level-16 encode
+ * 0.786-0.927x v0.84 stereo paired, mono speech 1.010
+ * disclosed, decode untouched), video unchanged
+ * (scheme-ordering hint measured byte-identical but
+ * gain vanished under same-binary control, rejected);
+ * containers v43/v32/v3.
+ * v0.84: container v43
  * for streams with audio, coded audio payload v17 /
  * entropy mode 18 (FIR weighted coupling: mode 17's
  * single gain extended to a 3-tap cross-channel FIR

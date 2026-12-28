@@ -66,13 +66,24 @@ bit-exact (sha256 of the decoded raw matches the source).
 | FFV1 | 27.87 MiB | 35.23% | — | 2.08 s | 2.28 s |
 | x264rgb lossless | 44.76 MiB | 56.59% | 1.61x | 10.85 s | 8.47 s |
 
-(ZVX size unchanged in v0.59-v0.84 -- v0.59/v0.61/v0.63/
+(ZVX size unchanged in v0.59-v0.85 -- v0.59/v0.61/v0.63/
 v0.66/v0.68/v0.70/v0.71/v0.73/v0.75/v0.78/v0.84 are audio
 container bumps (v33/v34/v35/v36/v37/v38/v39/v40/v41/
 v42/v43) with video payloads unchanged (v0.78 video encode
 tile order is byte-identical LPT), v0.60/v0.62/v0.64/
-v0.65/v0.67/v0.69/v0.72/v0.74/v0.76/v0.77/v0.79/v0.80/v0.81/v0.82/v0.83 byte-identical
-speed recovery (v0.84: audio mode 18 FIR weighted
+v0.65/v0.67/v0.69/v0.72/v0.74/v0.76/v0.77/v0.79/v0.80/v0.81/v0.82/v0.83/v0.85 byte-identical
+speed recovery (v0.85: audio level-16 FIR gain proxy
+AVX2-vectorised + widened exact int32 admission bound,
+level-16 encode 0.786-0.927x v0.84 stereo paired (piano
+24-bit 0.819, live-room 0.910, electronic 0.927, music
+0.909, ambient 0.806, rock 0.786, speech stereo 0.927;
+mono speech 1.010 disclosed), level-16/level-15 overhead
+~1.07-1.34x (was 1.32-1.48x), sizes byte-identical (suite
+level 16 5,657,212 bytes, -0.035% vs level 15), decode
+untouched; video unchanged, scheme-ordering hint measured
+byte-identical but gain vanished under same-binary control
+(footage CPU 0.992x vs control 1.001x, pan/ball +0.7-0.8%),
+rejected; no new bench table times measured. v0.84: audio mode 18 FIR weighted
 coupling at level 16, piano 24-bit -0.185% / suite
 -0.035% vs level 15, encode 1.32-1.48x stereo
 disclosed, decode ~unchanged; video unchanged,
