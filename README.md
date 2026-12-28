@@ -11,7 +11,7 @@ decodes faster.
 
 | | |
 |---|---|
-| **Version** | v0.85 (container v43 with audio; v32/v3 video-only) |
+| **Version** | v0.86 (container v44 with audio; v32/v3 video-only) |
 | **Extension / magic** | `.zvx` / `ZVX1` |
 | **Implementation** | C11, no dependencies |
 | **License** | MIT |
@@ -255,6 +255,38 @@ ERR_BUFFER. Intra residuals are now wrapped modulo the
 alphabet size and unwrapped on decode (a no-op for every
 previously valid pixel, so bench output is unchanged);
 a correlated-noise regression test covers it.
+v0.86 adds container v44 for streams with audio
+(v1-v43 files still decode bit-exact): audio payload
+v18 at encode level 17, exact-chosen per frame against
+payload v17 and older, so no audio frame regresses and
+levels 0-16 are byte-identical to v0.85 (container v44
+for streams with audio; video-only files stay v32
+8-bit RGB / v3 HDR/alpha, byte-identical). Entropy
+mode 19 is segmented FIR weighted coupling: mode 18's
+3-tap cross-channel FIR side = other - floor((c*base[i+1]
++ a*base[i] + b*base[i-1])/128) with the gains
+(gains in [-512,511], inner modes 4/5/8/11/12/13/14/16)
+re-fit per 4096-sample segment, tracking a drifting
+interchannel gain/delay; it reuses the mode 17 header
+combination with nonzero coupling bits (1/2 = form
+0/1, 3 reserved), which older decoders reject -- the
+last reserved escape of this kind. On the audio suite
+vs level 16: piano 24-bit -788 bytes (-0.090%),
+live-room -36 bytes, suite aggregate -824 bytes
+(-0.015%), zero on the rest; piano 24-bit is ~0.940x
+FLAC-12 (derived). Level-17 encode 1.12-1.37x level
+16 stereo disclosed (including signals where mode 19
+wins nothing), decode ~unchanged. Video:
+proven-lower-bound scheme-costing abort (a scheme or
+quant variant stops exact-costing once the exact
+partial cost plus a proven lower bound on every
+uncosted row passes the incumbent cap), byte-identical
+output; footage encode CPU 0.931x v0.85 single-thread
+(0.932x same-binary control, 0.927x default threads),
+texture 0.931x, noise 0.861x, pan 1.015x / ball
+0.996x vs pristine (1.003x / 1.015x same-binary)
+disclosed as neutral; bench sizes unchanged (footage
+24,831,859 bytes, 29.94% of raw, 0.85x FFV1).
 v0.85 is speed recovery only, bitstream unchanged, every output
 byte-identical to v0.84 (containers stay v43 with audio, v32/v3
 video-only; bench sizes unchanged, footage 24,831,859 bytes, 29.94%
@@ -1613,9 +1645,19 @@ ideas that were measured and rejected, is in [SPEC.md](SPEC.md).
 
 ZVX is developed in small, measured, incremental releases
 (v0.2, v0.3, …), each one benchmarked against FFV1 and lossless
-x264rgb before it ships. Current state: **v0.85** — smaller than
+x264rgb before it ships. Current state: **v0.86** — smaller than
 FFV1 on real footage (0.85×), still slower; closing the speed
-gap is the active work. (v0.85 is byte-identical speed
+gap is the active work. (v0.86, container v44 with
+audio, adds segmented FIR weighted-coupling (mode 19)
+audio payload v18: piano 24-bit -0.090%, suite
+aggregate -0.015% vs v0.85 level 16, piano 24-bit
+~0.940x FLAC-12 derived, level-17 encode 1.12-1.37x
+stereo disclosed, decode ~unchanged; video
+proven-lower-bound scheme-costing abort,
+byte-identical, footage encode CPU 0.931x v0.85
+single-thread (pan/ball neutral disclosed), sizes
+unchanged.
+v0.85 is byte-identical speed
 recovery: audio level-16 FIR gain proxy AVX2-vectorised +
 widened exact int32 admission bound, level-16 encode
 0.786-0.927x v0.84 stereo paired (mono speech 1.010 disclosed,

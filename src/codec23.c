@@ -6648,6 +6648,24 @@ static inline uint32_t div_recip(uint64_t n, uint32_t total,
 typedef struct {
     _Atomic uint64_t partial_v;
     _Atomic uint64_t partial_qent;
+    /* v0.86 encode speed: proven lower bound on the
+     * not-yet-added rows' contribution (see
+     * build_present_lists): lb_rem_v in winner-selection
+     * units, lb_rem_q in qent units. A chunk subtracts
+     * the bound of the rows it is about to add to
+     * partial_v/partial_qent BEFORE adding them, and a
+     * reader loads lb_rem_* AFTER its partial snapshot,
+     * so partial + lb_rem never exceeds the scheme's
+     * final exact value: a reader whose partial snapshot
+     * includes a chunk's exact cost also sees that
+     * chunk's earlier lb_rem subtraction (the partial
+     * fetch-adds are acq_rel, the lb_rem loads acquire,
+     * so the subtraction happens-before the load), rows
+     * not yet subtracted contribute only their bound,
+     * and a row range in flight between subtract and
+     * add contributes neither. */
+    _Atomic uint64_t lb_rem_v;
+    _Atomic uint64_t lb_rem_q;
     _Atomic int aborted;
     _Atomic uint64_t *cap_best;
     _Atomic uint64_t *cap_second;
@@ -6694,11 +6712,52 @@ typedef struct {
 static _Thread_local v072_bin_memo_entry
     v072_bin_memo[8192];
 static _Thread_local int v072_binmemo_on = -1;
+/* v0.86 encode speed: xlogx tables for the scheme
+ * costing lower bound. xlogx_lb_tab[x] <= 65536*x*log2(x)
+ * <= xlogx_ub_tab[x] for x <= 8192 (built in tables_init
+ * with a 2-unit safety margin around the double value);
+ * larger x use log2(x) = e + log2(1+u) with a 4096-entry
+ * mantissa table bounding log2(1+u) from below/above.
+ * A context row's exact qent is sum c_s*cost_bits[f_s]
+ * with cost_bits[f] >= (12-log2 f)*65536 - 1/2, i.e.
+ * qent >= 65536*T*(H(p)+KL(p||q)) - T/2 >=
+ * 65536*(T*log2 T - sum c_s*log2 c_s) - T/2 for every
+ * frequency allocation q, so the row bound in
+ * build_present_lists (xlogx_lb(T) - sum xlogx_ub(c_s)
+ * - (T+1)/2 - 2, clamped at 0) lower-bounds the row's
+ * qent at every quant shift. */
+static uint64_t xlogx_lb_tab[8193];
+static uint64_t xlogx_ub_tab[8193];
+static uint32_t log2frac_lb[4096];
+static uint32_t log2frac_ub[4096];
+static inline uint64_t xlogx_lb(uint32_t x)
+{
+    int e;
+    uint32_t i;
+    if (x <= 8192u)
+        return xlogx_lb_tab[x];
+    e = 31 - __builtin_clz(x);
+    i = (uint32_t)(((uint64_t)x << 12) >> e) - 4096u;
+    return (uint64_t)x *
+           ((uint64_t)(e << 16) + log2frac_lb[i]);
+}
+static inline uint64_t xlogx_ub(uint32_t x)
+{
+    int e;
+    uint32_t i;
+    if (x <= 8192u)
+        return xlogx_ub_tab[x];
+    e = 31 - __builtin_clz(x);
+    i = (uint32_t)(((uint64_t)x << 12) >> e) - 4096u;
+    return (uint64_t)x *
+           ((uint64_t)(e << 16) + log2frac_ub[i]);
+}
 #if ZVX_HAVE_AVX2_RT
 static uint64_t exact_cost_counts_avx2(const uint32_t *, int, int,
     int, const uint32_t *, uint16_t *, uint32_t *,
     const uint8_t *, uint64_t *, uint64_t *, int, int, int, int,
-    const uint16_t *, cost_abort *);
+    const uint16_t *, cost_abort *, const uint64_t *,
+    const uint32_t *, const uint32_t *);
 #endif
 static uint64_t exact_cost_counts_scalar(const uint32_t *counts, int nctx,
                                   int nsyms, int stride,
@@ -6712,7 +6771,10 @@ static uint64_t exact_cost_counts_scalar(const uint32_t *counts, int nctx,
                                   int count_order,
                                   int quant_shift,
                                   const uint16_t *order,
-                                  cost_abort *ab)
+                                  cost_abort *ab,
+                                  const uint64_t *lb_suf,
+                                  const uint32_t *lb_base,
+                                  const uint32_t *lb_coef)
 {
     /* v19: quant_shift > 0 codes every frequency as a
      * multiple of 1 << quant_shift: the allocation below
@@ -6908,26 +6970,64 @@ static uint64_t exact_cost_counts_scalar(const uint32_t *counts, int nctx,
     }
 
     uint64_t ab_last_qent = 0, ab_last_table = 0;
+    int ab_last_pos = 0;
     {
     int pos;
     for (pos = 0; pos < nctx; pos++) {
         if (ab != NULL && (pos & 31) == 0) {
             uint64_t dq = qent_tot - ab_last_qent;
             uint64_t dt = table_tot - ab_last_table;
-            uint64_t pv, pq, best, second;
+            uint64_t pv, pq, best, second, lbv, lbq;
             int do_abort = 0;
             ab_last_qent = qent_tot;
             ab_last_table = table_tot;
+            if (lb_suf != NULL) {
+                /* v0.86: subtract the proven bound of
+                 * the rows being added below before
+                 * adding their exact cost (see
+                 * cost_abort). lb_suf/lb_base/lb_coef
+                 * are suffix sums over this chunk's
+                 * present rows: qent bound, and table
+                 * bound bits as base + eg_order*coef. */
+                uint64_t rq = lb_suf[ab_last_pos] -
+                              lb_suf[pos];
+                uint64_t rt =
+                    (uint64_t)(lb_base[ab_last_pos] -
+                               lb_base[pos]) +
+                    (uint64_t)eg_order *
+                        (lb_coef[ab_last_pos] -
+                         lb_coef[pos]);
+                atomic_fetch_sub_explicit(
+                    &ab->lb_rem_v,
+                    (ab->sampled ? rq * 16 : rq) +
+                        rt * COST_SCALE,
+                    memory_order_relaxed);
+                atomic_fetch_sub_explicit(
+                    &ab->lb_rem_q,
+                    ab->sampled ? rq * 16 : rq,
+                    memory_order_relaxed);
+            }
+            ab_last_pos = pos;
             pv = atomic_fetch_add_explicit(
                      &ab->partial_v,
                      ab->sampled ? dq * 16 + dt : dq + dt,
-                     memory_order_relaxed) +
+                     memory_order_acq_rel) +
                  (ab->sampled ? dq * 16 + dt : dq + dt);
             pq = atomic_fetch_add_explicit(
                      &ab->partial_qent,
                      ab->sampled ? dq * 16 : dq,
-                     memory_order_relaxed) +
+                     memory_order_acq_rel) +
                  (ab->sampled ? dq * 16 : dq);
+            lbv = lb_suf != NULL
+                      ? atomic_load_explicit(
+                            &ab->lb_rem_v,
+                            memory_order_acquire)
+                      : 0;
+            lbq = lb_suf != NULL
+                      ? atomic_load_explicit(
+                            &ab->lb_rem_q,
+                            memory_order_acquire)
+                      : 0;
             if (atomic_load_explicit(&ab->aborted,
                                      memory_order_relaxed))
                 do_abort = 1;
@@ -6936,19 +7036,19 @@ static uint64_t exact_cost_counts_scalar(const uint32_t *counts, int nctx,
                     ab->cap_best, memory_order_relaxed);
                 second = atomic_load_explicit(
                     ab->cap_second, memory_order_relaxed);
-                if (second != UINT64_MAX && pv > second &&
-                    pq >= best)
+                if (second != UINT64_MAX &&
+                    pv + lbv > second && pq + lbq >= best)
                     do_abort = 1;
             } else {
                 /* Strict > only: the (best, best_sc) pair
                  * is published under a mutex but read
                  * lock-free here, so a stale best_sc could
-                 * misjudge an exact tie; pv over the
-                 * incumbent best cannot win or tie
+                 * misjudge an exact tie; pv + lbv over
+                 * the incumbent best cannot win or tie
                  * regardless. */
                 best = atomic_load_explicit(
                     ab->cap_best, memory_order_relaxed);
-                if (pv > best)
+                if (pv + lbv > best)
                     do_abort = 1;
             }
             if (do_abort) {
@@ -7863,12 +7963,28 @@ static uint64_t exact_cost_counts_scalar(const uint32_t *counts, int nctx,
     if (ab != NULL) {
         uint64_t dq = qent_tot - ab_last_qent;
         uint64_t dt = table_tot - ab_last_table;
+        if (lb_suf != NULL) {
+            uint64_t rq = lb_suf[ab_last_pos] - lb_suf[nctx];
+            uint64_t rt =
+                (uint64_t)(lb_base[ab_last_pos] -
+                           lb_base[nctx]) +
+                (uint64_t)eg_order *
+                    (lb_coef[ab_last_pos] - lb_coef[nctx]);
+            atomic_fetch_sub_explicit(
+                &ab->lb_rem_v,
+                (ab->sampled ? rq * 16 : rq) +
+                    rt * COST_SCALE,
+                memory_order_relaxed);
+            atomic_fetch_sub_explicit(
+                &ab->lb_rem_q, ab->sampled ? rq * 16 : rq,
+                memory_order_relaxed);
+        }
         atomic_fetch_add_explicit(
             &ab->partial_v, ab->sampled ? dq * 16 + dt : dq + dt,
-            memory_order_relaxed);
+            memory_order_acq_rel);
         atomic_fetch_add_explicit(
             &ab->partial_qent, ab->sampled ? dq * 16 : dq,
-            memory_order_relaxed);
+            memory_order_acq_rel);
     }
     if (qent_out != NULL)
         *qent_out = qent_tot;
@@ -7897,19 +8013,21 @@ static inline uint64_t exact_cost_counts(const uint32_t *counts,
     uint16_t *freq_out, uint32_t *derive60, const uint8_t *ctxmap,
     uint64_t *qent_out, uint64_t *table_out, int set_kind,
     int eg_order, int count_order, int quant_shift,
-    const uint16_t *order, cost_abort *ab)
+    const uint16_t *order, cost_abort *ab,
+    const uint64_t *lb_suf, const uint32_t *lb_base,
+    const uint32_t *lb_coef)
 {
 #if ZVX_HAVE_AVX2_RT
     if (zvx_cpu_avx2_bmi2_enc())
         return exact_cost_counts_avx2(counts, nctx, nsyms,
             stride, bits, freq_out, derive60, ctxmap, qent_out,
             table_out, set_kind, eg_order, count_order,
-            quant_shift, order, ab);
+            quant_shift, order, ab, lb_suf, lb_base, lb_coef);
 #endif
     return exact_cost_counts_scalar(counts, nctx, nsyms,
         stride, bits, freq_out, derive60, ctxmap, qent_out,
         table_out, set_kind, eg_order, count_order,
-        quant_shift, order, ab);
+        quant_shift, order, ab, lb_suf, lb_base, lb_coef);
 }
 
 /* Transform gate (proto-v018 sampled estimate): histogram the
@@ -8694,7 +8812,7 @@ static void tile_phase_a2(void *arg)
                                         dom_nsyms(dom), 1024,
                                         job->bits, NULL, NULL,
                                         NULL, NULL, NULL,
-                                        TSET_GENERIC, 4, 0, 0, NULL, NULL);
+                                        TSET_GENERIC, 4, 0, 0, NULL, NULL, NULL, NULL, NULL);
             if (cost[k] == UINT64_MAX)
                 return;
         }
@@ -14940,7 +15058,14 @@ typedef struct {
      * are never exact-costed. Single-transform,
      * unforced frames only. */
     int present_ok;
+    int lb_on; /* v0.86 lower-bound abort (env toggle) */
     uint16_t *present[4][9];
+    /* v0.86: per-scheme suffix sums over the present
+     * rows of the proven qent bound and table bound
+     * (base + eg_order*coef bits), size npresent+1. */
+    uint64_t *present_lb_q[4][9];
+    uint32_t *present_lb_base[4][9];
+    uint32_t *present_lb_coef[4][9];
     int npresent[4][9];
     int present_hi[8]; /* flag 4-7: first present row >= 4608 */
     uint16_t old_present234[234];
@@ -15730,35 +15855,114 @@ static void build_present_lists(cost_job *job, int si)
                                       sizeof(uint32_t) +
                                   (size_t)DFREQ_U16 *
                                       sizeof(uint16_t));
-    size_t off = 0;
+    /* v0.86 lower-bound suffix areas after the present
+     * lists (present area padded to an 8-byte boundary;
+     * scratch base is malloc-aligned and the derive/dfreq
+     * areas are 8-byte multiples). */
+    uint64_t *lbq_base =
+        (uint64_t *)(base + PRESENT_U16 + 2);
+    uint32_t *lbb_base =
+        (uint32_t *)(lbq_base + PRESENT_U16 + 16);
+    uint32_t *lbc_base = lbb_base + PRESENT_U16 + 16;
+    size_t off = 0, off_lb = 0;
     int sc;
     for (sc = 0; sc < new_streams[si].n_schemes; sc++) {
         int nctx = new_streams[si].scheme_nctx[sc];
         const uint32_t *counts = job->scheme_counts[si][sc];
         uint16_t *list = base + off;
+        uint64_t *suf_q = lbq_base + off_lb;
+        uint32_t *suf_b = lbb_base + off_lb;
+        uint32_t *suf_c = lbc_base + off_lb;
         uint8_t bucket[9720];
+        static _Thread_local uint64_t rowlb[9720];
+        static _Thread_local uint32_t rowbase[9720];
+        static _Thread_local uint32_t rowcoef[9720];
         int cnt[32] = { 0 };
         int boff[32];
         int c, np = 0, b, pos;
         off += (size_t)nctx;
+        off_lb += (size_t)nctx + 1;
         job->present[si][sc] = list;
+        job->present_lb_q[si][sc] = suf_q;
+        job->present_lb_base[si][sc] = suf_b;
+        job->present_lb_coef[si][sc] = suf_c;
         for (c = 0; c < nctx; c++) {
             const uint32_t *row =
                 counts + (size_t)c * (size_t)nsyms;
             uint64_t total = 0;
             if (nsyms == 2) {
                 total = (uint64_t)row[0] + row[1];
+                if (total == 0)
+                    continue;
+                if (job->lb_on) {
+                    int64_t d = (int64_t)xlogx_lb(
+                                    (uint32_t)total) -
+                                (int64_t)xlogx_ub(row[0]) -
+                                (int64_t)xlogx_ub(row[1]) -
+                                (int64_t)((total + 1) / 2) - 2;
+                    int both = row[0] != 0 && row[1] != 0;
+                    rowlb[np] = d > 0 ? (uint64_t)d : 0;
+                    /* Table: single-symbol row 2 bits;
+                     * both-present esc-min code at
+                     * least 3 + eg_order bits: side +
+                     * escape + EG(eg_order) field, and
+                     * the half split (no side bit) has
+                     * EG field >= eg_order + 3 at the
+                     * flag/sign eg_order/psize pairs. */
+                    rowbase[np] = both ? 3u : 2u;
+                    rowcoef[np] = both ? 1u : 0u;
+                }
             } else if (nsyms == ZVX_MAG_SYMS) {
-                int j;
-                for (j = 0; j < ZVX_MAG_SYMS; j++)
+                int j, npres = 0;
+                uint64_t sum_ub = 0;
+                for (j = 0; j < ZVX_MAG_SYMS; j++) {
                     total += row[j];
+                    if (row[j] != 0) {
+                        npres++;
+                        if (job->lb_on)
+                            sum_ub += xlogx_ub(row[j]);
+                    }
+                }
+                if (total == 0)
+                    continue;
+                if (job->lb_on) {
+                    int64_t d = (int64_t)xlogx_lb(
+                                    (uint32_t)total) -
+                                (int64_t)sum_ub -
+                                (int64_t)((total + 1) / 2) - 2;
+                    int extra = npres > 1 ? npres - 1 : 0;
+                    rowlb[np] = d > 0 ? (uint64_t)d : 0;
+                    /* Table: 9 bits + one EG(eg_order)
+                     * field (>= 1 + eg_order bits) per
+                     * present symbol except the last. */
+                    rowbase[np] = (uint32_t)(9 + extra);
+                    rowcoef[np] = (uint32_t)extra;
+                }
             } else {
                 uint16_t present[ZVX_TAIL_SYMS];
-                (void)present_scan(row, nsyms, present,
-                                   &total);
+                int npres = present_scan(row, nsyms,
+                                         present, &total);
+                if (total == 0)
+                    continue;
+                if (job->lb_on) {
+                    uint64_t sum_ub = 0;
+                    int64_t d;
+                    int j, extra = npres > 1 ? npres - 1 : 0;
+                    for (j = 0; j < npres; j++)
+                        sum_ub += xlogx_ub(row[present[j]]);
+                    d = (int64_t)xlogx_lb((uint32_t)total) -
+                        (int64_t)sum_ub -
+                        (int64_t)((total + 1) / 2) - 2;
+                    rowlb[np] = d > 0 ? (uint64_t)d : 0;
+                    /* Table: 1 + EG2 count (>= 3) + one
+                     * gap field (>= 1) per present
+                     * symbol + one EG(eg_order) field
+                     * per present symbol except last. */
+                    rowbase[np] =
+                        (uint32_t)(4 + npres + extra);
+                    rowcoef[np] = (uint32_t)extra;
+                }
             }
-            if (total == 0)
-                continue;
             b = 64 - __builtin_clzll(total);
             if (b > 31)
                 b = 31;
@@ -15772,6 +15976,17 @@ static void build_present_lists(cost_job *job, int si)
             while (hi < np && list[hi] < 4608)
                 hi++;
             job->present_hi[sc] = hi;
+            /* ascending: suffix sums in list order */
+            if (job->lb_on) {
+                suf_q[np] = 0;
+                suf_b[np] = 0;
+                suf_c[np] = 0;
+                for (c = np - 1; c >= 0; c--) {
+                    suf_q[c] = suf_q[c + 1] + rowlb[c];
+                    suf_b[c] = suf_b[c + 1] + rowbase[c];
+                    suf_c[c] = suf_c[c + 1] + rowcoef[c];
+                }
+            }
             continue; /* ascending */
         }
         if (np > 1) {
@@ -15784,6 +15999,41 @@ static void build_present_lists(cost_job *job, int si)
             for (c = 0; c < np; c++)
                 tmp[boff[bucket[c]]++] = list[c];
             memcpy(list, tmp, (size_t)np * sizeof(uint16_t));
+            if (job->lb_on) {
+                /* Permute the row bounds with the same
+                 * bucket order, then suffix-sum. */
+                static _Thread_local uint64_t tmplb[9720];
+                static _Thread_local uint32_t tmpb[9720];
+                static _Thread_local uint32_t tmpc[9720];
+                pos = 0;
+                for (b = 31; b >= 0; b--) {
+                    boff[b] = pos;
+                    pos += cnt[b];
+                }
+                for (c = 0; c < np; c++) {
+                    int dpos = boff[bucket[c]]++;
+                    tmplb[dpos] = rowlb[c];
+                    tmpb[dpos] = rowbase[c];
+                    tmpc[dpos] = rowcoef[c];
+                }
+                suf_q[np] = 0;
+                suf_b[np] = 0;
+                suf_c[np] = 0;
+                for (c = np - 1; c >= 0; c--) {
+                    suf_q[c] = suf_q[c + 1] + tmplb[c];
+                    suf_b[c] = suf_b[c + 1] + tmpb[c];
+                    suf_c[c] = suf_c[c + 1] + tmpc[c];
+                }
+            }
+        } else if (job->lb_on) {
+            suf_q[np] = 0;
+            suf_b[np] = 0;
+            suf_c[np] = 0;
+            if (np == 1) {
+                suf_q[0] = rowlb[0];
+                suf_b[0] = rowbase[0];
+                suf_c[0] = rowcoef[0];
+            }
         }
     }
 }
@@ -15933,7 +16183,7 @@ static int cost_old_part(cost_job *job)
                     eg_ord, 0, qshift,
                     job->present_ok ? job->old_present234
                                     : NULL,
-                    abp);
+                    abp, NULL, NULL, NULL);
                 if (job->present_ok &&
                     c != UINT64_MAX && c != COST_ABORTED) {
                     c += empty234;
@@ -16043,7 +16293,7 @@ static int cost_old_part(cost_job *job)
                         job->present_ok
                             ? job->old_present60
                             : NULL,
-                        ab60p);
+                        ab60p, NULL, NULL, NULL);
                     if (job->present_ok &&
                         c != UINT64_MAX &&
                         c != COST_ABORTED) {
@@ -16161,6 +16411,9 @@ typedef struct {
     scheme_cost_state *st;
     stream_cost_cap *cap;
     const uint16_t *order; /* present-row list slice */
+    const uint64_t *lb_suf; /* v0.86 bound suffix slice */
+    const uint32_t *lb_base;
+    const uint32_t *lb_coef;
 } cost_chunk_job;
 
 static void cost_chunk(void *arg)
@@ -16199,7 +16452,8 @@ static void cost_chunk(void *arg)
         new_streams[si].kind,
         new_streams[si].eg_order - qshift,
         new_streams[si].count_order, qshift, order,
-        cj->st != NULL ? &cj->st->ab : NULL);
+        cj->st != NULL ? &cj->st->ab : NULL,
+        cj->lb_suf, cj->lb_base, cj->lb_coef);
     cj->failed = cj->cost == UINT64_MAX;
     cj->aborted = cj->cost == COST_ABORTED;
     if (cj->st != NULL &&
@@ -16561,7 +16815,8 @@ static void pack_dom_job(void *arg)
                                   new_streams[si].eg_order -
                                       qshift + job->eg_delta[si],
                                   new_streams[si].count_order,
-                                  qshift, NULL, NULL) == UINT64_MAX)
+                                  qshift, NULL, NULL, NULL, NULL,
+                                  NULL) == UINT64_MAX)
                 memset(dfreq, 0,
                        (size_t)nctx2 * nsyms * sizeof(uint16_t));
             /* Keep the frame winner's frequencies for the
@@ -17077,6 +17332,30 @@ static void tables_init(void)
         fad_inv[f] = f < 2 ? 262144u
                            : (262144u + (uint32_t)f - 1u) /
                                  (uint32_t)f;
+    /* v0.86 xlogx bound tables (see xlogx_lb). */
+    {
+        int x, i;
+        for (x = 0; x <= 8192; x++) {
+            double v = x ? (double)x * log2((double)x) *
+                               (double)COST_SCALE
+                         : 0.0;
+            xlogx_lb_tab[x] =
+                v > 2.0 ? (uint64_t)(v - 2.0) : 0;
+            xlogx_ub_tab[x] = (uint64_t)v + 3u;
+        }
+        for (i = 0; i < 4096; i++) {
+            double lo = log2(1.0 + (double)i / 4096.0) *
+                        (double)COST_SCALE;
+            double hi = i == 4095
+                            ? (double)COST_SCALE
+                            : log2(1.0 +
+                                   (double)(i + 1) / 4096.0) *
+                                  (double)COST_SCALE;
+            log2frac_lb[i] =
+                lo > 1.0 ? (uint32_t)(lo - 1.0) : 0;
+            log2frac_ub[i] = (uint32_t)hi + 2u;
+        }
+    }
     /* bits[f] = round((12 - log2 f) * 65536). */
     cost_bits[0] = 0;
     for (f = 1; f <= 4096; f++)
@@ -18197,8 +18476,11 @@ size_t zvx_codec23_encode_frame_hint(const uint8_t *rgb,
                             (size_t)DERIVE_SCRATCH_U32 * sizeof(uint32_t) +
                                 (size_t)DFREQ_U16 *
                                     sizeof(uint16_t) +
-                                (size_t)PRESENT_U16 *
-                                    sizeof(uint16_t));
+                                (size_t)(PRESENT_U16 + 2) *
+                                    sizeof(uint16_t) +
+                                (size_t)(PRESENT_U16 + 16) *
+                                    (sizeof(uint64_t) +
+                                     2 * sizeof(uint32_t)));
                     if (cjobs[njobs].stream_scratch[si2] ==
                         NULL)
                         goto done;
@@ -18264,6 +18546,11 @@ size_t zvx_codec23_encode_frame_hint(const uint8_t *rgb,
                 njobs == 1 && force_scheme[0] < 0 &&
                 force_scheme[1] < 0 && force_scheme[2] < 0 &&
                 force_scheme[3] < 0;
+            /* v0.86 measurement toggle: ZVX_V086_LB=0
+             * restores the v0.85 abort on the same
+             * binary (attribution control). */
+            cjobs[ji].lb_on =
+                getenv("ZVX_V086_LB") == NULL;
         }
         {
             /* Phase 1: old-mode costing + per-stream
@@ -18348,7 +18635,9 @@ size_t zvx_codec23_encode_frame_hint(const uint8_t *rgb,
                  * repays; the abort proof is in sampled
                  * units too (see cost_abort), so sampled
                  * winners and bytes are unchanged. */
-                int abort_ok = njobs == 1;
+                int abort_ok = njobs == 1 &&
+                               getenv("ZVX_V086_NOABORT") ==
+                                   NULL;
                 /* v0.43 flag lo sharing: schemes 4-7 share
                  * their first 4608 context rows exactly
                  * (flagrich x phase), so that part is costed
@@ -18379,6 +18668,10 @@ size_t zvx_codec23_encode_frame_hint(const uint8_t *rgb,
                         atomic_init(
                             &cstate[si2][sc2].ab.partial_qent,
                             0);
+                        atomic_init(
+                            &cstate[si2][sc2].ab.lb_rem_v, 0);
+                        atomic_init(
+                            &cstate[si2][sc2].ab.lb_rem_q, 0);
                         atomic_init(
                             &cstate[si2][sc2].ab.aborted, 0);
                         atomic_init(
@@ -18456,6 +18749,7 @@ size_t zvx_codec23_encode_frame_hint(const uint8_t *rgb,
                                     qshift,
                                 new_streams[0].count_order,
                                 qshift, NULL,
+                                NULL, NULL, NULL,
                                 NULL) == UINT64_MAX)
                             cjobs[0].failed = 1;
                         if (!sampled)
@@ -18620,6 +18914,32 @@ size_t zvx_codec23_encode_frame_hint(const uint8_t *rgb,
                                     chunks[nch].cap =
                                         abort_ok ? &ccap[si2]
                                                  : NULL;
+                                    if (abort_ok &&
+                                        cjobs[ji].present_ok &&
+                                        cjobs[ji].lb_on) {
+                                        chunks[nch].lb_suf =
+                                            cjobs[ji]
+                                                .present_lb_q
+                                                    [si2][sc2] +
+                                            c0;
+                                        chunks[nch].lb_base =
+                                            cjobs[ji]
+                                                .present_lb_base
+                                                    [si2][sc2] +
+                                            c0;
+                                        chunks[nch].lb_coef =
+                                            cjobs[ji]
+                                                .present_lb_coef
+                                                    [si2][sc2] +
+                                            c0;
+                                    } else {
+                                        chunks[nch].lb_suf =
+                                            NULL;
+                                        chunks[nch].lb_base =
+                                            NULL;
+                                        chunks[nch].lb_coef =
+                                            NULL;
+                                    }
                                     nch++;
                                 }
                             }
@@ -18680,6 +19000,65 @@ size_t zvx_codec23_encode_frame_hint(const uint8_t *rgb,
                                 &cstate[si2][sc2]
                                      .ab.partial_qent,
                                 0, memory_order_relaxed);
+                            {
+                                /* v0.86: bound of every
+                                 * row costed this pass
+                                 * (hi rows only when the
+                                 * flag lo rows are shared
+                                 * and seeded exactly). */
+                                uint64_t lbv = 0, lbq = 0;
+                                if (cjobs[0].present_ok &&
+                                    cjobs[0].lb_on &&
+                                    sc2 < new_streams[si2]
+                                              .n_schemes &&
+                                    qpass <
+                                        stream_nquant[si2] &&
+                                    (qpass == 0 ||
+                                     quant_selected[0][si2]
+                                                   [sc2])) {
+                                    int start =
+                                        flag_lo_shared &&
+                                                si2 == 0 &&
+                                                sc2 >= 4
+                                            ? cjobs[0]
+                                                  .present_hi
+                                                      [sc2]
+                                            : 0;
+                                    int eg =
+                                        new_streams[si2]
+                                            .eg_order -
+                                        stream_quant_shift
+                                            [si2]
+                                            [stream_quant_idx
+                                                 [si2][qpass]];
+                                    lbq = cjobs[0]
+                                              .present_lb_q
+                                                  [si2][sc2]
+                                              [start];
+                                    lbv = (sampled ? lbq * 16
+                                                   : lbq) +
+                                          ((uint64_t)cjobs[0]
+                                               .present_lb_base
+                                                   [si2][sc2]
+                                               [start] +
+                                           (uint64_t)eg *
+                                               cjobs[0]
+                                                   .present_lb_coef
+                                                       [si2][sc2]
+                                                   [start]) *
+                                              COST_SCALE;
+                                    if (sampled)
+                                        lbq *= 16;
+                                }
+                                atomic_store_explicit(
+                                    &cstate[si2][sc2]
+                                         .ab.lb_rem_v,
+                                    lbv, memory_order_relaxed);
+                                atomic_store_explicit(
+                                    &cstate[si2][sc2]
+                                         .ab.lb_rem_q,
+                                    lbq, memory_order_relaxed);
+                            }
                             atomic_store_explicit(
                                 &cstate[si2][sc2].ab.aborted, 0,
                                 memory_order_relaxed);
@@ -18876,6 +19255,31 @@ size_t zvx_codec23_encode_frame_hint(const uint8_t *rgb,
                         }
                 }
                 } /* qpass */
+                if (getenv("ZVX_V086_DEBUG") != NULL) {
+                    for (si2 = 0; si2 < 4; si2++)
+                        for (sc2 = 0;
+                             sc2 < new_streams[si2].n_schemes;
+                             sc2++)
+                            fprintf(stderr,
+                                    "v086 si=%d sc=%d cost0=%llu "
+                                    "qent0=%llu table0=%llu "
+                                    "aborted=%d npresent=%d\n",
+                                    si2, sc2,
+                                    (unsigned long long)
+                                        cjobs[0].scheme_cost
+                                            [si2][sc2][0],
+                                    (unsigned long long)
+                                        cjobs[0].scheme_qent
+                                            [si2][sc2][0],
+                                    (unsigned long long)
+                                        cjobs[0].scheme_table
+                                            [si2][sc2][0],
+                                    aborted_scheme[si2][sc2],
+                                    cjobs[0].present_ok
+                                        ? cjobs[0].npresent
+                                              [si2][sc2]
+                                        : -1);
+                }
                 for (si2 = 0; si2 < 4; si2++) {
                     pthread_mutex_destroy(&ccap[si2].lock);
                     for (sc2 = 0; sc2 < 9; sc2++)
@@ -19291,7 +19695,7 @@ size_t zvx_codec23_encode_frame_hint(const uint8_t *rgb,
                                     ? cjobs[ji]
                                           .present[si2][sc]
                                     : NULL,
-                                NULL);
+                                NULL, NULL, NULL, NULL);
                             if (cjobs[ji].present_ok &&
                                 cc != UINT64_MAX) {
                                 uint64_t empty =
@@ -21646,7 +22050,10 @@ static uint64_t __attribute__((aligned(64), hot,
                                   int count_order,
                                   int quant_shift,
                                   const uint16_t *order,
-                                  cost_abort *ab)
+                                  cost_abort *ab,
+                                  const uint64_t *lb_suf,
+                                  const uint32_t *lb_base,
+                                  const uint32_t *lb_coef)
 {
     /* v19: quant_shift > 0 codes every frequency as a
      * multiple of 1 << quant_shift: the allocation below
@@ -21842,26 +22249,64 @@ static uint64_t __attribute__((aligned(64), hot,
     }
 
     uint64_t ab_last_qent = 0, ab_last_table = 0;
+    int ab_last_pos = 0;
     {
     int pos;
     for (pos = 0; pos < nctx; pos++) {
         if (ab != NULL && (pos & 31) == 0) {
             uint64_t dq = qent_tot - ab_last_qent;
             uint64_t dt = table_tot - ab_last_table;
-            uint64_t pv, pq, best, second;
+            uint64_t pv, pq, best, second, lbv, lbq;
             int do_abort = 0;
             ab_last_qent = qent_tot;
             ab_last_table = table_tot;
+            if (lb_suf != NULL) {
+                /* v0.86: subtract the proven bound of
+                 * the rows being added below before
+                 * adding their exact cost (see
+                 * cost_abort). lb_suf/lb_base/lb_coef
+                 * are suffix sums over this chunk's
+                 * present rows: qent bound, and table
+                 * bound bits as base + eg_order*coef. */
+                uint64_t rq = lb_suf[ab_last_pos] -
+                              lb_suf[pos];
+                uint64_t rt =
+                    (uint64_t)(lb_base[ab_last_pos] -
+                               lb_base[pos]) +
+                    (uint64_t)eg_order *
+                        (lb_coef[ab_last_pos] -
+                         lb_coef[pos]);
+                atomic_fetch_sub_explicit(
+                    &ab->lb_rem_v,
+                    (ab->sampled ? rq * 16 : rq) +
+                        rt * COST_SCALE,
+                    memory_order_relaxed);
+                atomic_fetch_sub_explicit(
+                    &ab->lb_rem_q,
+                    ab->sampled ? rq * 16 : rq,
+                    memory_order_relaxed);
+            }
+            ab_last_pos = pos;
             pv = atomic_fetch_add_explicit(
                      &ab->partial_v,
                      ab->sampled ? dq * 16 + dt : dq + dt,
-                     memory_order_relaxed) +
+                     memory_order_acq_rel) +
                  (ab->sampled ? dq * 16 + dt : dq + dt);
             pq = atomic_fetch_add_explicit(
                      &ab->partial_qent,
                      ab->sampled ? dq * 16 : dq,
-                     memory_order_relaxed) +
+                     memory_order_acq_rel) +
                  (ab->sampled ? dq * 16 : dq);
+            lbv = lb_suf != NULL
+                      ? atomic_load_explicit(
+                            &ab->lb_rem_v,
+                            memory_order_acquire)
+                      : 0;
+            lbq = lb_suf != NULL
+                      ? atomic_load_explicit(
+                            &ab->lb_rem_q,
+                            memory_order_acquire)
+                      : 0;
             if (atomic_load_explicit(&ab->aborted,
                                      memory_order_relaxed))
                 do_abort = 1;
@@ -21870,19 +22315,19 @@ static uint64_t __attribute__((aligned(64), hot,
                     ab->cap_best, memory_order_relaxed);
                 second = atomic_load_explicit(
                     ab->cap_second, memory_order_relaxed);
-                if (second != UINT64_MAX && pv > second &&
-                    pq >= best)
+                if (second != UINT64_MAX &&
+                    pv + lbv > second && pq + lbq >= best)
                     do_abort = 1;
             } else {
                 /* Strict > only: the (best, best_sc) pair
                  * is published under a mutex but read
                  * lock-free here, so a stale best_sc could
-                 * misjudge an exact tie; pv over the
-                 * incumbent best cannot win or tie
+                 * misjudge an exact tie; pv + lbv over
+                 * the incumbent best cannot win or tie
                  * regardless. */
                 best = atomic_load_explicit(
                     ab->cap_best, memory_order_relaxed);
-                if (pv > best)
+                if (pv + lbv > best)
                     do_abort = 1;
             }
             if (do_abort) {
@@ -22797,12 +23242,28 @@ static uint64_t __attribute__((aligned(64), hot,
     if (ab != NULL) {
         uint64_t dq = qent_tot - ab_last_qent;
         uint64_t dt = table_tot - ab_last_table;
+        if (lb_suf != NULL) {
+            uint64_t rq = lb_suf[ab_last_pos] - lb_suf[nctx];
+            uint64_t rt =
+                (uint64_t)(lb_base[ab_last_pos] -
+                           lb_base[nctx]) +
+                (uint64_t)eg_order *
+                    (lb_coef[ab_last_pos] - lb_coef[nctx]);
+            atomic_fetch_sub_explicit(
+                &ab->lb_rem_v,
+                (ab->sampled ? rq * 16 : rq) +
+                    rt * COST_SCALE,
+                memory_order_relaxed);
+            atomic_fetch_sub_explicit(
+                &ab->lb_rem_q, ab->sampled ? rq * 16 : rq,
+                memory_order_relaxed);
+        }
         atomic_fetch_add_explicit(
             &ab->partial_v, ab->sampled ? dq * 16 + dt : dq + dt,
-            memory_order_relaxed);
+            memory_order_acq_rel);
         atomic_fetch_add_explicit(
             &ab->partial_qent, ab->sampled ? dq * 16 : dq,
-            memory_order_relaxed);
+            memory_order_acq_rel);
     }
     if (qent_out != NULL)
         *qent_out = qent_tot;

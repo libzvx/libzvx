@@ -11,7 +11,8 @@
  * (pitch segment/lag variants) at encode level 14, v42
  * payload v16 (fine-gain weighted coupling) at encode
  * level 15, v43 payload v17 (FIR weighted coupling) at
- * encode level 16).
+ * encode level 16, v44 payload v18 (segmented FIR
+ * weighted coupling) at encode level 17).
  *
  * A coded audio frame payload replaces raw interleaved PCM
  * (16/24-bit little-endian, as in the audio descriptor) with:
@@ -102,10 +103,20 @@
  *     below) form 0/1, coupling bits 3 are reserved, and
  *     coupling bits 0 remain mode 15; a v16 decoder
  *     rejects mode 15 with nonzero coupling bits, so the
- *     escape is unambiguous. (The mode 17 combination
- *     with nonzero coupling bits is likewise still
- *     rejected and remains reserved.)
- *     Payloads v3/v4/v5/v6/v7/v8/v9/v10/v11/v12/v13/v14/v15/v16/v17 must only be written
+ *     escape is unambiguous. Payload v18 (container
+ *     v44) likewise reuses the payload v16 mode 17
+ *     combination (partition-order field 1, entropy
+ *     field 2) with nonzero coupling bits: coupling
+ *     bits 1/2 select entropy mode 19 (segmented FIR
+ *     weighted coupling, below) form 0/1, coupling
+ *     bits 3 are reserved, and coupling bits 0 remain
+ *     mode 17; a v17 decoder rejects mode 17 with
+ *     nonzero coupling bits, so the escape is
+ *     unambiguous. This was the last reserved escape
+ *     of this kind: both weighted-coupling combinations
+ *     now use nonzero coupling bits for their FIR
+ *     extensions.
+ *     Payloads v3/v4/v5/v6/v7/v8/v9/v10/v11/v12/v13/v14/v15/v16/v17/v18 must only be written
  *     into a container version that postdates them; the
  *     caller gates them via the encode level.
  *   uvarint nsamples (samples per channel, >= 1)
@@ -482,6 +493,38 @@
  * against the level 15 result at encode level 16, so
  * a level-16 frame never regresses against level 15.
  *
+ * Entropy mode 19 (payload v18) is segmented FIR
+ * weighted coupling (stereo only; form in the header
+ * coupling bits, 1 = form 0, 2 = form 1): after the
+ * header and nsamples, three i16 LE gains a, b, c
+ * (each -512..511) per 4096-sample segment
+ * (nseg = ceil(nsamples/4096), derived from nsamples),
+ * then an inner entropy-mode byte (4, 5, 8, 11, 12,
+ * 13, 14 or 16), then two channel substreams in the
+ * inner mode's format coding (base, side) at the
+ * channel depth and depth+1. Form 0 is base = R,
+ * side = L - floor((c*R[i+1] + a*R[i] + b*R[i-1]) /
+ * 128) with the segment's taps; form 1 mirrored;
+ * base[-1] = base[n] = 0 and segment-boundary taps
+ * read the true neighbours; reconstruction is exact.
+ * It is mode 18 with the FIR taps re-fit per segment,
+ * tracking a drifting interchannel gain/delay. The
+ * encoder seeds two candidates per form at the two
+ * mode 18 local optima, coordinate-refines each
+ * segment's taps on the first-difference side proxy
+ * clamped to +/-8 of the seed (unconstrained
+ * per-segment taps overfit the proxy and lost every
+ * suite frame measured), gates trials on a full-frame
+ * proxy gain of at least 2048 units against the
+ * mode 17 gain (skipped when both channels have
+ * wasted low bits, as modes 15/17/18; a form is also
+ * skipped when any side sample falls outside the
+ * depth+1 range; trialled only for
+ * 4096 < nsamples <= 32768, the format itself being
+ * general in nseg), and exact-chooses against the
+ * level 16 result at encode level 17, so a level-17
+ * frame never regresses against level 16.
+ *
  * The encoder exact-costs every predictor (fixed 0..3, LPC
  * orders 4/8/12/16/24/32 at shifts 11/13/15, constant), the
  * Rice parameter(s), the partition order, the coupling mode
@@ -547,8 +590,12 @@
  * weighted coupling mode 18 is trialled after the
  * mode 17 couplings and exact-chosen against the
  * level 15 result, so a level-16 frame never
- * regresses against level 15. Levels 0-15 output is
- * byte-identical to v0.83. */
+ * regresses against level 15. At encode level 17
+ * the segmented FIR weighted coupling mode 19 is
+ * trialled after the mode 18 couplings and
+ * exact-chosen against the level 16 result, so a
+ * level-17 frame never regresses against level 16.
+ * Levels 0-16 output is byte-identical to v0.85. */
 #ifndef ZVX_AUDIO_H
 #define ZVX_AUDIO_H
 
@@ -591,8 +638,10 @@
  * level 13), 15 = payload v16 allowed (mode 17
  * fine-gain weighted coupling; exact choice against
  * level 14), 16 = payload v17 allowed (mode 18 FIR
- * weighted coupling; exact choice against level 15).
- * Levels 0-15 output is byte-identical to v0.83. The
+ * weighted coupling; exact choice against level 15),
+ * 17 = payload v18 allowed (mode 19 segmented FIR
+ * weighted coupling; exact choice against level 16).
+ * Levels 0-16 output is byte-identical to v0.85. The
  * caller
  * must
  * pass the

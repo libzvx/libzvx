@@ -1,6 +1,6 @@
 # ZVX — Zero-loss Video eXtended
 
-## Specification v0.85 (DRAFT)
+## Specification v0.86 (DRAFT)
 
 - **Format name:** ZVX — *Zero-loss Video eXtended*
 - **File extension:** `.zvx`
@@ -8,6 +8,33 @@
 - **Magic bytes:** `ZVX1` (`0x5A 0x56 0x58 0x31`) at offset 0
 - **License:** MIT (see LICENSE)
 - **Status:** DRAFT — open questions marked with [?]. libzvx
+  0.86.0 adds container v44 (written only for streams
+  with audio, every video type; video-only files stay
+  v32 8-bit RGB / v3 HDR/alpha, byte-identical; v1-v43
+  files still decode bit-exact): coded audio payload
+  v18 (entropy mode 19 segmented FIR weighted
+  coupling, section 5) exact-chosen per frame at
+  encode level 17 against payload v17 and older, so
+  no audio frame regresses; levels 0-16
+  byte-identical to 0.85.0. Mode 19 re-fits mode 18's
+  3-tap cross-channel FIR gains (c, a, b)/128 (gains
+  in [-512,511], inner modes 4/5/8/11/12/13/14/16)
+  per 4096-sample segment, signalled by reusing the
+  mode 17 header combination with coupling bits 1/2
+  (form 0/1; 3 reserved), which older decoders
+  reject -- the last reserved escape of this kind.
+  On the audio suite vs level 16: piano 24-bit -788
+  bytes (-0.090%), live-room -36 bytes, suite
+  aggregate -824 bytes (-0.015%), zero on the rest,
+  piano 24-bit ~0.940x FLAC-12 (derived); level-17
+  encode 1.12-1.37x level 16 stereo disclosed,
+  decode ~unchanged. Video: proven-lower-bound
+  scheme-costing abort, byte-identical output;
+  footage encode CPU 0.931x 0.85.0 single-thread
+  (0.932x same-binary control, 0.927x default
+  threads), texture 0.931x, noise 0.861x, pan/ball
+  neutral disclosed; bench sizes unchanged (footage
+  24,831,859 bytes, 29.94% of raw, 0.85x FFV1).
   0.85.0 is speed recovery only, bitstream unchanged,
   every output byte-identical to 0.84.0 (containers stay
   v43 with audio, v32/v3 video-only): audio the mode-18 FIR gain proxy (wa_fir_proxy, 2,764 evaluations per stereo frame, the only scalar proxy scan left) is now AVX2-vectorised with identical integer terms and identical abort points/returns, and its exact int32 admission bound is widened from the fixed |a|+|b|+|c| <= 255 to INT32_MAX / max|base| per form, so at 16-bit depths every searched triple takes the int32/AVX2 path; exact, no heuristic skipping, decoder untouched.
@@ -877,7 +904,7 @@ All integers are little-endian. A `.zvx` file is:
 [ Frame ... ] [ Metadata (only if chapters exist) ] [ Index ] [ Footer ]
 ```
 
-Container v24-v43 pack the header/descriptors/frame headers/
+Container v24-v44 pack the header/descriptors/frame headers/
 index/footer (§3.1-3.5); containers <= v23 use the fixed
 8-byte header, 24-byte video descriptor and 8-byte audio
 descriptor described there.
@@ -887,7 +914,7 @@ and v0.3 files end after the last frame (no trailer).
 
 ### 3.1 File header
 
-Container v24-v43 header (6 bytes): magic (4), version (1),
+Container v24-v44 header (6 bytes): magic (4), version (1),
 flags (1; bit 0 has audio, other bits reserved and
 must be zero). Containers <= v23: 8 bytes (magic, version,
 flags, u16 header size = 8).
@@ -895,20 +922,20 @@ flags, u16 header size = 8).
 | Field | Size | Value |
 |---|---|---|
 | magic | 4 bytes | `ZVX1` |
-| version | 1 byte | `43` (files with audio written by v0.84/v0.85, any depth/alpha; `42` files with audio written by v0.78-v0.83, any depth/alpha; `41` files with audio written by v0.75-v0.77, any depth/alpha; `40` files with audio written by v0.73/v0.74, any depth/alpha; `39` files with audio written by v0.71/v0.72, any depth/alpha; `38` files with audio written by v0.70, any depth/alpha; `37` files with audio written by v0.68/v0.69, any depth/alpha; `36` files with audio written by v0.66/v0.67, any depth/alpha; `35` files with audio written by v0.63/v0.64/v0.65, any depth/alpha; `34` files with audio written by v0.61/v0.62, any depth/alpha; `33` files with audio written by v0.59/v0.60, any depth/alpha; `32` 8-bit RGB files written by v0.58, with or without audio, and video-only 8-bit RGB written by v0.59-v0.85; `31` files with audio written by v0.56/v0.57, any depth/alpha, and HDR/alpha with audio written by v0.58; `30` 8-bit RGB files written by v0.55, with or without audio, and video-only 8-bit RGB written by v0.56; `29` files with audio written by v0.53/v0.54, any depth/alpha, and HDR/alpha with audio written by v0.55; `28` files with audio written by v0.51/v0.52; `27` files with audio written by v0.50; `26` files with audio written by v0.49; `25` 8-bit RGB files written by v0.47/v0.48 and video-only v0.49; `24` v0.45/v0.46; `23` v0.44, `22` v0.42/v0.43, `21` v0.40/v0.41, `20` v0.38/v0.39, `19` v0.36/v0.37, `18` v0.34/v0.35, `17` v0.31-v0.33, `16` v0.30, `15` v0.29, `14` v0.28, `13` v0.26/v0.27, `12` v0.19-v0.25, `11` v0.18, `10` v0.16/v0.17, `9` v0.15, `8` v0.13/v0.14, `7` v0.12, `6` v0.11, `5` v0.10, `4` v0.8/v0.9, `3` for HDR or alpha, `2` for v0.3 files, `1` for v0.2 files) |
+| version | 1 byte | `44` (files with audio written by v0.86, any depth/alpha; `43` files with audio written by v0.84/v0.85, any depth/alpha; `42` files with audio written by v0.78-v0.83, any depth/alpha; `41` files with audio written by v0.75-v0.77, any depth/alpha; `40` files with audio written by v0.73/v0.74, any depth/alpha; `39` files with audio written by v0.71/v0.72, any depth/alpha; `38` files with audio written by v0.70, any depth/alpha; `37` files with audio written by v0.68/v0.69, any depth/alpha; `36` files with audio written by v0.66/v0.67, any depth/alpha; `35` files with audio written by v0.63/v0.64/v0.65, any depth/alpha; `34` files with audio written by v0.61/v0.62, any depth/alpha; `33` files with audio written by v0.59/v0.60, any depth/alpha; `32` 8-bit RGB files written by v0.58, with or without audio, and video-only 8-bit RGB written by v0.59-v0.86; `31` files with audio written by v0.56/v0.57, any depth/alpha, and HDR/alpha with audio written by v0.58; `30` 8-bit RGB files written by v0.55, with or without audio, and video-only 8-bit RGB written by v0.56; `29` files with audio written by v0.53/v0.54, any depth/alpha, and HDR/alpha with audio written by v0.55; `28` files with audio written by v0.51/v0.52; `27` files with audio written by v0.50; `26` files with audio written by v0.49; `25` 8-bit RGB files written by v0.47/v0.48 and video-only v0.49; `24` v0.45/v0.46; `23` v0.44, `22` v0.42/v0.43, `21` v0.40/v0.41, `20` v0.38/v0.39, `19` v0.36/v0.37, `18` v0.34/v0.35, `17` v0.31-v0.33, `16` v0.30, `15` v0.29, `14` v0.28, `13` v0.26/v0.27, `12` v0.19-v0.25, `11` v0.18, `10` v0.16/v0.17, `9` v0.15, `8` v0.13/v0.14, `7` v0.12, `6` v0.11, `5` v0.10, `4` v0.8/v0.9, `3` for HDR or alpha, `2` for v0.3 files, `1` for v0.2 files) |
 | flags | 1 byte | bit 0: has audio; other bits reserved, must be zero (v24). Containers <= v23: bit 1 has alpha, bit 2 has index |
 | header size | 2 bytes | `8` |
 
 ### 3.2 Stream descriptors
 
-Container v24-v43 video descriptor: uvarint width, height,
+Container v24-v44 video descriptor: uvarint width, height,
 fps_num, fps_den, then one packed byte (bits 0..1 colour,
 2..3 depth index 8/10/12/16, 4..5 transfer, 6 alpha,
 7 reserved zero). v24/v25 are defined only for 8-bit RGB
 without alpha (transfer <= 2; v30/v32 likewise); other
-combinations are corrupt. v26-v29, v31, v33, v34, v35, v36, v37, v38, v39, v40, v41, v42 and v43
+combinations are corrupt. v26-v29, v31, v33, v34, v35, v36, v37, v38, v39, v40, v41, v42, v43 and v44
 carry every depth/alpha combination (colour must still be RGB,
-transfer <= 2). Container v24-v43 audio
+transfer <= 2). Container v24-v44 audio
 descriptor (audio flag set):
 uvarint sample_rate, then one packed byte (bits 0..5
 channels-1 for 1..63 channels, value 63 = escape followed
@@ -941,7 +968,7 @@ Audio descriptor (8 bytes, containers <= v23, present only when the audio flag i
 
 ### 3.3 Frame data
 
-In container v24-v43 each frame starts with a packed header:
+In container v24-v44 each frame starts with a packed header:
 one uvarint `(payload_len << 2) | tag` (tag bit 0 = audio,
 bit 1 = explicit frame number), followed by a uvarint
 frame_no only when tag bit 1 is set. Frame numbers are
@@ -987,11 +1014,13 @@ for every video type, written only for streams with
 audio: the v25 payload codec for 8-bit RGB, the v3
 payload codec for HDR/alpha, and coded audio payload
 v8 (section 5); video-only streams stay v32/v3.
-Container v43 is the same framing for every video
+Container v44 is the same framing for every video
 type, written only for streams with audio: the v25
 payload codec for 8-bit RGB, the v3 payload codec for
-HDR/alpha, and coded audio payload v17 (section 5);
-video-only streams stay v32/v3. Container v42 is the
+HDR/alpha, and coded audio payload v18 (section 5);
+video-only streams stay v32/v3. Container v43 is the
+same framing with coded audio payload v17 (section 5),
+likewise audio-only. Container v42 is the
 same framing with coded audio payload v16 (section 5),
 likewise audio-only. Container v41 is the same framing
 with coded audio payload v15 (section 5), likewise
@@ -1195,7 +1224,7 @@ In containers <= v22 each frame starts with a 12-byte header:
 - Video payload (v2, container version 2): the same, without the
   `bit_depth` / `has_alpha` / `reserved` bytes (9-byte payload
   header instead of 12); always 8-bit RGB.
-- Audio payload: raw PCM bytes, or (container v25-v43) a coded
+- Audio payload: raw PCM bytes, or (container v25-v44) a coded
   payload as in section 5. `zvxenc` writes audio in
   16384-sample-per-channel frames.
 
@@ -1209,7 +1238,7 @@ layout is:
 [ Frame ... ] [ Metadata (only if chapters exist) ] [ Index ] [ Footer ]
 ```
 
-Packed index + footer (container v24-v43): entries tile the
+Packed index + footer (container v24-v44): entries tile the
 frame region exactly (first entry at the first frame, each
 next entry where the previous frame ended, last frame
 ending at the trailer; no entries only when the frame
@@ -1226,7 +1255,7 @@ length. The reader validates exact tiling, exact region
 consumption and cross-checks every entry against its frame
 header. Entries that cannot tile (or a write-only stream,
 where the frame-region start cannot be peeked) fall back
-to the legacy `ZVXI` index/footer inside the v24-v43 file;
+to the legacy `ZVXI` index/footer inside the v24-v44 file;
 the reader tells it apart by the magic plus the legacy
 index region ending exactly at EOF-16. A structurally
 plausible packed footer whose index/metadata then fails
@@ -1273,7 +1302,7 @@ Legacy index (footer magic `ZVXI`): `u32 count`, then
 A player seeks by reading the footer, loading the index, finding
 the last video keyframe at or before the wanted frame, and decoding
 forward from there. A file without an index trailer (no
-`ZVXJ`/`ZVXI` footer, and for v24-v43 no plausible packed
+`ZVXJ`/`ZVXI` footer, and for v24-v44 no plausible packed
 footer) has no index (older files); that is not an error.
 Readers must validate the offsets and counts (index_count
 <= 10,000,000, every entry must point at a frame inside
@@ -2357,7 +2386,8 @@ u32 tile_w, u32 tile_h, u8 tile_flags, then pixel data
   v16 decoder rejects mode 15 with nonzero coupling
   bits, so the escape is unambiguous; the mode 17
   combination with nonzero coupling bits stays
-  rejected/reserved). Entropy mode 18 is FIR weighted
+  rejected/reserved in v43 -- container v44 uses it
+  for mode 19, below). Entropy mode 18 is FIR weighted
   coupling (stereo only): three i16 little-endian
   gains a, b, c, each in [-512,511] (other values are
   corrupt), an entropy-mode byte (4, 5, 8, 11, 12, 13,
@@ -2384,6 +2414,49 @@ u32 tile_w, u32 tile_h, u8 tile_flags, then pixel data
   finished payload, so a v43 frame never regresses
   against payload v16 either; encode levels 0-15 are
   byte-identical to v0.83.
+
+- Container v44: payload v18 header (bits 7 and 6 set,
+  partition-order field 1, entropy field 2 -- the mode
+  17 combination -- with coupling bits 1 or 2 selecting
+  entropy mode 19 form 0 or 1; coupling bits 0 remain
+  mode 17 and coupling bits 3 are reserved/corrupt; a
+  v17 decoder rejects mode 17 with nonzero coupling
+  bits, so the escape is unambiguous; this was the
+  last reserved escape of this kind). Entropy mode 19
+  is segmented FIR weighted coupling (stereo only):
+  three i16 little-endian gains a, b, c, each in
+  [-512,511] (other values are corrupt), per
+  4096-sample segment (nseg = ceil(nsamples/4096),
+  derived from nsamples; a payload too short for the
+  6*nseg+1 gain/inner-mode header is corrupt), an
+  entropy-mode byte (4, 5, 8, 11, 12, 13, 14 or 16;
+  other values are corrupt), then two channel
+  substreams in the inner mode's format coding
+  (base, side) at the channel depth and depth+1,
+  where form 0 is base = R, side = L - floor((c*R[i+1]
+  + a*R[i] + b*R[i-1])/128) with the segment's taps
+  and form 1 is base = L, side = R - floor((c*L[i+1]
+  + a*L[i] + b*L[i-1])/128), with base[-1] = base[n]
+  = 0 and segment-boundary taps reading the true
+  neighbours; reconstruction is exact and the decoder
+  validates the gain ranges, inner mode and
+  reconstructed channel range as for modes 15/17/18.
+  The encoder seeds two candidates per form at the
+  two mode 18 local optima, coordinate-refines each
+  segment's taps on the first-difference side proxy
+  clamped to +/-8 of the seed (unconstrained
+  per-segment taps overfit the proxy and lost every
+  suite frame measured), exact-trials candidates
+  whose full-frame proxy gain against the mode 17
+  gain is at least 2048 units (skipped when both
+  channels have wasted low bits, as modes 15/17/18,
+  a form is skipped when any side sample falls
+  outside the depth+1 range, and trialled only for
+  4096 < nsamples <= 32768) at encode level 17, runs
+  the payload-v17 trials first, and emits the
+  smallest finished payload, so a v44 frame never
+  regresses against payload v17 either; encode
+  levels 0-16 are byte-identical to v0.85.
 
 ## 6. Tools
 
