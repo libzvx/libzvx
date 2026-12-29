@@ -8332,6 +8332,30 @@ static void gate_estimates(const gate_state *gs, uint32_t tw,
 {
     double scale = (double)tw * (double)th / (double)gs->sampled;
     int dom, kind, ch;
+    /* v0.88 encode speed: aliased channel histograms
+     * (Gdiff ch0 = RGB ch1, Rdiff ch0 = RGB ch0, Ylift
+     * ch1 = Gdiff ch1) had their entropy sum recomputed
+     * for every domain that reads them -- the same
+     * present scan and log2 terms over the same array.
+     * Cache the per-histogram (bits, distinct) by array
+     * pointer within this call; the cached double is the
+     * identical value the recomputation produced; est[]
+     * sums the same per-histogram subtotals (regrouped,
+     * so a last-ulp difference vs the uncached sum is
+     * possible in principle -- byte-identical on every
+     * differential; worst case a near-tie ranking flip,
+     * still valid lossless).
+     * ZVX_V088_GATECACHE=0 disables (measurement). */
+    struct {
+        const uint32_t *hh;
+        double bits;
+        int distinct;
+    } hcache[30];
+    int nhcache = 0;
+    static _Thread_local int v088_gatecache_on = -1;
+    if (v088_gatecache_on < 0)
+        v088_gatecache_on =
+            getenv("ZVX_V088_GATECACHE") == NULL;
     for (dom = 0; dom < ZVX_NDOM; dom++) {
         double bits = 0.0;
         int distinct = 0;
@@ -8353,6 +8377,18 @@ static void gate_estimates(const gate_state *gs, uint32_t tw,
                                     ? gs->hist[DOM_GDIFF][kind][ch]
                                     : gs->hist[dom][kind][ch];
                 double total;
+                double hbits = 0.0;
+                int hdistinct = 0, ci;
+                if (v088_gatecache_on) {
+                    for (ci = 0; ci < nhcache; ci++)
+                        if (hcache[ci].hh == hh)
+                            break;
+                    if (ci < nhcache) {
+                        bits += hcache[ci].bits;
+                        distinct += hcache[ci].distinct;
+                        continue;
+                    }
+                }
                 uint64_t total_i = 0;
                 int s2, j, npresent;
                 /* Present list from the total scan (v0.23):
@@ -8372,9 +8408,17 @@ static void gate_estimates(const gate_state *gs, uint32_t tw,
                     continue;
                 for (j = 0; j < npresent; j++) {
                     s2 = present[j];
-                    distinct++;
-                    bits -= (double)hh[s2] *
-                            log2((double)hh[s2] / total);
+                    hdistinct++;
+                    hbits -= (double)hh[s2] *
+                             log2((double)hh[s2] / total);
+                }
+                bits += hbits;
+                distinct += hdistinct;
+                if (v088_gatecache_on && nhcache < 30) {
+                    hcache[nhcache].hh = hh;
+                    hcache[nhcache].bits = hbits;
+                    hcache[nhcache].distinct = hdistinct;
+                    nhcache++;
                 }
             }
         }

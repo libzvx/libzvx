@@ -1955,13 +1955,15 @@ typedef struct {
     /* Packed per-context state: low 16 bits probability,
      * high 16 bits adaptation count (capped at 255). One
      * load/store per update instead of two arrays. */
-    uint32_t pc[1650]; /* mode 5: 1536 + 114 parents */
+    uint32_t pc[2434]; /* mode 6: 2304 + 130 parents */
     int mode;                 /* entropy mode 2, 3, 4 or 5 */
     int64_t prev_r, prev2_r, prev3_r, prev4_r;
     uint64_t prev_zz;
 } adapt_state;
 
 #define ADAPT5_PARENT_BASE 1536
+#define ADAPT6_PARENT_BASE 2304
+#define ADAPT7_PARENT_BASE 1500
 /* Parent contexts (modes 4/5): a coarser bank of 114
  * contexts after the mode's own (base 1008 in mode 4,
  * 1536 in mode 5): flag base + pc, sign base + 8 + pc * 3
@@ -1975,54 +1977,80 @@ typedef struct {
 static void adapt_init(adapt_state *st, int mode)
 {
     /* Only the contexts the mode can reach are initialised:
-     * mode 2 uses [0,272), mode 3 [0,784), mode 4 all
-     * (including the parent bank). */
-    int i, pc, pos, base = mode == 2 ? 64 : 352;
-    int nctx = mode == 2 ? 272 : mode == 3 ? 784 : ADAPT_NCTX;
-    if (mode == 5)
-        nctx = ADAPT5_PARENT_BASE + 114;
+     * mode 2 uses [0,272), mode 3 [0,784), mode 4
+     * [0,1122), mode 5 [0,1650), mode 6 [0,2434),
+     * mode 7 [0,1630). Modes 6/7 (payload v19) are the
+     * mode 5/4 context layouts with pc = min(bitlen of
+     * the previous residual, 11) instead of 7: flag
+     * [0,384)/[0,192), sign [384,1032)/[192,516), class
+     * [1032,1464)/[516,660), lower [1464,2304)/
+     * [660,1500), parents [2304,2434)/[1500,1630) in
+     * flag/sign/class/lower order as modes 5/4. Mix,
+     * rate schedule and initial probabilities are the
+     * mode 5/4 ones (flag init extended by pc). */
+    int i, pc, pos;
+    int nctx = mode == 2 ? 272 : mode == 3 ? 784
+               : mode == 4 ? ADAPT_NCTX
+               : mode == 5 ? ADAPT5_PARENT_BASE + 114
+               : mode == 6 ? ADAPT6_PARENT_BASE + 130
+                           : ADAPT7_PARENT_BASE + 130;
+    int npc = mode >= 6 ? 12 : 8;
     st->mode = mode;
     st->prev_r = st->prev2_r = st->prev3_r = st->prev4_r = 0;
     st->prev_zz = 0;
     for (i = 0; i < nctx; i++)
         st->pc[i] = 2048;
-    if (mode != 5)
-        for (pc = 0; pc < 8; pc++)
+    if (mode == 5 || mode == 6) {
+        static const int flag_init5[12] = {
+            3000, 2200, 1400, 900, 600, 450,
+            350, 300, 250, 220, 200, 180
+        };
+        int cbase = mode == 5 ? 688 : 1032;
+        int pbase = mode == 5 ? ADAPT5_PARENT_BASE
+                               : ADAPT6_PARENT_BASE;
+        int q, z;
+        for (q = 0; q < npc; q++)
+            for (z = 0; z < 32; z++)
+                st->pc[q * 32 + z] = (uint32_t)flag_init5[q];
+        for (pc = 0; pc < npc; pc++)
+            for (pos = 0; pos < 12; pos++) {
+                int v = pos == 0 ? 1536 : pos == 1 ? 1024 :
+                        pos == 2 ? 768 : 512;
+                st->pc[cbase + (pc * 12 + pos) * 3] =
+                    (uint32_t)v;
+                st->pc[cbase + (pc * 12 + pos) * 3 + 1] =
+                    (uint32_t)v;
+                st->pc[cbase + (pc * 12 + pos) * 3 + 2] =
+                    (uint32_t)v;
+            }
+        for (q = 0; q < 12; q++)
+            st->pc[pbase + (mode == 5 ? 32 : 48) + q] =
+                (uint32_t)(q == 0 ? 1536 : q == 1 ? 1024 :
+                           q == 2 ? 768 : 512);
+        return;
+    }
+    {
+        int base = mode == 2 ? 64 : mode == 7 ? 516 : 352;
+        for (pc = 0; pc < npc; pc++)
             for (pos = 0; pos < 12; pos++)
                 st->pc[base + pc * 12 + pos] =
                     (uint32_t)(pos == 0 ? 1536 :
                                pos == 1 ? 1024 :
                                pos == 2 ? 768 : 512);
-    if (mode == 5) {
-        static const int flag_init5[8] = { 3000, 2200, 1400, 900,
-                                           600, 450, 350, 300 };
-        int q, z;
-        for (q = 0; q < 8; q++)
-            for (z = 0; z < 32; z++)
-                st->pc[q * 32 + z] = (uint32_t)flag_init5[q];
-        for (pc = 0; pc < 8; pc++)
-            for (pos = 0; pos < 12; pos++) {
-                int v = pos == 0 ? 1536 : pos == 1 ? 1024 :
-                        pos == 2 ? 768 : 512;
-                st->pc[688 + (pc * 12 + pos) * 3] = (uint32_t)v;
-                st->pc[688 + (pc * 12 + pos) * 3 + 1] = (uint32_t)v;
-                st->pc[688 + (pc * 12 + pos) * 3 + 2] = (uint32_t)v;
-            }
-        for (q = 0; q < 12; q++)
-            st->pc[ADAPT5_PARENT_BASE + 32 + q] =
-                (uint32_t)(q == 0 ? 1536 : q == 1 ? 1024 :
-                           q == 2 ? 768 : 512);
-        return;
     }
-    if (mode == 4) {
-        static const int flag_init[8] = { 3000, 2200, 1400, 900,
-                                          600, 450, 350, 300 };
+    if (mode == 4 || mode == 7) {
+        static const int flag_init[12] = {
+            3000, 2200, 1400, 900, 600, 450,
+            350, 300, 250, 220, 200, 180
+        };
+        int pbase = mode == 4 ? ADAPT_PARENT_BASE
+                               : ADAPT7_PARENT_BASE;
         int q, z;
-        for (q = 0; q < 8; q++)
+        for (q = 0; q < npc; q++)
             for (z = 0; z < 16; z++)
                 st->pc[q * 16 + z] = (uint32_t)flag_init[q];
         for (q = 0; q < 12; q++)
-            st->pc[ADAPT_PARENT_BASE + 32 + q] =
+            st->pc[pbase + (mode == 4 ? 32 : 48) + q] =
                 (uint32_t)(q == 0 ? 1536 :
                            q == 1 ? 1024 :
                            q == 2 ? 768 : 512);
@@ -2151,8 +2179,8 @@ static AUDIO_ALWAYS_INLINE int adapt5_mix(int p, int pp, int c)
         int p = (int)(w & 0xffffu);                                   \
         int c = (int)(w >> 16);                                       \
         uint32_t wp = MODE >= 4 ? st->pc[par] : 0;                    \
-        int mp = MODE == 5 ? adapt5_mix(p, (int)(wp & 0xffffu), c)        \
-                 : MODE == 4                                          \
+        int mp = MODE == 5 || MODE == 6 ? adapt5_mix(p, (int)(wp & 0xffffu), c) \
+                 : MODE == 4 || MODE == 7                                          \
                      ? (p * 4 + (int)(wp & 0xffffu)) / 5              \
                      : p;                                             \
         uint32_t split = ae->low +                                    \
@@ -2224,6 +2252,8 @@ AE_BIT_FN(ae_bit2, 2)
 AE_BIT_FN(ae_bit3, 3)
 AE_BIT_FN(ae_bit4, 4)
 AE_BIT_FN(ae_bit5, 5)
+AE_BIT_FN(ae_bit6, 6)
+AE_BIT_FN(ae_bit7, 7)
 #undef AE_BIT_FN
 
 /* ---- Exact adaptive trial costing (v0.62, encode speed
@@ -2619,8 +2649,8 @@ static const uint32_t adapt_logtab[4097] = {
         int p = (int)(w & 0xffffu);                                  \
         int c = (int)(w >> 16);                                      \
         uint32_t wp = MODE >= 4 ? st->pc[par] : 0;                   \
-        int mp = MODE == 5 ? adapt5_mix(p, (int)(wp & 0xffffu), c)   \
-                 : MODE == 4                                         \
+        int mp = MODE == 5 || MODE == 6 ? adapt5_mix(p, (int)(wp & 0xffffu), c) \
+                 : MODE == 4 || MODE == 7                                         \
                      ? (p * 4 + (int)(wp & 0xffffu)) / 5             \
                      : p;                                            \
         ae->acc += adapt_logtab[bit ? mp : 4096 - mp];               \
@@ -2670,6 +2700,8 @@ COST_BIT_FN(cost_bit2, 2)
 COST_BIT_FN(cost_bit3, 3)
 COST_BIT_FN(cost_bit4, 4)
 COST_BIT_FN(cost_bit5, 5)
+COST_BIT_FN(cost_bit6, 6)
+COST_BIT_FN(cost_bit7, 7)
 #undef COST_BIT_FN
 
 static size_t ae_finish(arith_enc *ae)
@@ -2875,9 +2907,9 @@ static int adapt_coef_rev_setup(const int16_t *coef, int order,
         int c_ = (int)(w_ >> 16);                                     \
         int par_ = (PAR);                                             \
         uint32_t wp_ = MODE >= 4 ? pcarr[par_] : 0;                   \
-        int mp_ = MODE == 5                                           \
+        int mp_ = MODE == 5 || MODE == 6                              \
                       ? adapt5_mix(p_, (int)(wp_ & 0xffffu), c_)      \
-                  : MODE == 4                                         \
+                  : MODE == 4 || MODE == 7                                         \
                       ? (p_ * 4 + (int)(wp_ & 0xffffu)) / 5           \
                       : p_;                                           \
         uint32_t split_ = d_low +                                     \
@@ -3001,40 +3033,40 @@ static int adapt_coef_rev_setup(const int16_t *coef, int order,
             int flag_bit;                                             \
             AD_BIT_LOCAL(MODE,                                        \
                          MODE == 2 ? pc * 2 + ((zpat >> 3) & 1)       \
-                         : MODE == 5                                  \
+                         : MODE == 5 || MODE == 6                     \
                              ? (pc * 16 + zpat) * 2 + (pc2 >= 3)      \
                                    : pc * 16 + zpat,                  \
-                         (MODE == 5 ? 1536 : 1008) + pc, 0,           \
+                         (MODE == 6 ? 2304 : MODE == 5 ? 1536 : MODE == 7 ? 1500 : 1008) + pc, 0,           \
                          flag_bit);                                   \
             if (flag_bit) {                                           \
                 r = 0;                                                \
             } else {                                                  \
                 int sign, blm1 = 0, j;                                \
                 uint64_t m;                                           \
-                int cbase = MODE == 5                                 \
-                    ? 688 + (pc * 12) * 3 +                           \
-                          (pc2 > pc ? 2 : pc2 < pc ? 0 : 1)           \
-                    : (MODE == 2 ? 64 : 352) + pc * 12;               \
-                int cstep = MODE == 5 ? 3 : 1;                        \
-                int lbase = MODE == 5 ? 976 + pc * 70                 \
+                int cbase = MODE == 5 || MODE == 6                     \
+                    ? (MODE == 6 ? 1032 : 688) + (pc * 12) * 3 + (pc2 > pc ? 2 : pc2 < pc ? 0 : 1) \
+                    : (MODE == 2 ? 64 : MODE == 7 ? 516 : 352) + pc * 12;               \
+                int cstep = MODE == 5 || MODE == 6 ? 3 : 1;                        \
+                int lbase = MODE == 6 ? 1464 + pc * 70                \
+                            : MODE == 5 ? 976 + pc * 70                 \
                             : MODE == 2 ? 160 + pc * 14               \
+                            : MODE == 7 ? 660 + pc * 70               \
                             : MODE >= 4 ? 448 + pc * 70               \
                                         : 448 + pc * 42;              \
                 AD_BIT_LOCAL(MODE,                                    \
                              MODE == 2 ? 16 + pc * 3 + s1             \
-                             : MODE == 5                              \
-                                 ? 256 + (((pc * 3 + s1) * 3 + s2) *  \
-                                          3 + s3) * 2 + (pc2 >= 2)    \
-                                 : 128 + ((pc * 3 + s1) * 3 + s2) * 3 \
+                             : MODE == 5 || MODE == 6                     \
+                                 ? (MODE == 6 ? 384 : 256) + (((pc * 3 + s1) * 3 + s2) * 3 + s3) * 2 + (pc2 >= 2) \
+                                 : (MODE == 7 ? 192 : 128) + ((pc * 3 + s1) * 3 + s2) * 3 \
                                        + s3,                          \
-                             (MODE == 5 ? 1544 : 1016) + pc * 3 + s1, \
+                             (MODE == 6 ? 2316 : MODE == 5 ? 1544 : MODE == 7 ? 1512 : 1016) + pc * 3 + s1, \
                              0, sign);                                \
                 {                                                     \
                     int class_ctx = cbase, cpos = 0;                  \
                 for (;;) {                                            \
                     int class_bit;                                    \
                     AD_BIT_LOCAL(MODE, class_ctx,                     \
-                                 (MODE == 5 ? 1568 : 1040) + cpos,    \
+                                 (MODE == 6 ? 2352 : MODE == 5 ? 1568 : MODE == 7 ? 1548 : 1040) + cpos,    \
                                  0, class_bit);                       \
                     if (!class_bit)                                   \
                         break;                                        \
@@ -3049,7 +3081,7 @@ static int adapt_coef_rev_setup(const int16_t *coef, int order,
                     }                                                 \
                 }                                                     \
                 }                                                     \
-                pc_next = blm1 + 1 > 7 ? 7 : blm1 + 1;                \
+                pc_next = blm1 + 1 > (MODE >= 6 ? 11 : 7) ? (MODE >= 6 ? 11 : 7) : blm1 + 1;                \
                 m = 1ull << blm1;                                     \
                 for (j = blm1 - 1; j >= 0; j--) {                     \
                     int dist = blm1 - 1 - j;                          \
@@ -3065,7 +3097,7 @@ static int adapt_coef_rev_setup(const int16_t *coef, int order,
                                                 5 + (j > 4 ? 4 : j))  \
                                      : lbase + (dist * 2 + hi_bit) *  \
                                                3 + (j > 2 ? 2 : j),   \
-                                 (MODE == 5 ? 1580 : 1052) +          \
+                                 (MODE == 6 ? 2364 : MODE == 5 ? 1580 : MODE == 7 ? 1560 : 1052) +          \
                                      (dist * 2 + hi_bit) * 5 +        \
                                      (j > 4 ? 4 : j),                 \
                                  1, b);                               \
@@ -3149,7 +3181,10 @@ ADAPT_DEC_FN(adapt_dec2, 2, 0)
 ADAPT_DEC_FN(adapt_dec3, 3, 0)
 ADAPT_DEC_FN(adapt_dec4, 4, 0)
 ADAPT_DEC_FN(adapt_dec5, 5, 0)
+ADAPT_DEC_FN(adapt_dec6, 6, 0)
+ADAPT_DEC_FN(adapt_dec7, 7, 0)
 ADAPT_DEC_FN(adapt_dec_pitch4, 4, 1)
+ADAPT_DEC_FN(adapt_dec_pitch7, 7, 1)
 #undef ADAPT_DEC_FN
 
 /* Segmented-adaptive decode (entropy mode 11, payload
@@ -3201,37 +3236,37 @@ ADAPT_DEC_FN(adapt_dec_pitch4, 4, 1)
             int pc_next = 0;                                          \
             int flag_bit;                                             \
             AD_BIT_LOCAL(MODE,                                        \
-                         MODE == 5                                    \
+                         MODE == 5 || MODE == 6                     \
                              ? (pc * 16 + zpat) * 2 + (pc2 >= 3)      \
                                  : pc * 16 + zpat,                    \
-                         (MODE == 5 ? 1536 : 1008) + pc, 0,           \
+                         (MODE == 6 ? 2304 : MODE == 5 ? 1536 : MODE == 7 ? 1500 : 1008) + pc, 0,           \
                          flag_bit);                                   \
             if (flag_bit) {                                           \
                 r = 0;                                                \
             } else {                                                  \
                 int sign, blm1 = 0, j;                                \
                 uint64_t m;                                           \
-                int cbase = MODE == 5                                 \
-                    ? 688 + (pc * 12) * 3 +                           \
-                          (pc2 > pc ? 2 : pc2 < pc ? 0 : 1)           \
-                    : 352 + pc * 12;                                  \
-                int cstep = MODE == 5 ? 3 : 1;                        \
-                int lbase = MODE == 5 ? 976 + pc * 70                 \
+                int cbase = MODE == 5 || MODE == 6                     \
+                    ? (MODE == 6 ? 1032 : 688) + (pc * 12) * 3 + (pc2 > pc ? 2 : pc2 < pc ? 0 : 1) \
+                    : (MODE == 7 ? 516 : 352) + pc * 12;                                  \
+                int cstep = MODE == 5 || MODE == 6 ? 3 : 1;                        \
+                int lbase = MODE == 6 ? 1464 + pc * 70                \
+                            : MODE == 5 ? 976 + pc * 70                 \
+                            : MODE == 7 ? 660 + pc * 70               \
                                       : 448 + pc * 70;                \
                 AD_BIT_LOCAL(MODE,                                    \
-                             MODE == 5                                \
-                                 ? 256 + (((pc * 3 + s1) * 3 + s2) *  \
-                                          3 + s3) * 2 + (pc2 >= 2)    \
-                                 : 128 + ((pc * 3 + s1) * 3 + s2) * 3 \
+                             MODE == 5 || MODE == 6                     \
+                                 ? (MODE == 6 ? 384 : 256) + (((pc * 3 + s1) * 3 + s2) * 3 + s3) * 2 + (pc2 >= 2) \
+                                 : (MODE == 7 ? 192 : 128) + ((pc * 3 + s1) * 3 + s2) * 3 \
                                        + s3,                          \
-                             (MODE == 5 ? 1544 : 1016) + pc * 3 + s1, \
+                             (MODE == 6 ? 2316 : MODE == 5 ? 1544 : MODE == 7 ? 1512 : 1016) + pc * 3 + s1, \
                              0, sign);                                \
                 {                                                     \
                     int class_ctx = cbase, cpos = 0;                  \
                 for (;;) {                                            \
                     int class_bit;                                    \
                     AD_BIT_LOCAL(MODE, class_ctx,                     \
-                                 (MODE == 5 ? 1568 : 1040) + cpos,    \
+                                 (MODE == 6 ? 2352 : MODE == 5 ? 1568 : MODE == 7 ? 1548 : 1040) + cpos,    \
                                  0, class_bit);                       \
                     if (!class_bit)                                   \
                         break;                                        \
@@ -3246,7 +3281,7 @@ ADAPT_DEC_FN(adapt_dec_pitch4, 4, 1)
                     }                                                 \
                 }                                                     \
                 }                                                     \
-                pc_next = blm1 + 1 > 7 ? 7 : blm1 + 1;                \
+                pc_next = blm1 + 1 > (MODE >= 6 ? 11 : 7) ? (MODE >= 6 ? 11 : 7) : blm1 + 1;                \
                 m = 1ull << blm1;                                     \
                 for (j = blm1 - 1; j >= 0; j--) {                     \
                     int dist = blm1 - 1 - j;                          \
@@ -3257,7 +3292,7 @@ ADAPT_DEC_FN(adapt_dec_pitch4, 4, 1)
                     AD_BIT_LOCAL(MODE,                                \
                                  lbase + ((dist * 2 + hi_bit) *       \
                                           5 + (j > 4 ? 4 : j)),       \
-                                 (MODE == 5 ? 1580 : 1052) +          \
+                                 (MODE == 6 ? 2364 : MODE == 5 ? 1580 : MODE == 7 ? 1560 : 1052) +          \
                                      (dist * 2 + hi_bit) * 5 +        \
                                      (j > 4 ? 4 : j),                 \
                                  1, b);                               \
@@ -3329,7 +3364,10 @@ ADAPT_DEC_FN(adapt_dec_pitch4, 4, 1)
     }
 ADAPT_DEC_SEG_FN(adapt_dec_seg4, 4, 0)
 ADAPT_DEC_SEG_FN(adapt_dec_seg5, 5, 0)
+ADAPT_DEC_SEG_FN(adapt_dec_seg6, 6, 0)
+ADAPT_DEC_SEG_FN(adapt_dec_seg7, 7, 0)
 ADAPT_DEC_SEG_FN(adapt_dec_seg_pitch4, 4, 1)
+ADAPT_DEC_SEG_FN(adapt_dec_seg_pitch7, 7, 1)
 #undef ADAPT_DEC_SEG_FN
 #undef AD_BIT_LOCAL
 
@@ -3593,41 +3631,42 @@ static size_t encode_channel_adaptive(const int32_t *x, size_t n,
             if (r == 0) {                                            \
                 AE_BIT(&ae, &st,                                     \
                        MODE == 2 ? pc * 2 + ((zpat >> 3) & 1)        \
-                       : MODE == 5                      \
+                       : MODE == 5 || MODE == 6         \
                            ? (pc * 16 + zpat) * 2 + (pc2 >= 3)       \
                                  : pc * 16 + zpat,                   \
-                       (MODE == 5 ? 1536 : 1008) + pc, 0, 1);        \
+                       (MODE == 6 ? 2304 : MODE == 5 ? 1536 : MODE == 7 ? 1500 : 1008) + pc, 0, 1);        \
             } else {                                                 \
                 uint64_t m = r > 0 ? (uint64_t)r : (uint64_t)(-r);   \
                 int bl = bitlen64(m), j;                             \
-                int cbase = MODE == 5 ? 688 + (pc * 12) * 3 + (pc2 > pc ? 2 : pc2 < pc ? 0 : 1) \
-                                : (MODE == 2 ? 64 : 352) + pc * 12;  \
-                int cstep = MODE == 5 ? 3 : 1;          \
-                int lbase = MODE == 5 ? 976 + pc * 70 \
+                int cbase = MODE == 5 || MODE == 6 ? (MODE == 6 ? 1032 : 688) + (pc * 12) * 3 + (pc2 > pc ? 2 : pc2 < pc ? 0 : 1) \
+                                : (MODE == 2 ? 64 : MODE == 7 ? 516 : 352) + pc * 12;  \
+                int cstep = MODE == 5 || MODE == 6 ? 3 : 1;          \
+                int lbase = MODE == 6 ? 1464 + pc * 70 \
+                            : MODE == 5 ? 976 + pc * 70 \
                             : MODE == 2 ? 160 + pc * 14              \
+                            : MODE == 7 ? 660 + pc * 70              \
                             : MODE >= 4 ? 448 + pc * 70              \
                                         : 448 + pc * 42;             \
-                pc_next = bl > 7 ? 7 : bl;                           \
+                pc_next = bl > (MODE >= 6 ? 11 : 7) ? (MODE >= 6 ? 11 : 7) : bl;                           \
                 AE_BIT(&ae, &st,                                     \
                        MODE == 2 ? pc * 2 + ((zpat >> 3) & 1)        \
-                       : MODE == 5                      \
+                       : MODE == 5 || MODE == 6         \
                            ? (pc * 16 + zpat) * 2 + (pc2 >= 3)       \
                                  : pc * 16 + zpat,                   \
-                       (MODE == 5 ? 1536 : 1008) + pc, 0, 0);        \
+                       (MODE == 6 ? 2304 : MODE == 5 ? 1536 : MODE == 7 ? 1500 : 1008) + pc, 0, 0);        \
                 AE_BIT(&ae, &st,                                     \
                        MODE == 2 ? 16 + pc * 3 + s1                  \
-                       : MODE == 5                      \
-                           ? 256 + (((pc * 3 + s1) * 3 + s2) * 3 +   \
-                                    s3) * 2 + (pc2 >= 2)             \
-                                 : 128 + ((pc * 3 + s1) * 3 + s2) * 3 \
+                       : MODE == 5 || MODE == 6         \
+                           ? (MODE == 6 ? 384 : 256) + (((pc * 3 + s1) * 3 + s2) * 3 + s3) * 2 + (pc2 >= 2) \
+                                 : (MODE == 7 ? 192 : 128) + ((pc * 3 + s1) * 3 + s2) * 3 \
                                        + s3,                         \
-                       (MODE == 5 ? 1544 : 1016) + pc * 3 + s1, 0,   \
+                       (MODE == 6 ? 2316 : MODE == 5 ? 1544 : MODE == 7 ? 1512 : 1016) + pc * 3 + s1, 0,   \
                        r > 0);                                       \
                 {                                                    \
                     int cctx = cbase, dist = 0, cpos = 0;            \
                     for (j = 0; j < bl - 1; j++) {                   \
                         AE_BIT(&ae, &st, cctx,                       \
-                               (MODE == 5 ? 1568 : 1040) + cpos,     \
+                               (MODE == 6 ? 2352 : MODE == 5 ? 1568 : MODE == 7 ? 1548 : 1040) + cpos,     \
                                0, 1);                                \
                         if (j < 11) {                                \
                             cctx += cstep;                           \
@@ -3635,7 +3674,7 @@ static size_t encode_channel_adaptive(const int32_t *x, size_t n,
                         }                                            \
                     }                                                \
                     AE_BIT(&ae, &st, cctx,                           \
-                           (MODE == 5 ? 1568 : 1040) + cpos, 0, 0);  \
+                           (MODE == 6 ? 2352 : MODE == 5 ? 1568 : MODE == 7 ? 1548 : 1040) + cpos, 0, 0);  \
                     for (j = bl - 2; j >= 0; j--) {                  \
                         int hi = (int)((m >> (j + 1)) & 1u);         \
                         AE_BIT(&ae, &st,                             \
@@ -3646,7 +3685,7 @@ static size_t encode_channel_adaptive(const int32_t *x, size_t n,
                                               (j > 4 ? 4 : j))       \
                                    : lbase + (dist * 2 + hi) * 3     \
                                          + (j > 2 ? 2 : j),          \
-                               (MODE == 5 ? 1580 : 1052) +           \
+                               (MODE == 6 ? 2364 : MODE == 5 ? 1580 : MODE == 7 ? 1560 : 1052) +           \
                                    (dist * 2 + hi) * 5 +             \
                                    (j > 4 ? 4 : j),                  \
                                1, (int)((m >> j) & 1u));             \
@@ -3721,6 +3760,10 @@ static size_t encode_channel_adaptive(const int32_t *x, size_t n,
         ADAPT_LOOP(3, ae_bit3, 0);
     else if (mode == 4)
         ADAPT_LOOP(4, ae_bit4, 0);
+    else if (mode == 6)
+        ADAPT_LOOP(6, ae_bit6, 0);
+    else if (mode == 7)
+        ADAPT_LOOP(7, ae_bit7, 0);
     else
         ADAPT_LOOP(5, ae_bit5, 0);
     if (resid != NULL)
@@ -3817,6 +3860,10 @@ static int cost_channel_adaptive(const int32_t *x, size_t n,
             ADAPT_LOOP(3, cost_bit3, 1);
         else if (mode == 4)
             ADAPT_LOOP(4, cost_bit4, 1);
+        else if (mode == 6)
+            ADAPT_LOOP(6, cost_bit6, 1);
+        else if (mode == 7)
+            ADAPT_LOOP(7, cost_bit7, 1);
         else
             ADAPT_LOOP(5, cost_bit5, 1);
         if (resid != NULL)
@@ -4176,7 +4223,7 @@ static size_t encode_channel_seg_adaptive(const int32_t *x,
     if (cap < 1)
         return 0;
     out[pos++] = (uint8_t)(7 | (seg_code << 3) |
-                           (ctx_mode == 5 ? 0x40u : 0u) |
+                           (ctx_mode == 5 || ctx_mode == 6 ? 0x40u : 0u) |
                            (waste > 0 ? 0x80u : 0u));
     if (waste > 0) {
         if (pos + 1 > cap)
@@ -4266,39 +4313,39 @@ static size_t encode_channel_seg_adaptive(const int32_t *x,
             int pc_next = 0;                                          \
             if (r == 0) {                                             \
                 AE_BIT(&ae, &st,                                      \
-                       MODE == 5                                      \
+                       MODE == 5 || MODE == 6                     \
                            ? (pc * 16 + zpat) * 2 + (pc2 >= 3)        \
                                  : pc * 16 + zpat,                    \
-                       (MODE == 5 ? 1536 : 1008) + pc, 0, 1);         \
+                       (MODE == 6 ? 2304 : MODE == 5 ? 1536 : MODE == 7 ? 1500 : 1008) + pc, 0, 1);         \
             } else {                                                  \
                 uint64_t m = r > 0 ? (uint64_t)r : (uint64_t)(-r);    \
                 int bl = bitlen64(m), j;                              \
-                int cbase = MODE == 5                                 \
-                    ? 688 + (pc * 12) * 3 +                           \
-                          (pc2 > pc ? 2 : pc2 < pc ? 0 : 1)           \
-                    : 352 + pc * 12;                                  \
-                int cstep = MODE == 5 ? 3 : 1;                        \
-                int lbase = MODE == 5 ? 976 + pc * 70                 \
+                int cbase = MODE == 5 || MODE == 6                     \
+                    ? (MODE == 6 ? 1032 : 688) + (pc * 12) * 3 + (pc2 > pc ? 2 : pc2 < pc ? 0 : 1) \
+                    : (MODE == 7 ? 516 : 352) + pc * 12;                                  \
+                int cstep = MODE == 5 || MODE == 6 ? 3 : 1;                        \
+                int lbase = MODE == 6 ? 1464 + pc * 70                \
+                            : MODE == 5 ? 976 + pc * 70                 \
+                            : MODE == 7 ? 660 + pc * 70               \
                                       : 448 + pc * 70;                \
-                pc_next = bl > 7 ? 7 : bl;                            \
+                pc_next = bl > (MODE >= 6 ? 11 : 7) ? (MODE >= 6 ? 11 : 7) : bl;                            \
                 AE_BIT(&ae, &st,                                      \
-                       MODE == 5                                      \
+                       MODE == 5 || MODE == 6                     \
                            ? (pc * 16 + zpat) * 2 + (pc2 >= 3)        \
                                  : pc * 16 + zpat,                    \
-                       (MODE == 5 ? 1536 : 1008) + pc, 0, 0);         \
+                       (MODE == 6 ? 2304 : MODE == 5 ? 1536 : MODE == 7 ? 1500 : 1008) + pc, 0, 0);         \
                 AE_BIT(&ae, &st,                                      \
-                       MODE == 5                                      \
-                           ? 256 + (((pc * 3 + s1) * 3 + s2) * 3 +    \
-                                    s3) * 2 + (pc2 >= 2)              \
-                                 : 128 + ((pc * 3 + s1) * 3 + s2) * 3 \
+                       MODE == 5 || MODE == 6                     \
+                           ? (MODE == 6 ? 384 : 256) + (((pc * 3 + s1) * 3 + s2) * 3 + s3) * 2 + (pc2 >= 2) \
+                                 : (MODE == 7 ? 192 : 128) + ((pc * 3 + s1) * 3 + s2) * 3 \
                                        + s3,                          \
-                       (MODE == 5 ? 1544 : 1016) + pc * 3 + s1, 0,    \
+                       (MODE == 6 ? 2316 : MODE == 5 ? 1544 : MODE == 7 ? 1512 : 1016) + pc * 3 + s1, 0,    \
                        r > 0);                                        \
                 {                                                     \
                     int cctx = cbase, dist = 0, cpos = 0;             \
                     for (j = 0; j < bl - 1; j++) {                    \
                         AE_BIT(&ae, &st, cctx,                        \
-                               (MODE == 5 ? 1568 : 1040) + cpos,      \
+                               (MODE == 6 ? 2352 : MODE == 5 ? 1568 : MODE == 7 ? 1548 : 1040) + cpos,      \
                                0, 1);                                 \
                         if (j < 11) {                                 \
                             cctx += cstep;                            \
@@ -4306,13 +4353,13 @@ static size_t encode_channel_seg_adaptive(const int32_t *x,
                         }                                             \
                     }                                                 \
                     AE_BIT(&ae, &st, cctx,                            \
-                           (MODE == 5 ? 1568 : 1040) + cpos, 0, 0);   \
+                           (MODE == 6 ? 2352 : MODE == 5 ? 1568 : MODE == 7 ? 1548 : 1040) + cpos, 0, 0);   \
                     for (j = bl - 2; j >= 0; j--) {                   \
                         int hi = (int)((m >> (j + 1)) & 1u);          \
                         AE_BIT(&ae, &st,                              \
                                lbase + ((dist * 2 + hi) * 5 +         \
                                         (j > 4 ? 4 : j)),             \
-                               (MODE == 5 ? 1580 : 1052) +            \
+                               (MODE == 6 ? 2364 : MODE == 5 ? 1580 : MODE == 7 ? 1560 : 1052) +            \
                                    (dist * 2 + hi) * 5 +              \
                                    (j > 4 ? 4 : j),                   \
                                1, (int)((m >> j) & 1u));              \
@@ -4366,6 +4413,10 @@ static size_t encode_channel_seg_adaptive(const int32_t *x,
     } while (0)
     if (ctx_mode == 5)
         SEG_ADAPT_LOOP(5, ae_bit5, 0);
+    else if (ctx_mode == 6)
+        SEG_ADAPT_LOOP(6, ae_bit6, 0);
+    else if (ctx_mode == 7)
+        SEG_ADAPT_LOOP(7, ae_bit7, 0);
     else
         SEG_ADAPT_LOOP(4, ae_bit4, 0);
     if (ae_finish(&ae) == 0)
@@ -4447,6 +4498,10 @@ static int cost_channel_seg_adaptive(const int32_t *x,
     ae.err = 0;
     if (ctx_mode == 5)
         SEG_ADAPT_LOOP(5, cost_bit5, 1);
+    else if (ctx_mode == 6)
+        SEG_ADAPT_LOOP(6, cost_bit6, 1);
+    else if (ctx_mode == 7)
+        SEG_ADAPT_LOOP(7, cost_bit7, 1);
     else
         SEG_ADAPT_LOOP(4, cost_bit4, 1);
     acc_lo = ae.acc > ae.pending ? ae.acc - ae.pending : 0;
@@ -5530,7 +5585,7 @@ typedef struct {
     int64_t *f;     /* kind 1: filtered residuals */
     int f_owned;    /* free f in pitch_trial_state_clear */
     size_t prefix, nseg;
-    int waste, depth, taps3, variant_byte;
+    int waste, depth, taps3, variant_byte, ctx_mode;
     int lags[128];
     int gains[128][3];
     int seg3[128];
@@ -5590,11 +5645,13 @@ static size_t pitch_trial_emit(pitch_trial_state *st,
     }
     w = encode_channel_adaptive(x, n, st->depth, st->cand,
                                 out + st->prefix,
-                                w_max + 4 - st->prefix, 4,
+                                w_max + 4 - st->prefix,
+                                st->ctx_mode,
                                 w_max - st->prefix, st->f,
                                 &done_flag, NULL, NULL,
                                 delta_out);
-    if (!st->taps3 && st->prep != NULL && w != 0) {
+    if (!st->taps3 && st->ctx_mode == 4 &&
+        st->prep != NULL && w != 0) {
         uint8_t *copy = (uint8_t *)malloc(st->prefix + w);
         if (copy != NULL) {
             memcpy(copy, out, st->prefix + w);
@@ -5630,7 +5687,8 @@ static int pitch_trial_cost(const int32_t *x, size_t n,
                             int variant_byte, int copy_f,
                             size_t known_lo, size_t known_hi,
                             int known_dlo, int known_dhi,
-                            int fast, pitch_trial_state *st)
+                            int fast, int ctx_mode,
+                            pitch_trial_state *st)
 {
     size_t rn, nseg, s, i, prefix;
     int64_t *e, *f;
@@ -5646,6 +5704,7 @@ static int pitch_trial_cost(const int32_t *x, size_t n,
     st->depth = depth;
     st->taps3 = taps3;
     st->variant_byte = variant_byte;
+    st->ctx_mode = ctx_mode;
     st->cand = cand;
     st->prep = prep;
     if (cand->type == 5 || (size_t)cand->order >= n ||
@@ -6080,8 +6139,8 @@ have_e:
         }
         return 0;
     }
-    if (taps3 && variant_byte < 0 && prep != NULL &&
-        prep->have12) {
+    if (taps3 && variant_byte < 0 && ctx_mode == 4 &&
+        prep != NULL && prep->have12) {
         int same = 1;
         for (s = 0; s < nseg; s++)
             if (seg3[s] ||
@@ -6150,7 +6209,8 @@ have_e:
         dhi = known_dhi;
         rc = 1;
     } else
-        rc = cost_channel_adaptive(x, n, depth, cand, 4,
+        rc = cost_channel_adaptive(x, n, depth, cand,
+                                   ctx_mode,
                                    w_max, prefix, f,
                                    &done_flag, NULL, NULL,
                                    &lo, &hi, &dlo, &dhi);
@@ -6271,14 +6331,15 @@ static size_t pitch_trial_channel(const int32_t *x, size_t n,
                                   size_t *lo_out,
                                   size_t *hi_out,
                                   int *dlo_out, int *dhi_out,
-                                  int fast)
+                                  int fast, int ctx_mode)
 {
     pitch_trial_state st;
     int kind = pitch_trial_cost(x, n, depth, waste, cand,
                                 w_max, lags, lags_done,
                                 taps3, prep, seg_len,
                                 lag_max, variant_byte, 0,
-                                0, 0, 0, 0, fast, &st);
+                                0, 0, 0, 0, fast, ctx_mode,
+                                &st);
     size_t w = 0;
     *lb_out = st.lb;
     *lo_out = st.lo;
@@ -6322,7 +6383,8 @@ static size_t pitch_seg_trial_channel(const int32_t *x, size_t n,
                                       size_t *lo_out,
                                       size_t *hi_out,
                                       int *dlo_out,
-                                      int *dhi_out, int fast)
+                                      int *dhi_out, int fast,
+                                      int ctx_mode)
 {
     size_t rn, nseg, s, i, prefix, pos;
     int order0 = seg->cand[0].order;
@@ -6647,7 +6709,8 @@ static size_t pitch_seg_trial_channel(const int32_t *x, size_t n,
          * caller can cache it (v0.82). */
         size_t lo = 0, hi = 0;
         int dlo = 0, dhi = 0, rc = cost_channel_adaptive(
-            x, n, depth, &seg->cand[0], 4, w_max, prefix,
+            x, n, depth, &seg->cand[0], ctx_mode, w_max,
+            prefix,
             f, &done_flag, NULL, NULL, &lo, &hi, &dlo,
             &dhi);
         if (lo != 0) {
@@ -6702,7 +6765,8 @@ static size_t pitch_seg_trial_channel(const int32_t *x, size_t n,
     }
     w = encode_channel_adaptive(x, n, depth, &seg->cand[0],
                                 out + prefix, w_max + 4 - prefix,
-                                4, w_max - prefix, f, &done_flag,
+                                ctx_mode, w_max - prefix, f,
+                                &done_flag,
                                 NULL, NULL, delta_out);
     free(e);
     free(f);
@@ -7454,7 +7518,7 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
      * it (allocation failure keeps the v0.78 path). */
     int32_t *wa_side15 = NULL;
     int wa_side15_valid[2] = { 0, 0 };
-    int best_entropy = 0, max_coupling;
+    int best_entropy = 0, max_coupling, pass20;
     int pmax;
     int32_t *chan = NULL;   /* channels * n samples */
     int32_t *work = NULL;   /* coupling-transformed copy */
@@ -8232,6 +8296,22 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                               ? 5
                               : allow_v2 ? 3 : 1)
                        : 0;
+    /* Level 18 (payload v19, entropy mode 20): a second
+     * pass over the couplings trialling the same
+     * substream formats with pc-to-11 contexts (mode 6
+     * for the mode 5 layout, mode 7 for mode 4), exact-
+     * chosen against the level-17 result of the first
+     * pass, so a level-18 frame never regresses against
+     * level 17 and levels 0-17 are byte-identical. The
+     * extended header (0x40 | coupling, mode byte 20,
+     * sub-mode byte) is two bytes longer; trial bounds
+     * account for it through tpos. Caches keyed by
+     * acache_mode (20 + trial mode in this pass) keep
+     * the pc11 intervals/bytes apart from the pc7 ones;
+     * residual, extra-candidate, segment-candidate and
+     * pitch-lag/prep caches are context-independent. */
+    for (pass20 = 0; pass20 < (allow_level >= 18 ? 2 : 1);
+         pass20++)
     for (coupling = 0; coupling <= max_coupling; coupling++) {
         /* Per-form gate: a weighted form whose side
          * channel fell outside depth+1 (see above) is
@@ -8435,7 +8515,28 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
          * candidates costed on the shifted stream. */
         int trial_modes[20];
         int ntrial_modes = 0, tmi;
-        if (coupling >= 4) {
+        if (pass20) {
+            /* Mode 20 sub-modes trialled: the adaptive
+             * formats whose contexts pc11 refines. Modes
+             * 8/12 are defined by the format but not
+             * trialled (wasted-shifted residuals rarely
+             * reach pc > 7; mode 13/16 cover mode 12). */
+            if (coupling >= 4) {
+                trial_modes[ntrial_modes++] = 4;
+                trial_modes[ntrial_modes++] = 11;
+                trial_modes[ntrial_modes++] = 13;
+                trial_modes[ntrial_modes++] = 5;
+                trial_modes[ntrial_modes++] = 14;
+                trial_modes[ntrial_modes++] = 16;
+            } else {
+                trial_modes[ntrial_modes++] = 4;
+                trial_modes[ntrial_modes++] = 5;
+                trial_modes[ntrial_modes++] = 11;
+                trial_modes[ntrial_modes++] = 13;
+                trial_modes[ntrial_modes++] = 14;
+                trial_modes[ntrial_modes++] = 16;
+            }
+        } else if (coupling >= 4) {
             trial_modes[ntrial_modes++] = 4;
             trial_modes[ntrial_modes++] = 11;
             trial_modes[ntrial_modes++] = 13;
@@ -8485,7 +8586,8 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
         for (tmi = 0; tmi < ntrial_modes; tmi++)
         if (1) {
             int trial_mode = trial_modes[tmi];
-            int acache_mode = trial_mode == 9 ? 7
+            int acache_mode = pass20 ? 20 + trial_mode
+                              : trial_mode == 9 ? 7
                               : trial_mode == 10 ? 8
                                                  : trial_mode;
         if (allow_level >= 2 && adapt_trial != NULL &&
@@ -8498,7 +8600,8 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
              * total so far: anything not below it can never
              * win, and the arithmetic encoder aborts on the
              * cap instead of coding a losing frame in full. */
-            size_t tpos = 1 + uvarint_len((uint32_t)n) +
+            size_t tpos = 1 + (pass20 ? 2 : 0) +
+                          uvarint_len((uint32_t)n) +
                           (coupling >= 12
                                ? 6 * ((n + 4095) / 4096) + 1
                            : coupling >= 8 ? 7
@@ -8566,6 +8669,21 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                  * field 2 with entropy field 2; a v10
                  * decoder rejects it because at field 2
                  * it requires entropy field 3. */
+                if (pass20) {
+                    adapt_trial[0] = (uint8_t)(
+                        0x40u |
+                        (coupling >= 8
+                             ? (unsigned)(coupling & 1) + 1u
+                         : coupling >= 4 ? 0u
+                                         : (unsigned)coupling));
+                    adapt_trial[1] = 20;
+                    adapt_trial[2] = (uint8_t)(
+                        coupling >= 12 ? 19
+                        : coupling >= 8 ? 18
+                        : coupling >= 6 ? 17
+                        : coupling >= 4 ? 15
+                                        : trial_mode);
+                } else
                 adapt_trial[0] =
                     coupling >= 12
                         ? (uint8_t)((((coupling - 12) & 1) +
@@ -8614,13 +8732,15 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                         : (uint8_t)(coupling |
                                     ((unsigned)trial_mode << 4) |
                                     0xc0u);
-                write_uvarint(adapt_trial + 1, (uint32_t)n);
+                write_uvarint(adapt_trial + 1 +
+                              (pass20 ? 2 : 0), (uint32_t)n);
                 if (coupling >= 12) {
                     /* Mode 19: i16 LE gains a, b, c per
                      * 4096-sample segment (form in the
                      * header coupling bits), inner mode
                      * byte. */
-                    size_t hp = 1 + uvarint_len((uint32_t)n);
+                    size_t hp = 1 + (pass20 ? 2 : 0) +
+                                uvarint_len((uint32_t)n);
                     size_t nseg = (n + 4095) / 4096, sg;
                     int ti;
                     for (sg = 0; sg < nseg; sg++)
@@ -8639,7 +8759,8 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                     /* Mode 18: i16 LE gains a, b, c (form
                      * in the header coupling bits), inner
                      * mode byte. */
-                    size_t hp = 1 + uvarint_len((uint32_t)n);
+                    size_t hp = 1 + (pass20 ? 2 : 0) +
+                                uvarint_len((uint32_t)n);
                     int wa = wa_form[coupling - 4];
                     int wb = wa_b[coupling - 8];
                     int wc = wa_c[coupling - 8];
@@ -8658,7 +8779,8 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                 } else if (coupling >= 6) {
                     /* Mode 17: form byte, i16 LE gain
                      * a/128, inner mode byte. */
-                    size_t hp = 1 + uvarint_len((uint32_t)n);
+                    size_t hp = 1 + (pass20 ? 2 : 0) +
+                                uvarint_len((uint32_t)n);
                     int wa = wa_form[coupling - 4];
                     adapt_trial[hp] = (uint8_t)(coupling - 6);
                     adapt_trial[hp + 1] = (uint8_t)wa;
@@ -8668,7 +8790,8 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                         (uint8_t)(trial_mode >= 16 ? 16
                                                    : trial_mode);
                 } else if (coupling >= 4) {
-                    size_t hp = 1 + uvarint_len((uint32_t)n);
+                    size_t hp = 1 + (pass20 ? 2 : 0) +
+                                uvarint_len((uint32_t)n);
                     adapt_trial[hp] = (uint8_t)(
                         ((coupling - 4) << 7) |
                         (wa_form[coupling - 4] + 64));
@@ -9162,7 +9285,9 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                     int cdepth = trial_mode >= 7
                                      ? depth - adapt_waste
                                      : depth;
-                    int cmode = trial_mode == 7 ||
+                    int cmode = pass20
+                                    ? (trial_mode == 5 ? 6 : 7)
+                                : trial_mode == 7 ||
                                         trial_mode == 9
                                     ? 5
                                 : trial_mode >= 7 ? 4
@@ -9376,8 +9501,8 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                         }
                         if (limit < 3)
                             continue;
-                        if (coupling >= 12 && c == 1 &&
-                            trial_mode == 5) {
+                        if (!pass20 && coupling >= 12 &&
+                            c == 1 && trial_mode == 5) {
                             /* Interval pre-costed during
                              * this coupling's mode 4
                              * trial (v0.87, see seg5_iv):
@@ -9424,8 +9549,8 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                 }
                             }
                         }
-                        if (coupling >= 12 && c == 1 &&
-                            trial_mode == 4 &&
+                        if (!pass20 && coupling >= 12 &&
+                            c == 1 && trial_mode == 4 &&
                             cresid[ci] == NULL) {
                             /* Cost mode 5 in the same
                              * walk and park its proven
@@ -9621,7 +9746,7 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                 w = encode_channel_adaptive(
                                     work + (size_t)c * n, n,
                                     depth, cand[ci], adapt_chan,
-                                    w_max_bound + 4, trial_mode,
+                                    w_max_bound + 4, cmode,
                                     w_max_bound, cresid[ci],
                                     crdone[ci], cresid4[ci],
                                     cr4done[ci], &delta);
@@ -9822,7 +9947,8 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                         if (limit < 3)
                             continue;
                         rc = cost_channel_seg_adaptive(
-                            sx, n, sdepth, sentry[ci], 4,
+                            sx, n, sdepth, sentry[ci],
+                            pass20 ? 7 : 4,
                             waste, limit, &slo[ci],
                             &shi[ci], &sdelta_lo[ci],
                             &sdelta_hi[ci]);
@@ -10001,7 +10127,8 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                         ? 0
                                         : encode_channel_seg_adaptive(
                                     sx, n, sdepth,
-                                    sentry[ci], 4, waste,
+                                    sentry[ci], pass20 ? 7 : 4,
+                                    waste,
                                     adapt_chan,
                                     w_max_bound + 4,
                                     w_max_bound, &delta);
@@ -10369,7 +10496,7 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                 lag_src != NULL) {
                                 pce = pitch_cache_find(
                                     pcache, &npcache,
-                                    pitch_id, trial_mode,
+                                    pitch_id, acache_mode,
                                     variant16, cand[ci],
                                     lag_src, 0);
                                 if (pce != NULL &&
@@ -10705,7 +10832,7 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                     trial_mode >= 16 &&
                                         ncand >= 6,
                                     0, 0, 0, 0, coupling >= 12,
-                                    &pst[ei]);
+                                    pass20 ? 7 : 4, &pst[ei]);
                                 if (*lags_done_ptr &&
                                     (variant16 >= 0
                                          ? lag_src16
@@ -10774,7 +10901,7 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                     lag_src != NULL)
                                     pce = pitch_cache_find(
                                         pcache, &npcache,
-                                        pitch_id, trial_mode,
+                                        pitch_id, acache_mode,
                                         variant16, cand[ci],
                                         lag_src, 1);
                                 if (kind == 2) {
@@ -11090,6 +11217,7 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                             plo[ei], phi[ei],
                                             pdlo[ei], pdhi[ei],
                                             coupling >= 12,
+                                            pass20 ? 7 : 4,
                                             &pst[ei]);
                                     if (dkind == 2) {
                                         w = pst[ei].w;
@@ -11508,14 +11636,16 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                         &trial_lo, &trial_hi,
                                         &trial_dlo,
                                         &trial_dhi,
-                                        coupling >= 12);
+                                        coupling >= 12,
+                                        pass20 ? 7 : 4);
                                     if (w == 0 && trial_lb == 0)
                                         gen_failed = 1;
                                 }
                             } else if (trial_mode == 11) {
                                 w = encode_channel_seg_adaptive(
-                                    sx, n, sdepth, entry, 4,
-                                    waste, adapt_chan,
+                                    sx, n, sdepth, entry,
+                                    pass20 ? 7 : 4, waste,
+                                    adapt_chan,
                                     w_max + 4, w_max, &delta);
                             } else {
                                 w = encode_channel_seg_rice(
@@ -11624,7 +11754,7 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                             pitch_cache_entry *pce =
                                 pitch_cache_find(
                                     pcache, &npcache,
-                                    pitch_id, trial_mode,
+                                    pitch_id, acache_mode,
                                     variant16, cand[ci],
                                     lag_src, 0);
                             if (pce != NULL &&
@@ -11810,7 +11940,8 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                                 : PITCH_LAG_MAX,
                                 variant16, &trial_lo,
                                 &trial_hi, &trial_dlo,
-                                &trial_dhi, coupling >= 12);
+                                &trial_dhi, coupling >= 12,
+                                pass20 ? 7 : 4);
                         }
                         if (*lags_done_ptr &&
                             (variant16 >= 0
@@ -11864,7 +11995,7 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                             pitch_cache_entry *pce =
                                 pitch_cache_find(
                                     pcache, &npcache,
-                                    pitch_id, trial_mode,
+                                    pitch_id, acache_mode,
                                     variant16, cand[ci],
                                     lag_src, 1);
                             if (pce != NULL) {
@@ -11947,7 +12078,12 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                             n, depth - adapt_waste,
                             cand[ci], adapt_chan + 1,
                             w_max + 3,
-                            trial_mode == 7 ||
+                            pass20
+                                ? (trial_mode == 7 ||
+                                           trial_mode == 9
+                                       ? 6
+                                       : 7)
+                            : trial_mode == 7 ||
                                     trial_mode == 9
                                 ? 5
                                 : 4,
@@ -11959,7 +12095,9 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                         w = encode_channel_adaptive(
                             work + (size_t)c * n, n, depth,
                             cand[ci], adapt_chan, w_max + 4,
-                            trial_mode, w_max, resid, rdone,
+                            pass20 ? (trial_mode == 5 ? 6 : 7)
+                                   : trial_mode,
+                            w_max, resid, rdone,
                             resid4, r4done, &delta);
                     }
                     if (acache != NULL && data_id >= 0 &&
@@ -12167,7 +12305,7 @@ size_t zvx_audio_encode(const uint8_t *pcm, size_t pcm_len,
 /* Parse payload header; returns header length or 0. */
 static size_t parse_header(const uint8_t *data, size_t len,
                            const zvx_audio_info *ai, int *coupling,
-                           int *p, int *entropy,
+                           int *p, int *entropy, int *submode,
                            uint32_t *nsamples)
 {
     size_t pos = 1;
@@ -12175,6 +12313,7 @@ static size_t parse_header(const uint8_t *data, size_t len,
     int shift = 0, count = 0;
     if (data == NULL || !audio_params_valid(ai) || len < 2)
         return 0;
+    *submode = 0;
     if (data[0] & 0x80u) {
         /* Payload v2: bits 0..1 coupling, 2..3 partition
          * order, 4..5 entropy mode, bit 6 reserved zero.
@@ -12295,6 +12434,43 @@ static size_t parse_header(const uint8_t *data, size_t len,
             if (*entropy == 1 && *p != 0)
                 return 0; /* context Rice: no partitions */
         }
+    } else if ((data[0] & 0xc0u) == 0x40u) {
+        /* Payload v19 extended header (entropy mode 20):
+         * byte 0 is 0x40 | coupling (bits 2..5 reserved
+         * zero), byte 1 the entropy mode (20), byte 2 the
+         * sub-mode whose substream format is used with
+         * pc-to-11 contexts. Every earlier decoder
+         * rejects byte 0 (bit 7 clear with reserved bits
+         * 3..6 set), so the escape is unambiguous; the
+         * (p, entropy, coupling) combinations and both
+         * weighted-coupling coupling-bit escapes were
+         * exhausted at payload v18. Sub-modes 4/5/8/11/
+         * 12/13/14/16 take coupling bits 0..3 as the
+         * plain coupling; 15/17 (weighted) require
+         * coupling bits 0; 18/19 (FIR weighted) take
+         * coupling bits 1/2 as the form, as modes 18/19. */
+        if (data[0] & 0x3cu)
+            return 0;
+        if (len < 4 || data[1] != 20)
+            return 0;
+        *coupling = data[0] & 3u;
+        *p = 0;
+        *entropy = 20;
+        *submode = data[2];
+        pos = 3;
+        if (*submode == 15 || *submode == 17) {
+            if (*coupling != 0 || ai->channels != 2)
+                return 0;
+        } else if (*submode == 18 || *submode == 19) {
+            if ((*coupling != 1 && *coupling != 2) ||
+                ai->channels != 2)
+                return 0;
+        } else if (*submode != 4 && *submode != 5 &&
+                   *submode != 8 && *submode != 11 &&
+                   *submode != 12 && *submode != 13 &&
+                   *submode != 14 && *submode != 16) {
+            return 0;
+        }
     } else {
         if (data[0] & 0xf8u)
             return 0;
@@ -12329,10 +12505,10 @@ static size_t parse_header(const uint8_t *data, size_t len,
 size_t zvx_audio_decoded_size(const uint8_t *data, size_t len,
                               const zvx_audio_info *ai)
 {
-    int coupling, p, entropy;
+    int coupling, p, entropy, submode;
     uint32_t n;
     if (parse_header(data, len, ai, &coupling, &p, &entropy,
-                     &n) == 0)
+                     &submode, &n) == 0)
         return 0;
     return (size_t)n * (size_t)ai->channels *
            (size_t)(ai->bits_per_sample / 8);
@@ -12451,7 +12627,7 @@ int zvx_audio_decode(const uint8_t *data, size_t len,
                      const zvx_audio_info *ai, uint8_t *pcm,
                      size_t pcm_cap)
 {
-    int coupling, p, entropy, c;
+    int coupling, p, entropy, submode, ctx20 = 0, c;
     uint32_t n32;
     size_t pos, n, i;
     int32_t *chan = NULL;
@@ -12465,9 +12641,16 @@ int zvx_audio_decode(const uint8_t *data, size_t len,
     int rc = -1;
 
     pos = parse_header(data, len, ai, &coupling, &p, &entropy,
-                       &n32);
+                       &submode, &n32);
     if (pos == 0 || pcm == NULL)
         return -1;
+    if (entropy == 20) {
+        /* Mode 20: sub-mode format, pc-to-11 contexts
+         * (context mode 6 for the mode 5 layout, 7 for
+         * mode 4; the weighted inner byte likewise). */
+        ctx20 = 1;
+        entropy = submode;
+    }
     if (entropy == 15 || entropy == 17 || entropy == 18 ||
         entropy == 19) {
         /* Weighted coupling: form/gain + inner entropy
@@ -12837,7 +13020,8 @@ int zvx_audio_decode(const uint8_t *data, size_t len,
             adapt_cand *seg_cands = NULL;
             bit_reader br2;
             int bad = 0;
-            int ctx_mode = (k & 8) ? 5 : 4;
+            int ctx_mode = ctx20 ? ((k & 8) ? 6 : 7)
+                                 : ((k & 8) ? 5 : 4);
             int waste = 0;
             uint32_t alen = 0;
             int ush = 0, ucnt = 0;
@@ -12971,7 +13155,15 @@ int zvx_audio_decode(const uint8_t *data, size_t len,
             }
             adapt_init(&st, ctx_mode);
             ad_init(&ad, data + pos, alen);
-            if ((ctx_mode == 5
+            if ((ctx_mode == 6
+                     ? adapt_dec_seg6(&ad, &st, x, n, seg_len,
+                                      seg_cands, lo, hi,
+                                      NULL, NULL)
+                 : ctx_mode == 7
+                     ? adapt_dec_seg7(&ad, &st, x, n, seg_len,
+                                      seg_cands, lo, hi,
+                                      NULL, NULL)
+                 : ctx_mode == 5
                      ? adapt_dec_seg5(&ad, &st, x, n, seg_len,
                                       seg_cands, lo, hi,
                                       NULL, NULL)
@@ -13335,7 +13527,8 @@ int zvx_audio_decode(const uint8_t *data, size_t len,
                    memcmp(coef, seg14_cands[0].coef,
                           sizeof(coef)) != 0))))
                 goto done;
-            adapt_init(&st, entropy == 7 || entropy == 9
+            adapt_init(&st, ctx20 ? (entropy == 5 ? 6 : 7)
+                            : entropy == 7 || entropy == 9
                                 ? 5
                             : entropy >= 7 ? 4
                                            : entropy);
@@ -13352,12 +13545,25 @@ int zvx_audio_decode(const uint8_t *data, size_t len,
                      ? adapt_dec3(&ad, &st, x, rn, order, type,
                                   coef, shift, lo, hi, NULL,
                                   NULL, 12)
+                 : entropy == 14 && ctx20
+                     ? adapt_dec_seg_pitch7(&ad, &st, x, n,
+                                            PITCH_SEG,
+                                            seg14_cands, lo, hi,
+                                            pitch_lag,
+                                            pitch_gain)
                  : entropy == 14
                      ? adapt_dec_seg_pitch4(&ad, &st, x, n,
                                             PITCH_SEG,
                                             seg14_cands, lo, hi,
                                             pitch_lag,
                                             pitch_gain)
+                 : (entropy == 12 || entropy == 13 ||
+                    entropy == 16) && ctx20
+                     ? adapt_dec_pitch7(&ad, &st, x, rn, order,
+                                        type, coef, shift, lo,
+                                        hi, pitch_lag,
+                                        pitch_gain,
+                                        pitch_seg_shift)
                  : entropy == 12 || entropy == 13 ||
                            entropy == 16
                      ? adapt_dec_pitch4(&ad, &st, x, rn, order,
@@ -13365,6 +13571,14 @@ int zvx_audio_decode(const uint8_t *data, size_t len,
                                         hi, pitch_lag,
                                         pitch_gain,
                                         pitch_seg_shift)
+                 : ctx20 && entropy == 5
+                     ? adapt_dec6(&ad, &st, x, rn, order, type,
+                                  coef, shift, lo, hi, NULL,
+                                  NULL, 12)
+                 : ctx20
+                     ? adapt_dec7(&ad, &st, x, rn, order, type,
+                                  coef, shift, lo, hi, NULL,
+                                  NULL, 12)
                  : entropy == 4 || entropy == 8 ||
                            entropy == 10
                      ? adapt_dec4(&ad, &st, x, rn, order, type,

@@ -11,7 +11,7 @@ decodes faster.
 
 | | |
 |---|---|
-| **Version** | v0.87 (container v44 with audio; v32/v3 video-only) |
+| **Version** | v0.88 (container v45 with audio; v32/v3 video-only) |
 | **Extension / magic** | `.zvx` / `ZVX1` |
 | **Implementation** | C11, no dependencies |
 | **License** | MIT |
@@ -255,6 +255,7 @@ ERR_BUFFER. Intra residuals are now wrapped modulo the
 alphabet size and unwrapped on decode (a no-op for every
 previously valid pixel, so bench output is unchanged);
 a correlated-noise regression test covers it.
+v0.88 adds container v45 for streams with audio (v1-v44 files still decode bit-exact): audio payload v19 at encode level 18, exact-chosen per frame against payload v18 and older, so no audio frame regresses and levels 0-17 are byte-identical to v0.87 (container v45 for streams with audio; video-only files stay v32 8-bit RGB / v3 HDR/alpha, byte-identical). Entropy mode 20 is an extended-header form -- byte 0 = 0x40 | coupling, byte 1 = 20, byte 2 = sub-mode -- over the existing adaptive sub-modes 4/5/8/11/12/13/14/16 plain and 15/17/18/19 weighted (weighted inner modes 4/5/8/11/12/13/14/16), with every adaptive context bank widened to pc = min(bitlen(|prev residual|), 11) instead of 7 (context mode 6 = mode-5 layout, 2434 contexts; context mode 7 = mode-4 layout, 1630 contexts), separating the large-residual regime the pc cap of 7 merged; older decoders reject the extended header's reserved bits. The encoder trials sub-modes 4/5/11/13/14/16 plain and 15/17/18/19 weighted (inner 4/11/13/5/14/16; sub-modes 8/12 are defined in the format and decoder but not trialled) in a second pass after the level-17 trials. On the audio suite vs level 17: rock -6,030 bytes (-1.753%), piano 24-bit -3,555 bytes (-0.405%, ~0.936x FLAC-12 derived), speech stereo -362, live-room -9, electronic -8, rest unchanged, suite aggregate 5,656,388 -> 5,646,424 bytes (-9,964, -0.176%); level-18 encode 1.43-2.01x level 17 (1.855x total) disclosed -- the second trial pass -- decode neutral (0.994x). Video: gate_estimates histogram cache (3 of the 30 per-tile domain histograms are exact repeats of an already-summed array; cached by pointer within the call), byte-identical output; same-binary encode CPU at default threads footage 0.994x / texture 0.992x / ball 0.993x, single-thread neutral disclosed; bench sizes unchanged (footage 24,831,859 bytes, 29.94% of raw, 0.85x FFV1).
 v0.87 is speed recovery only, bitstream unchanged, every output
 byte-identical to v0.86 (containers stay v44 with audio, v32/v3
 video-only; bench sizes unchanged, footage 24,831,859 bytes, 29.94%
@@ -1666,9 +1667,9 @@ ideas that were measured and rejected, is in [SPEC.md](SPEC.md).
 
 ZVX is developed in small, measured, incremental releases
 (v0.2, v0.3, …), each one benchmarked against FFV1 and lossless
-x264rgb before it ships. Current state: **v0.87** — smaller than
+x264rgb before it ships. Current state: **v0.88** — smaller than
 FFV1 on real footage (0.85×), still slower; closing the speed
-gap is the active work. (v0.87 is byte-identical speed
+gap is the active work. (v0.88, container v45 with audio, adds entropy mode 20 (pc-to-11 adaptive contexts, extended header) audio payload v19: rock -1.753%, piano 24-bit -0.405% (~0.936x FLAC-12 derived), suite aggregate -0.176% vs v0.87 level 17, level-18 encode 1.43-2.01x level 17 disclosed, decode neutral; video gate_estimates histogram cache, byte-identical, encode CPU ~0.994x footage default threads (single-thread neutral disclosed), sizes unchanged. v0.87 is byte-identical speed
 recovery: video old-mode lower-bound abort + finer
 abort checks, footage encode CPU 0.933x v0.86
 single-thread (pan neutral disclosed); audio level-17
