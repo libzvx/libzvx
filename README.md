@@ -11,7 +11,7 @@ decodes faster.
 
 | | |
 |---|---|
-| **Version** | v0.90 (container v45 with audio; v32/v3 video-only) |
+| **Version** | v0.91 (container v45 with audio; v32/v3 video-only) |
 | **Extension / magic** | `.zvx` / `ZVX1` |
 | **Implementation** | C11, no dependencies |
 | **License** | MIT |
@@ -255,6 +255,27 @@ ERR_BUFFER. Intra residuals are now wrapped modulo the
 alphabet size and unwrapped on decode (a no-op for every
 previously valid pixel, so bench output is unchanged);
 a correlated-noise regression test covers it.
+v0.91 is speed recovery only, bitstream unchanged, every output
+byte-identical to v0.90 (containers stay v45 with audio, v32/v3
+video-only; bench sizes unchanged, footage 24,831,859 bytes, 29.94%
+of raw, 0.85x FFV1). Audio: the exact trial-result caches are
+enlarged (adaptive 64 -> 512 entries, pitch 256 -> 1024, scaled
+down on huge frames to bound retained bytes) — at level 19 a stereo
+frame runs 16 couplings x up to 8 inner modes x 2 passes, the old
+caps filled during the plain couplings, and every weighted/FIR/
+segmented coupling then re-costed and re-encoded substreams whose
+exact length was already known. Entries are exact for their key and
+selection is interval-first exact whether recomputed or recalled,
+so output is byte-identical at every level; level-19 encode 0.860x
+v0.90 total paired (3-frame suite slices, per-signal 0.806 piano
+24-bit to 0.994 mono neutral disclosed, no regressions; same-binary
+toggle A/B 0.867x, A/A control 1.007), sizes unchanged, decode
+untouched. Video: an exact_cost bundle in codec23 (memo parameters
+hoisted out of the row loop, a proven fs==1 snap-skip bound,
+incremental swap winners with tie-exact rescan, memo-slot prefetch
+lookahead), byte-identical; same-binary paired encode CPU footage
+0.992x single-thread / 0.977x default threads (texture 0.992x is
+within its A/A drift, disclosed; the claim rests on footage).
 v0.90 is an encoder-only audio level 19, no format change: the
 container stays v45 with audio (payload v19 unchanged; modes
 18/19/20 already defined), v32/v3 video-only, so earlier decoders
@@ -1704,9 +1725,16 @@ ideas that were measured and rejected, is in [SPEC.md](SPEC.md).
 
 ZVX is developed in small, measured, incremental releases
 (v0.2, v0.3, …), each one benchmarked against FFV1 and lossless
-x264rgb before it ships. Current state: **v0.90** — smaller than
+x264rgb before it ships. Current state: **v0.91** — smaller than
 FFV1 on real footage (0.85×), still slower; closing the speed
-gap is the active work. (v0.90 is encoder-only audio
+gap is the active work. (v0.91 is byte-identical speed
+recovery: audio level-19 encode 0.860x v0.90 (exact
+trial-result caches enlarged, per-signal 0.806-0.994,
+mono neutral disclosed), video exact_cost bundle,
+footage encode 0.992x single-thread / 0.977x default
+threads same-binary (texture within A/A drift
+disclosed), sizes unchanged.
+v0.90 is encoder-only audio
 level 19 (FIR proxy trial gate 1024/2048 -> 256/512,
 exact-chosen vs level 18; container stays v45, payload
 unchanged, levels 0-18 byte-identical): suite -0.029%

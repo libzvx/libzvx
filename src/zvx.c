@@ -1,4 +1,18 @@
-/* zvx.c - libzvx implementation (v0.90: encoder-only
+/* zvx.c - libzvx implementation (v0.91: speed recovery,
+ * bitstream unchanged, byte-identical to v0.90 -- audio
+ * level-19 encode 0.860x v0.90 total paired (exact
+ * trial-result caches enlarged: adaptive 64 -> 512,
+ * pitch 256 -> 1024, scaled down on huge frames; the
+ * level-19 coupling count overflowed the old caps so
+ * weighted/FIR/segmented couplings re-costed known
+ * substreams; per-signal 0.806-0.994, mono neutral
+ * disclosed, sizes unchanged); video exact_cost bundle
+ * (memo hoist, fs==1 snap-skip, incremental swap
+ * winners, memo prefetch), byte-identical, footage
+ * encode 0.992x single-thread / 0.977x default threads
+ * same-binary (texture gain within A/A drift
+ * disclosed); containers v45/v32/v3.
+ * v0.90: encoder-only
  * audio level 19, no format change -- FIR weighted-
  * coupling proxy trial gate 1024/2048 -> 256/512
  * units, exact-chosen against level 18, levels 0-18

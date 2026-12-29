@@ -5070,7 +5070,50 @@ typedef struct {
     uint8_t *bytes;
 } adapt_cache_entry;
 
-#define ADAPT_CACHE_MAX 64
+/* v0.91: the adaptive and pitch trial caches were
+ * sized 64/256 entries when there were far fewer
+ * couplings and trial modes; at levels 18-19 a stereo
+ * frame creates several hundred distinct exact trial
+ * results (16 couplings x up to 8 inner modes x
+ * candidate pools, two passes), so the caches filled
+ * during the plain couplings and every weighted
+ * coupling re-costed and re-encoded substreams --
+ * notably the shared base channel -- whose exact
+ * length, proven interval or proven lower bound was
+ * already known (ambient16 level 19: 782 adaptive-
+ * cache-full and 30 pitch-cache-full rejections over
+ * 3 frames). Entries are exact for their
+ * (data_id, mode, candidate) key and selection is
+ * interval-first exact whether a value is recomputed
+ * or recalled, so retaining more of them only skips
+ * redundant work: output is byte-identical at every
+ * level. The caps scale down on huge frames to bound
+ * retained substream bytes (at a given n <= 32768 the
+ * worst case is up to 8x the old cap's; entries are
+ * freed per frame, allocation failure degrades to
+ * recomputation, and the n limits at the allocation
+ * sites are unchanged).
+ * ZVX_V091_BIGCACHE=0 restores the 64/256 caps
+ * (same-binary A/B control). */
+#define ADAPT_CACHE_MAX 512
+static int v091_bigcache(void)
+{
+    static _Thread_local int cached = -1;
+    if (cached < 0) {
+        const char *e = getenv("ZVX_V091_BIGCACHE");
+        cached = !(e != NULL && e[0] == '0');
+    }
+    return cached;
+}
+static _Thread_local size_t v091_frame_n;
+static int adapt_cache_cap(void)
+{
+    if (!v091_bigcache())
+        return 64;
+    return v091_frame_n <= 32768 ? ADAPT_CACHE_MAX
+           : v091_frame_n <= 131072 ? 192
+                                    : 64;
+}
 
 static void free_seg_caches(seg_cands *seg_cache[19][4])
 {
@@ -5098,7 +5141,7 @@ static adapt_cache_entry *adapt_cache_entry_for(
             memcmp(ce->coef, cand->coef, sizeof(ce->coef)) == 0)
             return ce;
     }
-    if (*nacache >= ADAPT_CACHE_MAX)
+    if (*nacache >= adapt_cache_cap())
         return NULL;
     ce = &acache[(*nacache)++];
     ce->data_id = data_id;
@@ -5170,7 +5213,7 @@ static adapt_cache_entry *adapt_cache_entry_variant(
             memcmp(ce->coef, cand->coef, sizeof(ce->coef)) == 0)
             return ce;
     }
-    if (!create || *nacache >= ADAPT_CACHE_MAX)
+    if (!create || *nacache >= adapt_cache_cap())
         return NULL;
     ce = &acache[(*nacache)++];
     ce->data_id = data_id;
@@ -5240,7 +5283,15 @@ typedef struct {
     uint8_t *bytes;
 } pitch_cache_entry;
 
-#define PITCH_CACHE_MAX 256
+#define PITCH_CACHE_MAX 1024
+static int pitch_cache_cap(void)
+{
+    if (!v091_bigcache())
+        return 256;
+    return v091_frame_n <= 32768 ? PITCH_CACHE_MAX
+           : v091_frame_n <= 131072 ? 384
+                                    : 256;
+}
 
 static int adapt_cand_eq(const adapt_cand *a,
                          const adapt_cand *b)
@@ -5265,7 +5316,7 @@ static pitch_cache_entry *pitch_cache_find(
             adapt_cand_eq(&ce->lag_src, lag_src))
             return ce;
     }
-    if (!create || *npcache >= PITCH_CACHE_MAX)
+    if (!create || *npcache >= pitch_cache_cap())
         return NULL;
     ce = &pcache[(*npcache)++];
     memset(ce, 0, sizeof(*ce));
@@ -8000,6 +8051,7 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
     n = pcm_len / frame_bytes;
     if (n > AUDIO_MAX_NSAMPLES)
         return 0;
+    v091_frame_n = n; /* v0.91 cache-cap scaling */
     /* Partitioning only pays on longer frames. */
     pmax = n < 1024 ? 0 : 3;
     chan = (int32_t *)malloc((size_t)ch_count * n * sizeof(int32_t));
@@ -11137,7 +11189,7 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                     trial_mode < 16 &&
                                     ce == NULL &&
                                     nacache <
-                                        ADAPT_CACHE_MAX) {
+                                        adapt_cache_cap()) {
                                     ce = &acache[nacache++];
                                     ce->data_id = data_id;
                                     ce->mode = acache_mode;
@@ -11417,7 +11469,7 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                                 trial_mode < 16 &&
                                                 ce == NULL &&
                                                 nacache <
-                                                    ADAPT_CACHE_MAX) {
+                                                    adapt_cache_cap()) {
                                                 ce = &acache
                                                          [nacache++];
                                                 ce->data_id =
@@ -11737,7 +11789,7 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                     trial_mode < 16) {
                                     if (ce == NULL &&
                                         nacache <
-                                            ADAPT_CACHE_MAX) {
+                                            adapt_cache_cap()) {
                                         ce =
                                             &acache[nacache++];
                                         ce->data_id = data_id;
@@ -12843,7 +12895,7 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                     if (acache != NULL && data_id >= 0 &&
                         trial_mode < 16) {
                         if (ce == NULL &&
-                            nacache < ADAPT_CACHE_MAX) {
+                            nacache < adapt_cache_cap()) {
                             ce = &acache[nacache++];
                             ce->data_id = data_id;
                             ce->mode = acache_mode;

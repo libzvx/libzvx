@@ -6621,6 +6621,13 @@ static inline uint32_t div_recip(uint64_t n, uint32_t total,
 #endif
 }
 
+/* v0.91 exact_cost bundle toggle (measurement):
+ * ZVX_V091_EC=0 disables the snap-skip bound, the
+ * incremental swap-block winners and the cheaper
+ * magnitude-memo hash on the same binary. */
+static _Thread_local int v091_ec_on = -1;
+static _Thread_local int v091_pf_on = -1;
+
 /* Scheme-costing abort state (v0.37 encode speed): a
  * scheme whose exact cost provably cannot win, and
  * cannot be selected for the quant pass, stops costing
@@ -6800,6 +6807,12 @@ static uint64_t exact_cost_counts_scalar(const uint32_t *counts, int nctx,
      * reuses the candidate search's proportional split as the
      * normalized row. Every cost, winner and frequency is
      * identical to the v0.34 computation. */
+    if (v091_ec_on < 0)
+        v091_ec_on = getenv("ZVX_V091_EC") == NULL;
+    const int ec_on = v091_ec_on;
+    if (v091_pf_on < 0)
+        v091_pf_on = getenv("ZVX_V091_PF") == NULL;
+    const int pf_on = v091_pf_on;
     const uint8_t *eg_tab = eg_order == 0 ? eg0_tab
                             : eg_order == 1 ? eg1_tab
                             : eg_order == 2 ? eg2_tab
@@ -6834,6 +6847,18 @@ static uint64_t exact_cost_counts_scalar(const uint32_t *counts, int nctx,
     if (v065_memo && v065_memo_on < 0)
         v065_memo_on = getenv("ZVX_V065_MEMO") == NULL;
     v065_memo = v065_memo && v065_memo_on;
+    /* v0.91: memo params / enable flags are call-
+     * invariant; hoist them out of the row loop. */
+    if (v072_binmemo_on < 0)
+        v072_binmemo_on =
+            getenv("ZVX_V072_BINMEMO") == NULL;
+    const int v091_binmemo_on = v072_binmemo_on;
+    const uint32_t v091_bin_params =
+        (uint32_t)quant_shift |
+        ((uint32_t)eg_order << 4) |
+        ((uint32_t)set_kind << 8) |
+        ((uint32_t)count_order << 12);
+    const uint32_t v091_mag_params = v091_bin_params;
     /* Boundary-snap candidate values (largest freq with a
      * given EGk length: (1<<k) * (2^(j+1) - 1)) with their
      * qent/table terms, built once per call. */
@@ -6851,6 +6876,14 @@ static uint64_t exact_cost_counts_scalar(const uint32_t *counts, int nctx,
         snap_bits[vi] = (int)bits[snap_vals[vi] << quant_shift];
         snap_eg[vi] = eg_tab[snap_vals[vi] - 1];
     }
+    /* v0.91: smallest snap candidate above 1 (0 if none),
+     * for the fs == 1 snap-skip bound below. */
+    int snap_min_gt1 = 0;
+    for (vi = 0; vi < nsnap; vi++)
+        if (snap_vals[vi] > 1) {
+            snap_min_gt1 = snap_vals[vi];
+            break;
+        }
     /* Binary-split boundary candidates (v0.37): the
      * Exp-Golomb boundary splits and their qent/table
      * terms depend only on psize/eg_order, not on the
@@ -7084,6 +7117,47 @@ static uint64_t exact_cost_counts_scalar(const uint32_t *counts, int nctx,
         c = order != NULL ? order[pos] : pos;
         {
         const uint32_t *cc = counts + (size_t)c * stride;
+        if (pf_on && pos + 4 < nctx &&
+            ((nsyms == 9 && stride == 9 && v065_memo) ||
+             (nsyms == 2 && derive60 == NULL &&
+              v091_binmemo_on))) {
+            int c2 = order != NULL ? order[pos + 4]
+                                   : pos + 4;
+            const uint32_t *cc2 =
+                counts + (size_t)c2 * stride;
+            __builtin_prefetch(cc2, 0, 1);
+            if (freq_out != NULL)
+                __builtin_prefetch(
+                    freq_out + (size_t)c2 * nsyms, 1, 1);
+            if (nsyms == 9) {
+                uint64_t x0, x1, x2, x3, h;
+                memcpy(&x0, cc2, 8);
+                memcpy(&x1, cc2 + 2, 8);
+                memcpy(&x2, cc2 + 4, 8);
+                memcpy(&x3, cc2 + 6, 8);
+                h = x0 * 0x9e3779b97f4a7c15ull ^
+                    x1 * 0xbf58476d1ce4e5b9ull ^
+                    x2 * 0x94d049bb133111ebull ^
+                    x3 * 0x2545f4914f6cdd1dull ^
+                    (uint64_t)cc2[8] *
+                        0x9fb21c651e98df25ull;
+                h ^= h >> 29;
+                h *= 0xbf58476d1ce4e5b9ull;
+                __builtin_prefetch(
+                    &v065_mag_memo[(h >> 32) & 16383u],
+                    1, 1);
+            } else {
+                uint64_t bh =
+                    (((uint64_t)cc2[0] << 32) | cc2[1]) *
+                    0x9e3779b97f4a7c15ull;
+                __builtin_prefetch(
+                    &v072_bin_memo[((bh >> 32) ^
+                                     v091_bin_params *
+                                         0x9e3779b1u) &
+                                    8191u],
+                    1, 1);
+            }
+        }
         uint16_t *frow = freq_out ? freq_out + (size_t)c * nsyms
                                   : freq_row;
         v065_slot = NULL;
@@ -7097,11 +7171,7 @@ static uint64_t exact_cost_counts_scalar(const uint32_t *counts, int nctx,
              * measured and dropped: hit rate fell to
              * 232856.) */
             uint64_t x0, x1, x2, x3, h;
-            uint32_t params =
-                (uint32_t)quant_shift |
-                ((uint32_t)eg_order << 4) |
-                ((uint32_t)set_kind << 8) |
-                ((uint32_t)count_order << 12);
+            uint32_t params = v091_mag_params;
             memcpy(&x0, cc, 8);
             memcpy(&x1, cc + 2, 8);
             memcpy(&x2, cc + 4, 8);
@@ -7151,18 +7221,11 @@ static uint64_t exact_cost_counts_scalar(const uint32_t *counts, int nctx,
                 continue;
             }
             v072_bin_memo_entry *bslot = NULL;
-            uint32_t bparams = 0;
-            if (v072_binmemo_on < 0)
-                v072_binmemo_on =
-                    getenv("ZVX_V072_BINMEMO") == NULL;
-            if (v072_binmemo_on) {
+            uint32_t bparams = v091_bin_params;
+            if (v091_binmemo_on) {
                 uint64_t bh =
                     (((uint64_t)c0 << 32) | c1) *
                     0x9e3779b97f4a7c15ull;
-                bparams = (uint32_t)quant_shift |
-                          ((uint32_t)eg_order << 4) |
-                          ((uint32_t)set_kind << 8) |
-                          ((uint32_t)count_order << 12);
                 bslot = &v072_bin_memo[((bh >> 32) ^
                                          bparams * 0x9e3779b1u) &
                                         8191u];
@@ -7670,6 +7733,45 @@ static uint64_t exact_cost_counts_scalar(const uint32_t *counts, int nctx,
                     bits_fd = (int)bits[fd << quant_shift];
                     eg_fs = s == last_s ? 0 : eg_tab[fs - 1];
                     eg_fd = dom_s == last_s ? 0 : eg_tab[fd - 1];
+                    if (ec_on && fs == 1 && fd >= 2 &&
+                        snap_min_gt1 > 1) {
+                        /* v0.91 snap-skip bound: every
+                         * candidate nf > 1 moves nf - 1
+                         * units from the dominant symbol.
+                         * delta(nf) >= -cc_s*bits[1<<qs]
+                         *   + cc_dom*(nf-1)*(dbits-2)
+                         *   - COST_SCALE*(eg_fs + eg_fd)
+                         * where dbits = cost_dbits[qs]
+                         * [fd-1]: the dominant qent term
+                         * telescopes to a sum of nf-1
+                         * cost_dbits[qs][x] (x < fd), each
+                         * >= dbits - 2 because the true
+                         * differences 65536*log2((x+1)/x)
+                         * decrease in x and each rounded
+                         * difference is within 1 of the
+                         * true one; the symbol term is
+                         * >= -cc_s*bits[1<<qs] (snap_bits
+                         * >= 0) and the table term
+                         * >= -COST_SCALE*(eg_fs+eg_fd).
+                         * nf >= snap_min_gt1, so if the
+                         * bound with nf_min is >= 0 no
+                         * candidate strictly improves
+                         * (best_delta starts at 0) and the
+                         * evaluation is skipped exactly;
+                         * eval_ver/eval_fs were already
+                         * marked as in the full scan. */
+                        int64_t lb =
+                            cc_dom * (int64_t)(snap_min_gt1 - 1) *
+                                (cost_dbits[quant_shift][fd - 1] - 2) -
+                            cc_s * (int64_t)bits[1 << quant_shift] -
+                            (int64_t)COST_SCALE * (eg_fs + eg_fd);
+                        if (lb >= 0) {
+#ifdef ZVX_V091_STATS
+                            v091_snap_skip++;
+#endif
+                            continue;
+                        }
+                    }
                     best_f = fs;
                     for (vi = 0; vi < nsnap; vi++) {
                         int nf = snap_vals[vi], nfd;
@@ -7792,6 +7894,8 @@ static uint64_t exact_cost_counts_scalar(const uint32_t *counts, int nctx,
                     }
                 }
             }
+            int sw_bj = -1, sw_bi = -1, sw_valid = 0;
+            int64_t sw_bg = 0, sw_bl = 0;
             for (iter = 0; iter < 96; iter++) {
                 int bj, bi2;
                 int bj_pos = -1, bi_pos = -1;
@@ -7807,7 +7911,12 @@ static uint64_t exact_cost_counts_scalar(const uint32_t *counts, int nctx,
                  * what tracking them during the scan
                  * found), so every swap choice, tie rule
                  * and frequency is identical. */
-                if (use_blk) {
+                if (ec_on && !use_blk && sw_valid) {
+                    best_gain = sw_bg;
+                    bj_pos = sw_bj;
+                    best_loss = sw_bl;
+                    bi_pos = sw_bi;
+                } else if (use_blk) {
                     int b;
                     for (b = 0; b < nblk; b++) {
                         if (blk_gain[b] > best_gain) {
@@ -7829,6 +7938,13 @@ static uint64_t exact_cost_counts_scalar(const uint32_t *counts, int nctx,
                         best_loss = loss[j];
                         bi_pos = j;
                     }
+                }
+                if (ec_on && !use_blk && !sw_valid) {
+                    sw_bg = best_gain;
+                    sw_bj = bj_pos;
+                    sw_bl = best_loss;
+                    sw_bi = bi_pos;
+                    sw_valid = 1;
                 }
                 if (bj_pos < 0 || bi_pos < 0)
                     break;
@@ -7917,7 +8033,108 @@ static uint64_t exact_cost_counts_scalar(const uint32_t *counts, int nctx,
                                           (s == last_s ? 0 : -eg_d[f - 1]);
                     }
                 }
-                if (use_blk) {
+                if (ec_on && !use_blk) {
+                    int pos2s[2] = { bi_pos, bj_pos };
+                    int t2;
+                    for (t2 = 0; t2 < 2; t2++) {
+                        int pos2 = pos2s[t2];
+                        if (pos2 == sw_bj) {
+                            if (gain[pos2] >= sw_bg)
+                                sw_bg = gain[pos2];
+                            else {
+                                sw_bg = INT64_MIN / 4;
+                                sw_bj = -1;
+                                for (j = 0; j < npresent; j++)
+                                    if (gain[j] > sw_bg) {
+                                        sw_bg = gain[j];
+                                        sw_bj = j;
+                                    }
+                            }
+                        } else if (gain[pos2] > sw_bg ||
+                                   (gain[pos2] == sw_bg &&
+                                    pos2 < sw_bj)) {
+                            sw_bg = gain[pos2];
+                            sw_bj = pos2;
+                        }
+                        if (pos2 == sw_bi) {
+                            if (loss[pos2] <= sw_bl)
+                                sw_bl = loss[pos2];
+                            else {
+                                sw_bl = INT64_MAX / 4;
+                                sw_bi = -1;
+                                for (j = 0; j < npresent; j++)
+                                    if (loss[j] < sw_bl) {
+                                        sw_bl = loss[j];
+                                        sw_bi = j;
+                                    }
+                            }
+                        } else if (loss[pos2] < sw_bl ||
+                                   (loss[pos2] == sw_bl &&
+                                    pos2 < sw_bi)) {
+                            sw_bl = loss[pos2];
+                            sw_bi = pos2;
+                        }
+                    }
+                }
+                if (use_blk && ec_on) {
+                    /* v0.91: incremental block winners.
+                     * Only the two touched marginals
+                     * changed. A block's gain winner is
+                     * unchanged unless the touched
+                     * position beats it (strictly, or ties
+                     * from a lower position -- the scan's
+                     * first-attaining tie rule) or was the
+                     * winner and decreased (then rescan
+                     * that block's gain only); loss is
+                     * symmetric. Winners are exactly the
+                     * full rescan's, so every swap choice
+                     * is identical. */
+                    int t2;
+                    for (t2 = 0; t2 < 2; t2++) {
+                        int pos2 = t2 ? bj_pos : bi_pos;
+                        int b = pos2 >> 3;
+                        int j0 = b << 3;
+                        int j1 = j0 + 8 < npresent
+                                     ? j0 + 8
+                                     : npresent;
+                        if (pos2 == blk_gpos[b]) {
+                            if (gain[pos2] >= blk_gain[b])
+                                blk_gain[b] = gain[pos2];
+                            else {
+                                blk_gain[b] = INT64_MIN / 4;
+                                blk_gpos[b] = -1;
+                                for (j = j0; j < j1; j++)
+                                    if (gain[j] > blk_gain[b]) {
+                                        blk_gain[b] = gain[j];
+                                        blk_gpos[b] = j;
+                                    }
+                            }
+                        } else if (gain[pos2] > blk_gain[b] ||
+                                   (gain[pos2] == blk_gain[b] &&
+                                    pos2 < blk_gpos[b])) {
+                            blk_gain[b] = gain[pos2];
+                            blk_gpos[b] = pos2;
+                        }
+                        if (pos2 == blk_lpos[b]) {
+                            if (loss[pos2] <= blk_loss[b])
+                                blk_loss[b] = loss[pos2];
+                            else {
+                                blk_loss[b] = INT64_MAX / 4;
+                                blk_lpos[b] = -1;
+                                for (j = j0; j < j1; j++)
+                                    if (loss[j] < blk_loss[b]) {
+                                        blk_loss[b] = loss[j];
+                                        blk_lpos[b] = j;
+                                    }
+                            }
+                        } else if (loss[pos2] < blk_loss[b] ||
+                                   (loss[pos2] == blk_loss[b] &&
+                                    pos2 < blk_lpos[b])) {
+                            blk_loss[b] = loss[pos2];
+                            blk_lpos[b] = pos2;
+                        }
+                    }
+                } else if (use_blk) {
                     int t2;
                     for (t2 = 0; t2 < 2; t2++) {
                         int b = (t2 ? bj_pos : bi_pos) >> 3;
@@ -7968,11 +8185,7 @@ static uint64_t exact_cost_counts_scalar(const uint32_t *counts, int nctx,
             for (j = 0; j < npresent; j++)
                 v065_slot->fr[present[j]] =
                     frow[present[j]];
-            v065_slot->params =
-                (uint32_t)quant_shift |
-                ((uint32_t)eg_order << 4) |
-                ((uint32_t)set_kind << 8) |
-                ((uint32_t)count_order << 12);
+            v065_slot->params = v091_mag_params;
             v065_slot->qent = qent_tot - v065_q0;
             v065_slot->table = table_tot - v065_t0;
         }
@@ -22270,6 +22483,12 @@ static uint64_t __attribute__((aligned(64), hot,
      * reuses the candidate search's proportional split as the
      * normalized row. Every cost, winner and frequency is
      * identical to the v0.34 computation. */
+    if (v091_ec_on < 0)
+        v091_ec_on = getenv("ZVX_V091_EC") == NULL;
+    const int ec_on = v091_ec_on;
+    if (v091_pf_on < 0)
+        v091_pf_on = getenv("ZVX_V091_PF") == NULL;
+    const int pf_on = v091_pf_on;
     const uint8_t *eg_tab = eg_order == 0 ? eg0_tab
                             : eg_order == 1 ? eg1_tab
                             : eg_order == 2 ? eg2_tab
@@ -22304,6 +22523,18 @@ static uint64_t __attribute__((aligned(64), hot,
     if (v065_memo && v065_memo_on < 0)
         v065_memo_on = getenv("ZVX_V065_MEMO") == NULL;
     v065_memo = v065_memo && v065_memo_on;
+    /* v0.91: memo params / enable flags are call-
+     * invariant; hoist them out of the row loop. */
+    if (v072_binmemo_on < 0)
+        v072_binmemo_on =
+            getenv("ZVX_V072_BINMEMO") == NULL;
+    const int v091_binmemo_on = v072_binmemo_on;
+    const uint32_t v091_bin_params =
+        (uint32_t)quant_shift |
+        ((uint32_t)eg_order << 4) |
+        ((uint32_t)set_kind << 8) |
+        ((uint32_t)count_order << 12);
+    const uint32_t v091_mag_params = v091_bin_params;
     /* Boundary-snap candidate values (largest freq with a
      * given EGk length: (1<<k) * (2^(j+1) - 1)) with their
      * qent/table terms, built once per call. */
@@ -22321,6 +22552,14 @@ static uint64_t __attribute__((aligned(64), hot,
         snap_bits[vi] = (int)bits[snap_vals[vi] << quant_shift];
         snap_eg[vi] = eg_tab[snap_vals[vi] - 1];
     }
+    /* v0.91: smallest snap candidate above 1 (0 if none),
+     * for the fs == 1 snap-skip bound below. */
+    int snap_min_gt1 = 0;
+    for (vi = 0; vi < nsnap; vi++)
+        if (snap_vals[vi] > 1) {
+            snap_min_gt1 = snap_vals[vi];
+            break;
+        }
     /* Binary-split boundary candidates (v0.37): the
      * Exp-Golomb boundary splits and their qent/table
      * terms depend only on psize/eg_order, not on the
@@ -22554,6 +22793,47 @@ static uint64_t __attribute__((aligned(64), hot,
         c = order != NULL ? order[pos] : pos;
         {
         const uint32_t *cc = counts + (size_t)c * stride;
+        if (pf_on && pos + 4 < nctx &&
+            ((nsyms == 9 && stride == 9 && v065_memo) ||
+             (nsyms == 2 && derive60 == NULL &&
+              v091_binmemo_on))) {
+            int c2 = order != NULL ? order[pos + 4]
+                                   : pos + 4;
+            const uint32_t *cc2 =
+                counts + (size_t)c2 * stride;
+            __builtin_prefetch(cc2, 0, 1);
+            if (freq_out != NULL)
+                __builtin_prefetch(
+                    freq_out + (size_t)c2 * nsyms, 1, 1);
+            if (nsyms == 9) {
+                uint64_t x0, x1, x2, x3, h;
+                memcpy(&x0, cc2, 8);
+                memcpy(&x1, cc2 + 2, 8);
+                memcpy(&x2, cc2 + 4, 8);
+                memcpy(&x3, cc2 + 6, 8);
+                h = x0 * 0x9e3779b97f4a7c15ull ^
+                    x1 * 0xbf58476d1ce4e5b9ull ^
+                    x2 * 0x94d049bb133111ebull ^
+                    x3 * 0x2545f4914f6cdd1dull ^
+                    (uint64_t)cc2[8] *
+                        0x9fb21c651e98df25ull;
+                h ^= h >> 29;
+                h *= 0xbf58476d1ce4e5b9ull;
+                __builtin_prefetch(
+                    &v065_mag_memo[(h >> 32) & 16383u],
+                    1, 1);
+            } else {
+                uint64_t bh =
+                    (((uint64_t)cc2[0] << 32) | cc2[1]) *
+                    0x9e3779b97f4a7c15ull;
+                __builtin_prefetch(
+                    &v072_bin_memo[((bh >> 32) ^
+                                     v091_bin_params *
+                                         0x9e3779b1u) &
+                                    8191u],
+                    1, 1);
+            }
+        }
         uint16_t *frow = freq_out ? freq_out + (size_t)c * nsyms
                                   : freq_row;
         v065_slot = NULL;
@@ -22567,11 +22847,7 @@ static uint64_t __attribute__((aligned(64), hot,
              * measured and dropped: hit rate fell to
              * 232856.) */
             uint64_t x0, x1, x2, x3, h;
-            uint32_t params =
-                (uint32_t)quant_shift |
-                ((uint32_t)eg_order << 4) |
-                ((uint32_t)set_kind << 8) |
-                ((uint32_t)count_order << 12);
+            uint32_t params = v091_mag_params;
             memcpy(&x0, cc, 8);
             memcpy(&x1, cc + 2, 8);
             memcpy(&x2, cc + 4, 8);
@@ -22621,18 +22897,11 @@ static uint64_t __attribute__((aligned(64), hot,
                 continue;
             }
             v072_bin_memo_entry *bslot = NULL;
-            uint32_t bparams = 0;
-            if (v072_binmemo_on < 0)
-                v072_binmemo_on =
-                    getenv("ZVX_V072_BINMEMO") == NULL;
-            if (v072_binmemo_on) {
+            uint32_t bparams = v091_bin_params;
+            if (v091_binmemo_on) {
                 uint64_t bh =
                     (((uint64_t)c0 << 32) | c1) *
                     0x9e3779b97f4a7c15ull;
-                bparams = (uint32_t)quant_shift |
-                          ((uint32_t)eg_order << 4) |
-                          ((uint32_t)set_kind << 8) |
-                          ((uint32_t)count_order << 12);
                 bslot = &v072_bin_memo[((bh >> 32) ^
                                          bparams * 0x9e3779b1u) &
                                         8191u];
@@ -23140,6 +23409,45 @@ static uint64_t __attribute__((aligned(64), hot,
                     bits_fd = (int)bits[fd << quant_shift];
                     eg_fs = s == last_s ? 0 : eg_tab[fs - 1];
                     eg_fd = dom_s == last_s ? 0 : eg_tab[fd - 1];
+                    if (ec_on && fs == 1 && fd >= 2 &&
+                        snap_min_gt1 > 1) {
+                        /* v0.91 snap-skip bound: every
+                         * candidate nf > 1 moves nf - 1
+                         * units from the dominant symbol.
+                         * delta(nf) >= -cc_s*bits[1<<qs]
+                         *   + cc_dom*(nf-1)*(dbits-2)
+                         *   - COST_SCALE*(eg_fs + eg_fd)
+                         * where dbits = cost_dbits[qs]
+                         * [fd-1]: the dominant qent term
+                         * telescopes to a sum of nf-1
+                         * cost_dbits[qs][x] (x < fd), each
+                         * >= dbits - 2 because the true
+                         * differences 65536*log2((x+1)/x)
+                         * decrease in x and each rounded
+                         * difference is within 1 of the
+                         * true one; the symbol term is
+                         * >= -cc_s*bits[1<<qs] (snap_bits
+                         * >= 0) and the table term
+                         * >= -COST_SCALE*(eg_fs+eg_fd).
+                         * nf >= snap_min_gt1, so if the
+                         * bound with nf_min is >= 0 no
+                         * candidate strictly improves
+                         * (best_delta starts at 0) and the
+                         * evaluation is skipped exactly;
+                         * eval_ver/eval_fs were already
+                         * marked as in the full scan. */
+                        int64_t lb =
+                            cc_dom * (int64_t)(snap_min_gt1 - 1) *
+                                (cost_dbits[quant_shift][fd - 1] - 2) -
+                            cc_s * (int64_t)bits[1 << quant_shift] -
+                            (int64_t)COST_SCALE * (eg_fs + eg_fd);
+                        if (lb >= 0) {
+#ifdef ZVX_V091_STATS
+                            v091_snap_skip++;
+#endif
+                            continue;
+                        }
+                    }
                     best_f = fs;
                     for (vi = 0; vi < nsnap; vi++) {
                         int nf = snap_vals[vi], nfd;
@@ -23262,6 +23570,8 @@ static uint64_t __attribute__((aligned(64), hot,
                     }
                 }
             }
+            int sw_bj = -1, sw_bi = -1, sw_valid = 0;
+            int64_t sw_bg = 0, sw_bl = 0;
             for (iter = 0; iter < 96; iter++) {
                 int bj, bi2;
                 int bj_pos = -1, bi_pos = -1;
@@ -23277,7 +23587,12 @@ static uint64_t __attribute__((aligned(64), hot,
                  * what tracking them during the scan
                  * found), so every swap choice, tie rule
                  * and frequency is identical. */
-                if (use_blk) {
+                if (ec_on && !use_blk && sw_valid) {
+                    best_gain = sw_bg;
+                    bj_pos = sw_bj;
+                    best_loss = sw_bl;
+                    bi_pos = sw_bi;
+                } else if (use_blk) {
                     int b;
                     for (b = 0; b < nblk; b++) {
                         if (blk_gain[b] > best_gain) {
@@ -23299,6 +23614,13 @@ static uint64_t __attribute__((aligned(64), hot,
                         best_loss = loss[j];
                         bi_pos = j;
                     }
+                }
+                if (ec_on && !use_blk && !sw_valid) {
+                    sw_bg = best_gain;
+                    sw_bj = bj_pos;
+                    sw_bl = best_loss;
+                    sw_bi = bi_pos;
+                    sw_valid = 1;
                 }
                 if (bj_pos < 0 || bi_pos < 0)
                     break;
@@ -23387,7 +23709,108 @@ static uint64_t __attribute__((aligned(64), hot,
                                           (s == last_s ? 0 : -eg_d[f - 1]);
                     }
                 }
-                if (use_blk) {
+                if (ec_on && !use_blk) {
+                    int pos2s[2] = { bi_pos, bj_pos };
+                    int t2;
+                    for (t2 = 0; t2 < 2; t2++) {
+                        int pos2 = pos2s[t2];
+                        if (pos2 == sw_bj) {
+                            if (gain[pos2] >= sw_bg)
+                                sw_bg = gain[pos2];
+                            else {
+                                sw_bg = INT64_MIN / 4;
+                                sw_bj = -1;
+                                for (j = 0; j < npresent; j++)
+                                    if (gain[j] > sw_bg) {
+                                        sw_bg = gain[j];
+                                        sw_bj = j;
+                                    }
+                            }
+                        } else if (gain[pos2] > sw_bg ||
+                                   (gain[pos2] == sw_bg &&
+                                    pos2 < sw_bj)) {
+                            sw_bg = gain[pos2];
+                            sw_bj = pos2;
+                        }
+                        if (pos2 == sw_bi) {
+                            if (loss[pos2] <= sw_bl)
+                                sw_bl = loss[pos2];
+                            else {
+                                sw_bl = INT64_MAX / 4;
+                                sw_bi = -1;
+                                for (j = 0; j < npresent; j++)
+                                    if (loss[j] < sw_bl) {
+                                        sw_bl = loss[j];
+                                        sw_bi = j;
+                                    }
+                            }
+                        } else if (loss[pos2] < sw_bl ||
+                                   (loss[pos2] == sw_bl &&
+                                    pos2 < sw_bi)) {
+                            sw_bl = loss[pos2];
+                            sw_bi = pos2;
+                        }
+                    }
+                }
+                if (use_blk && ec_on) {
+                    /* v0.91: incremental block winners.
+                     * Only the two touched marginals
+                     * changed. A block's gain winner is
+                     * unchanged unless the touched
+                     * position beats it (strictly, or ties
+                     * from a lower position -- the scan's
+                     * first-attaining tie rule) or was the
+                     * winner and decreased (then rescan
+                     * that block's gain only); loss is
+                     * symmetric. Winners are exactly the
+                     * full rescan's, so every swap choice
+                     * is identical. */
+                    int t2;
+                    for (t2 = 0; t2 < 2; t2++) {
+                        int pos2 = t2 ? bj_pos : bi_pos;
+                        int b = pos2 >> 3;
+                        int j0 = b << 3;
+                        int j1 = j0 + 8 < npresent
+                                     ? j0 + 8
+                                     : npresent;
+                        if (pos2 == blk_gpos[b]) {
+                            if (gain[pos2] >= blk_gain[b])
+                                blk_gain[b] = gain[pos2];
+                            else {
+                                blk_gain[b] = INT64_MIN / 4;
+                                blk_gpos[b] = -1;
+                                for (j = j0; j < j1; j++)
+                                    if (gain[j] > blk_gain[b]) {
+                                        blk_gain[b] = gain[j];
+                                        blk_gpos[b] = j;
+                                    }
+                            }
+                        } else if (gain[pos2] > blk_gain[b] ||
+                                   (gain[pos2] == blk_gain[b] &&
+                                    pos2 < blk_gpos[b])) {
+                            blk_gain[b] = gain[pos2];
+                            blk_gpos[b] = pos2;
+                        }
+                        if (pos2 == blk_lpos[b]) {
+                            if (loss[pos2] <= blk_loss[b])
+                                blk_loss[b] = loss[pos2];
+                            else {
+                                blk_loss[b] = INT64_MAX / 4;
+                                blk_lpos[b] = -1;
+                                for (j = j0; j < j1; j++)
+                                    if (loss[j] < blk_loss[b]) {
+                                        blk_loss[b] = loss[j];
+                                        blk_lpos[b] = j;
+                                    }
+                            }
+                        } else if (loss[pos2] < blk_loss[b] ||
+                                   (loss[pos2] == blk_loss[b] &&
+                                    pos2 < blk_lpos[b])) {
+                            blk_loss[b] = loss[pos2];
+                            blk_lpos[b] = pos2;
+                        }
+                    }
+                } else if (use_blk) {
                     int t2;
                     for (t2 = 0; t2 < 2; t2++) {
                         int b = (t2 ? bj_pos : bi_pos) >> 3;
@@ -23438,11 +23861,7 @@ static uint64_t __attribute__((aligned(64), hot,
             for (j = 0; j < npresent; j++)
                 v065_slot->fr[present[j]] =
                     frow[present[j]];
-            v065_slot->params =
-                (uint32_t)quant_shift |
-                ((uint32_t)eg_order << 4) |
-                ((uint32_t)set_kind << 8) |
-                ((uint32_t)count_order << 12);
+            v065_slot->params = v091_mag_params;
             v065_slot->qent = qent_tot - v065_q0;
             v065_slot->table = table_tot - v065_t0;
         }
