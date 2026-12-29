@@ -1,4 +1,15 @@
-/* zvx.c - libzvx implementation (v0.88: container v45
+/* zvx.c - libzvx implementation (v0.89: speed recovery,
+ * bitstream unchanged, byte-identical to v0.88 -- audio
+ * level-18 encode 0.919x v0.88 total paired same-binary
+ * (fused pc7+pc11 trial costing: pc11 mode-20 trial
+ * intervals costed inside the level-17 trial walks and
+ * parked for pass-20 exact choice; per-signal
+ * 0.905-0.968, all faster; level-18/level-17 ~1.70x
+ * derived, was 1.855x), decode unchanged, sizes
+ * unchanged; video unchanged (histogram coalescing and
+ * bound-ordered scheme costing measured/rejected);
+ * containers v45/v32/v3.
+ * v0.88: container v45
  * for streams with audio, coded audio payload v19 /
  * entropy mode 20 (extended header 0x40|coupling, mode
  * byte 20, sub-mode byte; adaptive contexts widened to

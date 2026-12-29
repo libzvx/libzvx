@@ -11,7 +11,7 @@ extern "C" {
 #endif
 
 #define ZVX_VERSION_MAJOR 0
-#define ZVX_VERSION_MINOR 88
+#define ZVX_VERSION_MINOR 89
 #define ZVX_VERSION_PATCH 0
 
 /* Magic bytes at the start of every .zvx file: "ZVX1" */
@@ -95,10 +95,31 @@ typedef struct {
 typedef struct zvx_encoder zvx_encoder;
 typedef struct zvx_decoder zvx_decoder;
 
-/* Library version as "0.88.0". */
+/* Library version as "0.89.0". */
 const char *zvx_version_string(void);
 
-/* --- Encoder (v0.88: container v45 for streams with audio (v1-v44 files still decode bit-exact): audio payload v19 at encode level 18, exact-chosen per frame against payload v18 and older, so no audio frame regresses and levels 0-17 are byte-identical to v0.87 (container v45 for streams with audio; video-only files stay v32 8-bit RGB / v3 HDR/alpha, byte-identical). Entropy mode 20 is an extended-header form -- byte 0 = 0x40 | coupling, byte 1 = 20, byte 2 = sub-mode -- over the existing adaptive sub-modes 4/5/8/11/12/13/14/16 plain and 15/17/18/19 weighted (weighted inner modes 4/5/8/11/12/13/14/16), with every adaptive context bank widened to pc = min(bitlen(|prev residual|), 11) instead of 7 (context mode 6 = mode-5 layout, 2434 contexts; context mode 7 = mode-4 layout, 1630 contexts), separating the large-residual regime the pc cap of 7 merged; older decoders reject the extended header's reserved bits. The encoder trials sub-modes 4/5/11/13/14/16 plain and 15/17/18/19 weighted (inner 4/11/13/5/14/16; sub-modes 8/12 are defined in the format and decoder but not trialled) in a second pass after the level-17 trials. On the audio suite vs level 17: rock -6,030 bytes (-1.753%), piano 24-bit -3,555 bytes (-0.405%, ~0.936x FLAC-12 derived), speech stereo -362, live-room -9, electronic -8, rest unchanged, suite aggregate 5,656,388 -> 5,646,424 bytes (-9,964, -0.176%); level-18 encode 1.43-2.01x level 17 (1.855x total) disclosed -- the second trial pass -- decode neutral (0.994x). Video: gate_estimates histogram cache (3 of the 30 per-tile domain histograms are exact repeats of an already-summed array; cached by pointer within the call), byte-identical output; same-binary encode CPU at default threads footage 0.994x / texture 0.992x / ball 0.993x, single-thread neutral disclosed; bench sizes unchanged (footage 24,831,859 bytes, 29.94% of raw, 0.85x FFV1).
+/* --- Encoder (v0.89: speed recovery only, bitstream
+ * unchanged, every output byte-identical to v0.88
+ * (containers stay v45 with audio, v32/v3 video-only;
+ * bench sizes unchanged, footage 24,831,859 bytes,
+ * 29.94% of raw, 0.85x FFV1). Audio: level-18 encode
+ * cost recovery -- the pc11 (mode 20) trial costing is
+ * fused into the level-17 trial costing: plain mode
+ * 4/5 costing also costs its pc11 counterpart (mode
+ * 7/6) in the same residual walk, segmented-adaptive
+ * mode 11 costing likewise parks its pc11 variant,
+ * and the proven intervals are reused by the pass-20
+ * exact-choice selection, so selection and output are
+ * byte-identical at every level; level-18 encode
+ * 0.919x v0.88 total paired same-binary (95.96 vs
+ * 104.37 CPU-s on 6-frame suite slices, per-signal
+ * 0.905-0.968, all eight signals faster), level-18 /
+ * level-17 encode ratio ~1.70x derived (was 1.855x),
+ * sizes unchanged (suite level 18 5,646,424 bytes),
+ * decode unchanged. Video unchanged (tile histogram
+ * coalescing and bound-ordered scheme costing
+ * measured and rejected).
+ * v0.88: container v45 for streams with audio (v1-v44 files still decode bit-exact): audio payload v19 at encode level 18, exact-chosen per frame against payload v18 and older, so no audio frame regresses and levels 0-17 are byte-identical to v0.87 (container v45 for streams with audio; video-only files stay v32 8-bit RGB / v3 HDR/alpha, byte-identical). Entropy mode 20 is an extended-header form -- byte 0 = 0x40 | coupling, byte 1 = 20, byte 2 = sub-mode -- over the existing adaptive sub-modes 4/5/8/11/12/13/14/16 plain and 15/17/18/19 weighted (weighted inner modes 4/5/8/11/12/13/14/16), with every adaptive context bank widened to pc = min(bitlen(|prev residual|), 11) instead of 7 (context mode 6 = mode-5 layout, 2434 contexts; context mode 7 = mode-4 layout, 1630 contexts), separating the large-residual regime the pc cap of 7 merged; older decoders reject the extended header's reserved bits. The encoder trials sub-modes 4/5/11/13/14/16 plain and 15/17/18/19 weighted (inner 4/11/13/5/14/16; sub-modes 8/12 are defined in the format and decoder but not trialled) in a second pass after the level-17 trials. On the audio suite vs level 17: rock -6,030 bytes (-1.753%), piano 24-bit -3,555 bytes (-0.405%, ~0.936x FLAC-12 derived), speech stereo -362, live-room -9, electronic -8, rest unchanged, suite aggregate 5,656,388 -> 5,646,424 bytes (-9,964, -0.176%); level-18 encode 1.43-2.01x level 17 (1.855x total) disclosed -- the second trial pass -- decode neutral (0.994x). Video: gate_estimates histogram cache (3 of the 30 per-tile domain histograms are exact repeats of an already-summed array; cached by pointer within the call), byte-identical output; same-binary encode CPU at default threads footage 0.994x / texture 0.992x / ball 0.993x, single-thread neutral disclosed; bench sizes unchanged (footage 24,831,859 bytes, 29.94% of raw, 0.85x FFV1).
  * v0.87: speed recovery only, bitstream
  * unchanged, every output byte-identical to v0.86
  * (containers stay v44 with audio, v32/v3 video-only;
@@ -599,7 +620,7 @@ int zvx_encode_keyframe(zvx_encoder *enc, const zvx_frame *frame,
 zvx_decoder *zvx_decoder_create(void);
 void zvx_decoder_destroy(zvx_decoder *dec);
 /* Container version of the files this decoder reads: 45
- * (v0.88 with audio; v25 payload codec for 8-bit RGB,
+ * (v0.88/v0.89 with audio; v25 payload codec for 8-bit RGB,
  * v3 payload codec for HDR/alpha -- set the stream's video
  * info with zvx_decoder_set_video_info so HDR/alpha v45
  * payloads dispatch to the v3 codec, or set version 3),
