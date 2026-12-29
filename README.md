@@ -11,7 +11,7 @@ decodes faster.
 
 | | |
 |---|---|
-| **Version** | v0.86 (container v44 with audio; v32/v3 video-only) |
+| **Version** | v0.87 (container v44 with audio; v32/v3 video-only) |
 | **Extension / magic** | `.zvx` / `ZVX1` |
 | **Implementation** | C11, no dependencies |
 | **License** | MIT |
@@ -255,6 +255,27 @@ ERR_BUFFER. Intra residuals are now wrapped modulo the
 alphabet size and unwrapped on decode (a no-op for every
 previously valid pixel, so bench output is unchanged);
 a correlated-noise regression test covers it.
+v0.87 is speed recovery only, bitstream unchanged, every output
+byte-identical to v0.86 (containers stay v44 with audio, v32/v3
+video-only; bench sizes unchanged, footage 24,831,859 bytes, 29.94%
+of raw, 0.85x FFV1). Video: the v0.86 proven-lower-bound abort is
+extended to old-mode (234/60-context) candidate costing, and abort
+checks run at a granularity matched to row width (binary rows every
+32, magnitude every 8, wide generic rows every row), byte-identical
+output; single-thread same-binary encode CPU vs v0.86 behaviour:
+footage 0.940x, texture 0.850x, ball 0.937x, noise 0.874x, pan
+0.988x disclosed as neutral (footage 0.933x vs pristine v0.86);
+default-thread wall footage 0.899x, texture 0.905x, ball 0.891x.
+Audio: level-17 encode cost recovery (fused mode 4+5 costing for
+segmented side channels, exact integer pitch proxy, AVX-512 exact
+pitch dot and least-squares accumulation runtime-gated with scalar
+fallback, int32 segmented FIR proxy), byte-identical at every level
+0-17; level-17 encode 0.992x v0.86 overall (speech stereo 0.982x,
+speech mono 0.988x, live-room 0.990x, electronic/ambient 0.991x,
+music 0.997x; piano 24-bit 1.005x / rock 1.014x within the
+level-16 control noise, disclosed), sizes unchanged (suite level 17
+5,656,388 bytes, piano 24-bit -0.090% vs level 16, ~0.940x
+FLAC-12); decode untouched.
 v0.86 adds container v44 for streams with audio
 (v1-v43 files still decode bit-exact): audio payload
 v18 at encode level 17, exact-chosen per frame against
@@ -1645,9 +1666,15 @@ ideas that were measured and rejected, is in [SPEC.md](SPEC.md).
 
 ZVX is developed in small, measured, incremental releases
 (v0.2, v0.3, …), each one benchmarked against FFV1 and lossless
-x264rgb before it ships. Current state: **v0.86** — smaller than
+x264rgb before it ships. Current state: **v0.87** — smaller than
 FFV1 on real footage (0.85×), still slower; closing the speed
-gap is the active work. (v0.86, container v44 with
+gap is the active work. (v0.87 is byte-identical speed
+recovery: video old-mode lower-bound abort + finer
+abort checks, footage encode CPU 0.933x v0.86
+single-thread (pan neutral disclosed); audio level-17
+encode 0.992x v0.86 (piano/rock within control noise
+disclosed), decode untouched, sizes unchanged.
+v0.86, container v44 with
 audio, adds segmented FIR weighted-coupling (mode 19)
 audio payload v18: piano 24-bit -0.090%, suite
 aggregate -0.015% vs v0.85 level 16, piano 24-bit

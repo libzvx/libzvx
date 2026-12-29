@@ -687,6 +687,13 @@ static inline int audio_cpu_avx2_fma(void)
                  __builtin_cpu_supports("fma");
     return cached;
 }
+static inline int audio_cpu_avx512f(void)
+{
+    static _Thread_local int cached = -1;
+    if (cached < 0)
+        cached = __builtin_cpu_supports("avx512f");
+    return cached;
+}
 
 /* AVX2/FMA clone of the LPC histogram below. Prediction
  * sums are accumulated in double over blocks of residuals:
@@ -3838,6 +3845,287 @@ static int cost_channel_adaptive(const int32_t *x, size_t n,
 }
 #undef ADAPT_LOOP
 
+/* Fused mode 4 + mode 5 costing (v0.87, encode speed
+ * only): one residual walk computing both modes' proven
+ * ideal-length intervals, exactly as two
+ * cost_channel_adaptive calls with prefix 0 and no
+ * resid cache would. The residual sequence and the
+ * context features (pc/pc2/zpat/sign classes) are the
+ * same for both modes; only the context numbers, mix
+ * and adaptation state differ, and each mode keeps its
+ * own adapt_state and accumulator, so both intervals --
+ * including the partial-lo interval when a mode's
+ * proven lower bound passes w_max at a 32-residual
+ * check -- are identical to the unfused calls. A mode
+ * that aborts stops updating its state; the walk
+ * continues for the other. resid4 semantics mirror
+ * cost_channel_adaptive: filled during the walk and
+ * marked done only when the walk runs to completion.
+ * Returns the mode 4 result (1 interval, 0 above w_max,
+ * -1 not applicable); the mode 5 result is in *rc5_out
+ * with its interval in the lo5/hi5/dlo5/dhi5 outputs. */
+static int cost_channel_adaptive45(const int32_t *x, size_t n,
+                                   int depth,
+                                   const adapt_cand *ch,
+                                   size_t w_max,
+                                   int64_t *resid4,
+                                   int *resid4_done,
+                                   size_t *lo4, size_t *hi4,
+                                   int *dlo4, int *dhi4,
+                                   size_t *lo5, size_t *hi5,
+                                   int *dlo5, int *dhi5,
+                                   int *rc5_out)
+{
+    size_t i, rn, warm_bytes, len_pos, bs;
+    adapt_state st4, st5;
+    arith_enc ae4, ae5;
+    int live4 = 1, live5 = 1, rc4 = 1, rc5 = 1;
+    int use_resid4, use_avx;
+    int pc = 0, pc2 = 0, zpat = 15, s1 = 1, s2 = 1, s3 = 1;
+    int64_t rbuf[256];
+    if ((size_t)ch->order > n) {
+        *rc5_out = -1;
+        return -1;
+    }
+    if (ch->type == 5) {
+        size_t w = 2 + ((size_t)depth + 7) / 8;
+        *lo4 = *hi4 = *lo5 = *hi5 = w;
+        *dlo4 = *dhi4 = *dlo5 = *dhi5 = 4;
+        *rc5_out = w > w_max ? 0 : 1;
+        return *rc5_out;
+    }
+    len_pos = 1 + (ch->type == 4 ? 1 + 2 * (size_t)ch->order
+                   : ch->type == 6 ? 2 + 2 * (size_t)ch->order
+                                   : 0);
+    warm_bytes = ((size_t)ch->order * (size_t)depth + 7) / 8;
+    if (len_pos + 1 + warm_bytes + 1 > w_max) {
+        *lo4 = *lo5 = len_pos + warm_bytes + 2;
+        *hi4 = *hi5 = (size_t)-1 / 4;
+        *dlo4 = *dlo5 = 0;
+        *dhi4 = *dhi5 = 4;
+        *rc5_out = 0;
+        return 0;
+    }
+    adapt_init(&st4, 4);
+    adapt_init(&st5, 5);
+    ae4.acc = ae5.acc = 0;
+    ae4.pending = ae5.pending = 0;
+    rn = n - (size_t)ch->order;
+    use_resid4 = resid4 != NULL && *resid4_done;
+    use_avx = !use_resid4 &&
+              adapt_resid_avx_ok(ch->type, ch->order);
+    for (bs = 0; bs < rn && (live4 || live5); bs += 256) {
+        size_t be = bs + 256 < rn ? bs + 256 : rn;
+        if (use_avx)
+            adapt_resid_block_avx2(
+                x, (size_t)ch->order + bs, be - bs, ch->coef,
+                ch->order, ch->shift, 1,
+                resid4 != NULL ? resid4 + bs : rbuf, NULL);
+        for (i = bs; i < be; i++) {
+            int64_t r;
+            int pcnext = 0;
+            if (use_resid4) {
+                r = resid4[i];
+            } else if (use_avx) {
+                r = resid4 != NULL ? resid4[i] : rbuf[i - bs];
+            } else {
+                size_t idx = (size_t)ch->order + i;
+                r = (int64_t)x[idx] -
+                    predict_r(x, idx, ch->type, ch->coef,
+                              ch->order, ch->shift, 1);
+                if (resid4 != NULL)
+                    resid4[i] = r;
+            }
+            if (r == 0) {
+                if (live4)
+                    cost_bit4(&ae4, &st4, pc * 16 + zpat,
+                              1008 + pc, 0, 1);
+                if (live5)
+                    cost_bit5(&ae5, &st5,
+                              (pc * 16 + zpat) * 2 +
+                                  (pc2 >= 3),
+                              1536 + pc, 0, 1);
+            } else {
+                uint64_t m = r > 0 ? (uint64_t)r
+                                   : (uint64_t)(-r);
+                int bl = bitlen64(m), j;
+                int cctx4 = 352 + pc * 12;
+                int cctx5 = 688 + (pc * 12) * 3 +
+                            (pc2 > pc ? 2
+                             : pc2 < pc ? 0 : 1);
+                int lbase4 = 448 + pc * 70;
+                int lbase5 = 976 + pc * 70;
+                int dist = 0, cpos = 0;
+                pcnext = bl > 7 ? 7 : bl;
+                if (live4) {
+                    cost_bit4(&ae4, &st4, pc * 16 + zpat,
+                              1008 + pc, 0, 0);
+                    cost_bit4(&ae4, &st4,
+                              128 + ((pc * 3 + s1) * 3 +
+                                     s2) * 3 + s3,
+                              1016 + pc * 3 + s1, 0, r > 0);
+                }
+                if (live5) {
+                    cost_bit5(&ae5, &st5,
+                              (pc * 16 + zpat) * 2 +
+                                  (pc2 >= 3),
+                              1536 + pc, 0, 0);
+                    cost_bit5(&ae5, &st5,
+                              256 + (((pc * 3 + s1) * 3 +
+                                      s2) * 3 + s3) * 2 +
+                                  (pc2 >= 2),
+                              1544 + pc * 3 + s1, 0, r > 0);
+                }
+                for (j = 0; j < bl - 1; j++) {
+                    if (live4)
+                        cost_bit4(&ae4, &st4, cctx4,
+                                  1040 + cpos, 0, 1);
+                    if (live5)
+                        cost_bit5(&ae5, &st5, cctx5,
+                                  1568 + cpos, 0, 1);
+                    if (j < 11) {
+                        cctx4 += 1;
+                        cctx5 += 3;
+                        cpos++;
+                    }
+                }
+                if (live4)
+                    cost_bit4(&ae4, &st4, cctx4, 1040 + cpos,
+                              0, 0);
+                if (live5)
+                    cost_bit5(&ae5, &st5, cctx5, 1568 + cpos,
+                              0, 0);
+                for (j = bl - 2; j >= 0; j--) {
+                    int hi = (int)((m >> (j + 1)) & 1u);
+                    int lctx = ((dist * 2 + hi) * 5 +
+                                (j > 4 ? 4 : j));
+                    if (live4)
+                        cost_bit4(&ae4, &st4, lbase4 + lctx,
+                                  1052 + lctx, 1,
+                                  (int)((m >> j) & 1u));
+                    if (live5)
+                        cost_bit5(&ae5, &st5, lbase5 + lctx,
+                                  1580 + lctx, 1,
+                                  (int)((m >> j) & 1u));
+                    if (dist < 6)
+                        dist++;
+                }
+            }
+            if ((i & 31) == 31) {
+                if (live4) {
+                    uint64_t acc_lo =
+                        ae4.acc > (uint64_t)ae4.pending
+                            ? ae4.acc - ae4.pending : 0;
+                    size_t alen_lb;
+                    acc_lo = acc_lo > (4ull << 20)
+                                 ? acc_lo - (4ull << 20) : 0;
+                    alen_lb = (size_t)((acc_lo +
+                                        (8ull << 20) - 1) /
+                                       (8ull << 20));
+                    if (len_pos + 1 + warm_bytes + alen_lb >
+                        w_max) {
+                        *lo4 = len_pos + 1 + warm_bytes +
+                               alen_lb;
+                        *hi4 = (size_t)-1 / 4;
+                        *dlo4 = 0;
+                        *dhi4 = 4;
+                        live4 = 0;
+                        rc4 = 0;
+                    }
+                }
+                if (live5) {
+                    uint64_t acc_lo =
+                        ae5.acc > (uint64_t)ae5.pending
+                            ? ae5.acc - ae5.pending : 0;
+                    size_t alen_lb;
+                    acc_lo = acc_lo > (4ull << 20)
+                                 ? acc_lo - (4ull << 20) : 0;
+                    alen_lb = (size_t)((acc_lo +
+                                        (8ull << 20) - 1) /
+                                       (8ull << 20));
+                    if (len_pos + 1 + warm_bytes + alen_lb >
+                        w_max) {
+                        *lo5 = len_pos + 1 + warm_bytes +
+                               alen_lb;
+                        *hi5 = (size_t)-1 / 4;
+                        *dlo5 = 0;
+                        *dhi5 = 4;
+                        live5 = 0;
+                        rc5 = 0;
+                    }
+                }
+                if (!live4 && !live5)
+                    break;
+            }
+            pc2 = pc;
+            pc = pcnext;
+            zpat = (r == 0 ? 8 : 0) | (zpat >> 1);
+            s3 = s2;
+            s2 = s1;
+            s1 = r < 0 ? 0 : r == 0 ? 1 : 2;
+        }
+    }
+    if (live4 || live5) {
+        /* Walk ran to completion (at least one mode
+         * live): resid4 is fully filled, as in
+         * cost_channel_adaptive. */
+        if (resid4 != NULL)
+            *resid4_done = 1;
+    }
+    if (live4) {
+        uint64_t acc_lo = ae4.acc > (uint64_t)ae4.pending
+                              ? ae4.acc - ae4.pending : 0;
+        uint64_t acc_hi = ae4.acc + ae4.pending +
+                          (4ull << 20);
+        size_t alen_lo, alen_hi;
+        acc_lo = acc_lo > (4ull << 20)
+                     ? acc_lo - (4ull << 20) : 0;
+        alen_lo = (size_t)((acc_lo + (8ull << 20) - 1) /
+                           (8ull << 20));
+        if (alen_lo < 1)
+            alen_lo = 1;
+        alen_hi = (size_t)((acc_hi + (8ull << 20) - 1) /
+                           (8ull << 20));
+        if (alen_hi < 1)
+            alen_hi = 1;
+        *lo4 = len_pos + uvarint_len((uint32_t)alen_lo) +
+               warm_bytes + alen_lo;
+        *hi4 = len_pos + uvarint_len((uint32_t)alen_hi) +
+               warm_bytes + alen_hi;
+        *dlo4 = 5 - (int)uvarint_len((uint32_t)alen_hi);
+        *dhi4 = 5 - (int)uvarint_len((uint32_t)alen_lo);
+        if (*lo4 > w_max)
+            rc4 = 0;
+    }
+    if (live5) {
+        uint64_t acc_lo = ae5.acc > (uint64_t)ae5.pending
+                              ? ae5.acc - ae5.pending : 0;
+        uint64_t acc_hi = ae5.acc + ae5.pending +
+                          (4ull << 20);
+        size_t alen_lo, alen_hi;
+        acc_lo = acc_lo > (4ull << 20)
+                     ? acc_lo - (4ull << 20) : 0;
+        alen_lo = (size_t)((acc_lo + (8ull << 20) - 1) /
+                           (8ull << 20));
+        if (alen_lo < 1)
+            alen_lo = 1;
+        alen_hi = (size_t)((acc_hi + (8ull << 20) - 1) /
+                           (8ull << 20));
+        if (alen_hi < 1)
+            alen_hi = 1;
+        *lo5 = len_pos + uvarint_len((uint32_t)alen_lo) +
+               warm_bytes + alen_lo;
+        *hi5 = len_pos + uvarint_len((uint32_t)alen_hi) +
+               warm_bytes + alen_hi;
+        *dlo5 = 5 - (int)uvarint_len((uint32_t)alen_hi);
+        *dhi5 = 5 - (int)uvarint_len((uint32_t)alen_lo);
+        if (*lo5 > w_max)
+            rc5 = 0;
+    }
+    *rc5_out = rc5;
+    return rc4;
+}
+
 /* Entropy mode 11 (payload v11, encode level 10):
  * segmented-adaptive. The mode 6 segment predictor
  * candidates (chosen per segment by exact Rice costing,
@@ -4717,6 +5005,240 @@ static double pitch_proxy(int64_t r)
     return bl + (double)(m >> (bl > 3 ? bl - 3 : 0)) / 8.0;
 }
 
+/* Exact integer form of pitch_proxy (v0.87, encode
+ * speed only): pitch_proxy(r) is a multiple of 1/8 and
+ * 8 * pitch_proxy(r) is 4 for r == 0 and 8 * bitlen(|r|)
+ * + (|r| >> max(bitlen - 3, 0)) otherwise, so sums and
+ * comparisons of the integer form are exactly those of
+ * the double form (segment sums stay far below 2^53/8,
+ * so the double sums are exact too). The walks below
+ * reproduce the gain-search / 3-tap proxy walks of
+ * pitch_trial_cost and pitch_seg_trial_channel,
+ * including the early break once the partial sum reaches
+ * the incumbent (the partial value is then only used
+ * for the >= comparison, as in the double walks; f past
+ * the break point is stale in both forms and is always
+ * overwritten before it is read, since the recurrence
+ * reads f[i - lag] with lag >= 20 and the kept walk
+ * rewrites the whole segment). */
+static AUDIO_ALWAYS_INLINE uint64_t pitch_proxy8(int64_t r)
+{
+    uint64_t m = r > 0 ? (uint64_t)r : (uint64_t)(-r);
+    int bl;
+    if (m == 0)
+        return 4;
+    bl = bitlen64(m);
+    return (uint64_t)(8 * bl) + (m >> (bl > 3 ? bl - 3 : 0));
+}
+static uint64_t pitch_base_proxy8(const int64_t *e, size_t rs,
+                                  size_t re)
+{
+    uint64_t sum = 0;
+    size_t i;
+    for (i = rs; i < re; i++)
+        sum += pitch_proxy8(e[i]);
+    return sum;
+}
+static uint64_t pitch_gain_walk8(const int64_t *e, int64_t *f,
+                                 size_t rs, size_t re, int lag,
+                                 int q, uint64_t best8)
+{
+    uint64_t proxy = 0;
+    size_t i;
+    for (i = rs; i < re; i++) {
+        int64_t fv = e[i];
+        if (i >= (size_t)lag)
+            fv -= floor_shift((int64_t)q *
+                              f[i - (size_t)lag], 5);
+        f[i] = fv;
+        proxy += pitch_proxy8(fv);
+        if (proxy >= best8)
+            break;
+    }
+    return proxy;
+}
+static uint64_t pitch_proxy3_walk8(const int64_t *e, int64_t *f,
+                                   size_t rs, size_t re,
+                                   int lag, const int q3[3],
+                                   uint64_t base8)
+{
+    uint64_t proxy = 0;
+    size_t i;
+    for (i = rs; i < re; i++) {
+        int64_t fv = e[i];
+        if (i > (size_t)lag)
+            fv -= floor_shift((int64_t)q3[0] *
+                                  f[i - (size_t)lag + 1] +
+                              (int64_t)q3[1] *
+                                  f[i - (size_t)lag] +
+                              (int64_t)q3[2] *
+                                  f[i - (size_t)lag - 1],
+                              5);
+        f[i] = fv;
+        proxy += pitch_proxy8(fv);
+        if (proxy >= base8)
+            break;
+    }
+    return proxy;
+}
+
+#if AUDIO_HAVE_AVX2_RT
+static inline int audio_cpu_avx512dq(void)
+{
+    static _Thread_local int cached = -1;
+    if (cached < 0)
+        cached = __builtin_cpu_supports("avx512f") &&
+                 __builtin_cpu_supports("avx512dq") &&
+                 __builtin_cpu_supports("fma");
+    return cached;
+}
+/* Exact AVX-512 forms of the pitch q0 fit and 3-tap
+ * least-squares accumulation (v0.87, encode speed only,
+ * segmented couplings). The scalar forms accumulate
+ * double sums of products e[i] * e[j]; when every |e| in
+ * range is at most 2^p with len * 2^(2p) <= 2^53, every
+ * product and every partial sum is an integer at most
+ * 2^53 in magnitude, hence exact in double in any
+ * accumulation order -- lane-wise FMA accumulation and
+ * the final lane reduction then give bit-identical sums
+ * to the scalar loops. The bound is checked at runtime;
+ * on failure the caller runs the scalar loop unchanged.
+ * Returns 1 when the sums were computed. */
+static __attribute__((target("avx512f,avx512dq,fma"))) int
+pitch_e_bound_ok(const int64_t *e, size_t lo, size_t hi,
+                 size_t len)
+{
+    __m512i mx = _mm512_setzero_si512();
+    /* aligned: GCC ASan stack frames fault on
+     * unaligned 64-byte stores to plain arrays */
+    __attribute__((aligned(64))) int64_t buf[8];
+    int64_t maxabs = 0;
+    size_t i = lo;
+    int bits = 0, p;
+    while (((len - 1) >> bits) > 0)
+        bits++;
+    /* len <= 2^bits, so len * 2^(2p) <= 2^53 for
+     * p = (53 - bits) / 2. */
+    p = (53 - bits) / 2;
+    {
+        int64_t limit = (int64_t)1 << p;
+        for (; i + 8 <= hi; i += 8) {
+            __m512i v = _mm512_loadu_si512(e + i);
+            mx = _mm512_max_epi64(mx, _mm512_abs_epi64(v));
+        }
+        _mm512_store_si512(buf, mx);
+        for (i = 0; i < 8; i++) {
+            /* abs(INT64_MIN) wraps negative in the vector
+             * lane; treat any negative lane as out of
+             * bound (scalar fallback). */
+            if (buf[i] < 0)
+                return 0;
+            if (buf[i] > maxabs)
+                maxabs = buf[i];
+        }
+        for (i = lo + ((hi - lo) & ~(size_t)7); i < hi; i++) {
+            int64_t v;
+            if (e[i] == INT64_MIN)
+                return 0;
+            v = e[i] < 0 ? -e[i] : e[i];
+            if (v > maxabs)
+                maxabs = v;
+        }
+        return maxabs <= limit;
+    }
+}
+static __attribute__((target("avx512f,avx512dq,fma"))) int
+pitch_q0_avx512(const int64_t *e, size_t rs, size_t re,
+                int lag, double *num_out, double *den_out)
+{
+    size_t lo = rs > (size_t)lag ? rs : (size_t)lag;
+    size_t i;
+    __m512d num = _mm512_setzero_pd();
+    __m512d den = _mm512_setzero_pd();
+    __attribute__((aligned(64))) double nb[8], db[8];
+    double ns = 0, ds = 0;
+    if (lo >= re)
+        return 0;
+    if (!pitch_e_bound_ok(e, lo - (size_t)lag, re, re - lo))
+        return 0;
+    for (i = lo; i + 8 <= re; i += 8) {
+        __m512d a = _mm512_cvtepi64_pd(
+            _mm512_loadu_si512(e + i));
+        __m512d b = _mm512_cvtepi64_pd(
+            _mm512_loadu_si512(e + i - (size_t)lag));
+        num = _mm512_fmadd_pd(a, b, num);
+        den = _mm512_fmadd_pd(b, b, den);
+    }
+    _mm512_store_pd(nb, num);
+    _mm512_store_pd(db, den);
+    for (i = 0; i < 8; i++) {
+        ns += nb[i];
+        ds += db[i];
+    }
+    for (i = lo + ((re - lo) & ~(size_t)7); i < re; i++) {
+        ns += (double)e[i] * (double)e[i - (size_t)lag];
+        ds += (double)e[i - (size_t)lag] *
+              (double)e[i - (size_t)lag];
+    }
+    *num_out = ns;
+    *den_out = ds;
+    return 1;
+}
+static __attribute__((target("avx512f,avx512dq,fma"))) int
+pitch_ls_avx512(const int64_t *e, size_t is, size_t re,
+                int lag, double m[3][4])
+{
+    __m512d acc[3][4];
+    size_t i;
+    int a, b;
+    if (is >= re)
+        return 0;
+    if (!pitch_e_bound_ok(e, is - (size_t)lag - 1, re,
+                          re - is))
+        return 0;
+    for (a = 0; a < 3; a++)
+        for (b = 0; b < 4; b++)
+            acc[a][b] = _mm512_setzero_pd();
+    for (i = is; i + 8 <= re; i += 8) {
+        __m512d v[3], y;
+        v[0] = _mm512_cvtepi64_pd(
+            _mm512_loadu_si512(e + i - (size_t)lag + 1));
+        v[1] = _mm512_cvtepi64_pd(
+            _mm512_loadu_si512(e + i - (size_t)lag));
+        v[2] = _mm512_cvtepi64_pd(
+            _mm512_loadu_si512(e + i - (size_t)lag - 1));
+        y = _mm512_cvtepi64_pd(_mm512_loadu_si512(e + i));
+        for (a = 0; a < 3; a++) {
+            for (b = 0; b < 3; b++)
+                acc[a][b] =
+                    _mm512_fmadd_pd(v[a], v[b], acc[a][b]);
+            acc[a][3] = _mm512_fmadd_pd(v[a], y, acc[a][3]);
+        }
+    }
+    for (a = 0; a < 3; a++)
+        for (b = 0; b < 4; b++) {
+            __attribute__((aligned(64))) double buf[8];
+            double s = 0;
+            int k;
+            _mm512_store_pd(buf, acc[a][b]);
+            for (k = 0; k < 8; k++)
+                s += buf[k];
+            m[a][b] = s;
+        }
+    for (i = is + ((re - is) & ~(size_t)7); i < re; i++) {
+        double v[3];
+        v[0] = (double)e[i - (size_t)lag + 1];
+        v[1] = (double)e[i - (size_t)lag];
+        v[2] = (double)e[i - (size_t)lag - 1];
+        for (a = 0; a < 3; a++) {
+            for (b = 0; b < 3; b++)
+                m[a][b] += v[a] * v[b];
+            m[a][3] += v[a] * (double)e[i];
+        }
+    }
+    return 1;
+}
+#endif
 /* Exact integer dot product for the lag search below:
  * clip values are bounded by 2^20, so each product is
  * below 2^40 and the 2048-term sum below 2^51; the AVX2
@@ -4748,6 +5270,35 @@ pitch_dot_avx2(const int32_t *a, const int32_t *b, size_t n)
         dot += (int64_t)a[i] * (int64_t)b[i];
     return dot;
 }
+/* AVX-512 form of the same exact integer dot (v0.87,
+ * encode speed only, segmented couplings): 16 int32
+ * lanes per step, products accumulated in 64-bit lanes
+ * exactly as the AVX2 form, so the result is
+ * bit-identical at every level. */
+static __attribute__((target("avx512f"))) int64_t
+pitch_dot_avx512(const int32_t *a, const int32_t *b, size_t n)
+{
+    __m512i acc = _mm512_setzero_si512();
+    __attribute__((aligned(64))) int64_t buf[8];
+    int64_t dot;
+    size_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        __m512i av = _mm512_loadu_si512(a + i);
+        __m512i bv = _mm512_loadu_si512(b + i);
+        acc = _mm512_add_epi64(acc,
+                               _mm512_mul_epi32(av, bv));
+        acc = _mm512_add_epi64(
+            acc,
+            _mm512_mul_epi32(_mm512_srli_epi64(av, 32),
+                             _mm512_srli_epi64(bv, 32)));
+    }
+    _mm512_store_si512(buf, acc);
+    dot = buf[0] + buf[1] + buf[2] + buf[3] + buf[4] +
+          buf[5] + buf[6] + buf[7];
+    for (; i < n; i++)
+        dot += (int64_t)a[i] * (int64_t)b[i];
+    return dot;
+}
 #endif
 static int64_t pitch_dot(const int32_t *a, const int32_t *b,
                          size_t n)
@@ -4762,6 +5313,16 @@ static int64_t pitch_dot(const int32_t *a, const int32_t *b,
         dot += (int64_t)a[i] * (int64_t)b[i];
     return dot;
 }
+static int64_t pitch_dot_fast(const int32_t *a,
+                              const int32_t *b, size_t n,
+                              int fast)
+{
+#if AUDIO_HAVE_AVX2_RT
+    if (fast && audio_cpu_avx512f())
+        return pitch_dot_avx512(a, b, n);
+#endif
+    return pitch_dot(a, b, n);
+}
 
 /* Returns 0, or -1 on allocation failure (lags left
  * zeroed, as before; callers must not cache a proven
@@ -4769,7 +5330,8 @@ static int64_t pitch_dot(const int32_t *a, const int32_t *b,
 static int pitch_search_lags(const int64_t *e, size_t rn,
                               int order, size_t n, int *lags,
                               size_t seg_len, int lag_max,
-                              size_t search_win, int search_step)
+                              size_t search_win, int search_step,
+                              int fast)
 {
     size_t nseg = (n + seg_len - 1) / seg_len, s;
     int32_t *clip = (int32_t *)malloc(seg_len *
@@ -4842,10 +5404,10 @@ static int pitch_search_lags(const int64_t *e, size_t rn,
                         if (lag < PITCH_LAG_MIN ||
                             lag > lag_max)
                             continue;
-                        dot = pitch_dot(
+                        dot = pitch_dot_fast(
                             clip + (ws - rs),
                             clip + (ws - (size_t)lag - rs),
-                            we - ws);
+                            we - ws, fast);
                         esrc = prefix[we - (size_t)lag - rs] -
                                prefix[ws - (size_t)lag - rs];
                         if (esrc <= 0)
@@ -5068,7 +5630,7 @@ static int pitch_trial_cost(const int32_t *x, size_t n,
                             int variant_byte, int copy_f,
                             size_t known_lo, size_t known_hi,
                             int known_dlo, int known_dhi,
-                            pitch_trial_state *st)
+                            int fast, pitch_trial_state *st)
 {
     size_t rn, nseg, s, i, prefix;
     int64_t *e, *f;
@@ -5160,7 +5722,7 @@ have_e:
     if (!*lags_done) {
         if (pitch_search_lags(e, rn, cand->order, n,
                               lags, seg_len, lag_max,
-                              2048, 2) != 0) {
+                              2048, 2, fast) != 0) {
             /* Allocation failure: lags stay zeroed and
              * lags_done set, exactly as before, but no
              * lower bound is proven. */
@@ -5198,6 +5760,15 @@ have_e:
         seg3[s] = 0;
         if (prep != NULL && prep->base_done[s]) {
             base_proxy = prep->base_proxy[s];
+        } else if (fast) {
+            /* Integer proxy walk (see pitch_proxy8):
+             * identical sum, stored as the same double. */
+            base_proxy =
+                (double)pitch_base_proxy8(e, rs, re) / 8.0;
+            if (prep != NULL) {
+                prep->base_proxy[s] = base_proxy;
+                prep->base_done[s] = 1;
+            }
         } else {
             for (i = rs; i < re; i++)
                 base_proxy += pitch_proxy(e[i]);
@@ -5217,6 +5788,11 @@ have_e:
             q0 = prep->q0[s];
         } else {
             double num = 0, den = 0;
+#if AUDIO_HAVE_AVX2_RT
+            if (!(fast && audio_cpu_avx512dq() &&
+                  pitch_q0_avx512(e, rs, re, lag, &num,
+                                  &den)))
+#endif
             for (i = rs; i < re; i++) {
                 if (i >= (size_t)lag) {
                     num += (double)e[i] * (double)e[i - lag];
@@ -5246,6 +5822,22 @@ have_e:
         if (prep != NULL && hist12 && prep->seg_done[s]) {
             best_q = prep->best_q[s];
             best_proxy = prep->best_proxy[s];
+        } else if (fast) {
+            uint64_t best8 =
+                (uint64_t)(best_proxy * 8.0 + 0.5);
+            for (dq = -2; dq <= 12; dq += dq < 2 ? 1 : 2) {
+                int q = q0 + dq;
+                uint64_t proxy8;
+                if (q == 0 || q < -31 || q > 31)
+                    continue;
+                proxy8 = pitch_gain_walk8(e, f, rs, re, lag,
+                                          q, best8);
+                if (proxy8 < best8) {
+                    best8 = proxy8;
+                    best_proxy = (double)best8 / 8.0;
+                    best_q = q;
+                }
+            }
         } else
         for (dq = -2; dq <= 12; dq += dq < 2 ? 1 : 2) {
             int q = q0 + dq;
@@ -5294,6 +5886,11 @@ have_e:
                 ok3 = prep->ok3[s];
                 goto have_ls;
             }
+#if AUDIO_HAVE_AVX2_RT
+            if (!(fast && audio_cpu_avx512dq() &&
+                  pitch_ls_avx512(e, is, re, lag, m)))
+#endif
+            {
             for (a = 0; a < 3; a++)
                 for (b = 0; b < 4; b++)
                     m[a][b] = 0;
@@ -5307,6 +5904,7 @@ have_e:
                         m[a][b] += v[a] * v[b];
                     m[a][3] += v[a] * (double)e[i];
                 }
+            }
             }
             for (a = 0; a < 3 && ok3; a++) {
                 int piv = a;
@@ -5389,6 +5987,13 @@ have_e:
             }
         have_ls:
             if (ok3) {
+                if (fast) {
+                    proxy3 = (double)pitch_proxy3_walk8(
+                                 e, f, rs, re, lag, q3,
+                                 (uint64_t)(base_proxy * 8.0 +
+                                            0.5)) /
+                             8.0;
+                } else
                 for (i = rs; i < re; i++) {
                     int64_t fv = e[i];
                     if (i > (size_t)lag)
@@ -5665,14 +6270,15 @@ static size_t pitch_trial_channel(const int32_t *x, size_t n,
                                   int variant_byte,
                                   size_t *lo_out,
                                   size_t *hi_out,
-                                  int *dlo_out, int *dhi_out)
+                                  int *dlo_out, int *dhi_out,
+                                  int fast)
 {
     pitch_trial_state st;
     int kind = pitch_trial_cost(x, n, depth, waste, cand,
                                 w_max, lags, lags_done,
                                 taps3, prep, seg_len,
                                 lag_max, variant_byte, 0,
-                                0, 0, 0, 0, &st);
+                                0, 0, 0, 0, fast, &st);
     size_t w = 0;
     *lb_out = st.lb;
     *lo_out = st.lo;
@@ -5716,7 +6322,7 @@ static size_t pitch_seg_trial_channel(const int32_t *x, size_t n,
                                       size_t *lo_out,
                                       size_t *hi_out,
                                       int *dlo_out,
-                                      int *dhi_out)
+                                      int *dhi_out, int fast)
 {
     size_t rn, nseg, s, i, prefix, pos;
     int order0 = seg->cand[0].order;
@@ -5754,7 +6360,7 @@ static size_t pitch_seg_trial_channel(const int32_t *x, size_t n,
     }
     if (pitch_search_lags(e, rn, order0, n, lags,
                           PITCH_SEG, PITCH_LAG_MAX,
-                          2048, 2) != 0) {
+                          2048, 2, fast) != 0) {
         free(e);
         free(f);
         return 0; /* allocation failure: nothing proven */
@@ -5769,8 +6375,12 @@ static size_t pitch_seg_trial_channel(const int32_t *x, size_t n,
             re = rn;
         gains[s][0] = gains[s][1] = gains[s][2] = 0;
         seg3[s] = 0;
-        for (i = rs; i < re; i++)
-            base_proxy += pitch_proxy(e[i]);
+        if (fast)
+            base_proxy =
+                (double)pitch_base_proxy8(e, rs, re) / 8.0;
+        else
+            for (i = rs; i < re; i++)
+                base_proxy += pitch_proxy(e[i]);
         tot_base += base_proxy;
         tot_best += base_proxy;
         if (lag <= 0) {
@@ -5780,6 +6390,11 @@ static size_t pitch_seg_trial_channel(const int32_t *x, size_t n,
         }
         {
             double num = 0, den = 0;
+#if AUDIO_HAVE_AVX2_RT
+            if (!(fast && audio_cpu_avx512dq() &&
+                  pitch_q0_avx512(e, rs, re, lag, &num,
+                                  &den)))
+#endif
             for (i = rs; i < re; i++) {
                 if (i >= (size_t)lag) {
                     num += (double)e[i] * (double)e[i - lag];
@@ -5795,6 +6410,23 @@ static size_t pitch_seg_trial_channel(const int32_t *x, size_t n,
             }
         }
         best_proxy = base_proxy;
+        if (fast) {
+            uint64_t best8 =
+                (uint64_t)(best_proxy * 8.0 + 0.5);
+            for (dq = -2; dq <= 12; dq += dq < 2 ? 1 : 2) {
+                int q = q0 + dq;
+                uint64_t proxy8;
+                if (q == 0 || q < -31 || q > 31)
+                    continue;
+                proxy8 = pitch_gain_walk8(e, f, rs, re, lag,
+                                          q, best8);
+                if (proxy8 < best8) {
+                    best8 = proxy8;
+                    best_proxy = (double)best8 / 8.0;
+                    best_q = q;
+                }
+            }
+        } else
         for (dq = -2; dq <= 12; dq += dq < 2 ? 1 : 2) {
             int q = q0 + dq;
             double proxy = 0;
@@ -5821,6 +6453,11 @@ static size_t pitch_seg_trial_channel(const int32_t *x, size_t n,
             double proxy3 = 0;
             size_t is = rs > (size_t)lag ? rs
                                          : (size_t)lag + 1;
+#if AUDIO_HAVE_AVX2_RT
+            if (!(fast && audio_cpu_avx512dq() &&
+                  pitch_ls_avx512(e, is, re, lag, m)))
+#endif
+            {
             for (a = 0; a < 3; a++)
                 for (b = 0; b < 4; b++)
                     m[a][b] = 0;
@@ -5834,6 +6471,7 @@ static size_t pitch_seg_trial_channel(const int32_t *x, size_t n,
                         m[a][b] += v[a] * v[b];
                     m[a][3] += v[a] * (double)e[i];
                 }
+            }
             }
             for (a = 0; a < 3 && ok3; a++) {
                 int piv = a;
@@ -5904,6 +6542,13 @@ static size_t pitch_seg_trial_channel(const int32_t *x, size_t n,
                     ok3 = 0;
             }
             if (ok3) {
+                if (fast) {
+                    proxy3 = (double)pitch_proxy3_walk8(
+                                 e, f, rs, re, lag, q3,
+                                 (uint64_t)(base_proxy * 8.0 +
+                                            0.5)) /
+                             8.0;
+                } else
                 for (i = rs; i < re; i++) {
                     int64_t fv = e[i];
                     if (i > (size_t)lag)
@@ -6698,16 +7343,43 @@ static uint64_t wa_fir_proxy(const int32_t *base,
 /* Mode 19 segmented FIR proxy: the wa_fir_proxy sum with
  * taps changing every 4096 samples (taps[3 * (i / 4096)]),
  * over the full frame so the delta against the mode 17
- * proxy counts the same difference terms. Scalar int64
- * (one evaluation per form, after the per-segment search
- * has picked the taps with wa_fir_proxy on each segment);
- * aborts returning a proven lower bound >= best. */
+ * proxy counts the same difference terms. One evaluation
+ * per candidate/form, after the per-segment search has
+ * picked the taps with wa_fir_proxy on each segment;
+ * aborts returning a proven lower bound >= best. When
+ * every segment's tap sum is within tap_limit (the exact
+ * int32 bound of wa_fir_proxy), the int32 term walk is
+ * identical to the int64 one (v0.87). */
 static uint64_t wa_fir_seg_proxy(const int32_t *base,
                                  const int32_t *doth, size_t n,
-                                 const int *taps, uint64_t best)
+                                 const int *taps, uint64_t best,
+                                 int tap_limit)
 {
     uint64_t proxy = 0;
-    size_t i;
+    size_t i, nseg = (n + 4095) / 4096, sg;
+    int fits = 1;
+    for (sg = 0; sg < nseg; sg++) {
+        const int *tp = taps + 3 * sg;
+        if ((tp[0] < 0 ? -tp[0] : tp[0]) +
+                (tp[1] < 0 ? -tp[1] : tp[1]) +
+                (tp[2] < 0 ? -tp[2] : tp[2]) >
+            tap_limit)
+            fits = 0;
+    }
+    if (fits) {
+        int32_t tprev = (taps[0] * base[0] +
+                         taps[2] * (n > 1 ? base[1] : 0)) >>
+                        7;
+        for (i = 1; i < n; i++) {
+            const int *tp = taps + 3 * (i >> 12);
+            proxy += wa_fir_term(base, doth, n, i, tp[0],
+                                 tp[1], tp[2], &tprev);
+            if ((i & 255) == 0 &&
+                proxy + 4 * (uint64_t)(n - 1 - i) >= best)
+                return proxy + 4 * (uint64_t)(n - 1 - i);
+        }
+        return proxy;
+    }
     int64_t tprev = floor_shift((int64_t)taps[0] * base[0] +
                                     (int64_t)taps[2] *
                                         (n > 1 ? base[1] : 0),
@@ -6756,6 +7428,27 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
      * sentinel, wa_delta[4..7] the proxy gain against
      * the mode 17 gain. */
     int wa_seg[4][24];
+    /* Pre-costed mode 5 intervals for the segmented
+     * couplings (v0.87): the mode 4 trial of a coupling
+     * >= 12 side channel costs mode 5 in the same
+     * residual walk (cost_channel_adaptive45) and parks
+     * the proven interval here; the mode 5 trial of the
+     * same coupling then enters interval-first selection
+     * with it instead of walking the residuals again.
+     * A dedicated store because the adaptive cache
+     * (ADAPT_CACHE_MAX entries) is already full by the
+     * weighted couplings. Keyed by coupling and the full
+     * candidate; values are proven intervals for that
+     * stream/candidate/mode, so selection is exactly the
+     * re-costed one (as with an adaptive-cache interval
+     * hit). */
+    struct {
+        int coupling;
+        adapt_cand cand;
+        size_t lo, hi;
+        int dlo, dhi;
+    } seg5_iv[48];
+    int nseg5_iv = 0;
     /* Retained mode-15 side streams (forms 0/1), for the
      * exact coupling 6/7 skip below; NULL/!valid disables
      * it (allocation failure keeps the v0.78 path). */
@@ -7504,7 +8197,7 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                     continue;
                 seg_proxy = wa_fir_seg_proxy(
                     base, doth, n, wa_seg[cand * 2 + fform],
-                    wa_best_proxy[2 + fform]);
+                    wa_best_proxy[2 + fform], tap_limit);
                 if (seg_proxy < wa_best_proxy[2 + fform]) {
                     wa_delta[4 + cand * 2 + fform] =
                         wa_best_proxy[2 + fform] - seg_proxy;
@@ -8683,6 +9376,99 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                         }
                         if (limit < 3)
                             continue;
+                        if (coupling >= 12 && c == 1 &&
+                            trial_mode == 5) {
+                            /* Interval pre-costed during
+                             * this coupling's mode 4
+                             * trial (v0.87, see seg5_iv):
+                             * enter interval-first
+                             * selection exactly as an
+                             * adaptive-cache interval hit
+                             * above. */
+                            int ei5;
+                            rc = -2;
+                            for (ei5 = 0; ei5 < nseg5_iv;
+                                 ei5++) {
+                                if (seg5_iv[ei5].coupling ==
+                                        coupling &&
+                                    seg5_iv[ei5].cand.type ==
+                                        cand[ci]->type &&
+                                    seg5_iv[ei5].cand.order ==
+                                        cand[ci]->order &&
+                                    seg5_iv[ei5].cand.shift ==
+                                        cand[ci]->shift &&
+                                    memcmp(seg5_iv[ei5]
+                                               .cand.coef,
+                                           cand[ci]->coef,
+                                           sizeof(cand[ci]
+                                                      ->coef)) ==
+                                        0) {
+                                    clo[ci] =
+                                        seg5_iv[ei5].lo;
+                                    chi[ci] =
+                                        seg5_iv[ei5].hi;
+                                    cdelta_lo[ci] =
+                                        seg5_iv[ei5].dlo;
+                                    cdelta_hi[ci] =
+                                        seg5_iv[ei5].dhi;
+                                    clo_known[ci] = 1;
+                                    cstate[ci] =
+                                        clo[ci] <=
+                                                    w_max_bound &&
+                                                (gbest_ci < 0 ||
+                                                 clo[ci] <
+                                                     gbest_hi)
+                                            ? 1
+                                            : 0;
+                                    goto have_interval;
+                                }
+                            }
+                        }
+                        if (coupling >= 12 && c == 1 &&
+                            trial_mode == 4 &&
+                            cresid[ci] == NULL) {
+                            /* Cost mode 5 in the same
+                             * walk and park its proven
+                             * interval for this
+                             * coupling's mode 5 trial
+                             * (v0.87, see seg5_iv). The
+                             * mode 5 candidate pool of
+                             * this coupling is this same
+                             * pool (same std/extras
+                             * conditions for modes 4 and
+                             * 5), and the interval is
+                             * proven at this limit.
+                             * Interval-first selection is
+                             * exact for any proven
+                             * interval whatever limit the
+                             * mode 5 trial later runs at
+                             * (its bound need not be
+                             * <= this limit), so parking
+                             * it is exact. */
+                            size_t lo5, hi5;
+                            int dlo5, dhi5, rc5;
+                            rc = cost_channel_adaptive45(
+                                cx_in, n, cdepth, cand[ci],
+                                limit, cresid4[ci],
+                                cr4done[ci], &clo[ci],
+                                &chi[ci], &cdelta_lo[ci],
+                                &cdelta_hi[ci], &lo5, &hi5,
+                                &dlo5, &dhi5, &rc5);
+                            if (rc5 >= 0 && lo5 != 0 &&
+                                nseg5_iv < 48) {
+                                seg5_iv[nseg5_iv].coupling =
+                                    coupling;
+                                seg5_iv[nseg5_iv].cand =
+                                    *cand[ci];
+                                seg5_iv[nseg5_iv].lo = lo5;
+                                seg5_iv[nseg5_iv].hi = hi5;
+                                seg5_iv[nseg5_iv].dlo =
+                                    dlo5;
+                                seg5_iv[nseg5_iv].dhi =
+                                    dhi5;
+                                nseg5_iv++;
+                            }
+                        } else
                         rc = cost_channel_adaptive(
                             cx_in, n, cdepth, cand[ci], cmode,
                             limit, cprefix, cresid[ci],
@@ -9918,7 +10704,8 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                      * residuals be copied. */
                                     trial_mode >= 16 &&
                                         ncand >= 6,
-                                    0, 0, 0, 0, &pst[ei]);
+                                    0, 0, 0, 0, coupling >= 12,
+                                    &pst[ei]);
                                 if (*lags_done_ptr &&
                                     (variant16 >= 0
                                          ? lag_src16
@@ -10302,6 +11089,7 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                                 ncand >= 6,
                                             plo[ei], phi[ei],
                                             pdlo[ei], pdhi[ei],
+                                            coupling >= 12,
                                             &pst[ei]);
                                     if (dkind == 2) {
                                         w = pst[ei].w;
@@ -10719,7 +11507,8 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                             ? ce->cdelta_hi : 0,
                                         &trial_lo, &trial_hi,
                                         &trial_dlo,
-                                        &trial_dhi);
+                                        &trial_dhi,
+                                        coupling >= 12);
                                     if (w == 0 && trial_lb == 0)
                                         gen_failed = 1;
                                 }
@@ -11021,7 +11810,7 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                                 : PITCH_LAG_MAX,
                                 variant16, &trial_lo,
                                 &trial_hi, &trial_dlo,
-                                &trial_dhi);
+                                &trial_dhi, coupling >= 12);
                         }
                         if (*lags_done_ptr &&
                             (variant16 >= 0

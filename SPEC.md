@@ -1,6 +1,6 @@
 # ZVX — Zero-loss Video eXtended
 
-## Specification v0.86 (DRAFT)
+## Specification v0.87 (DRAFT)
 
 - **Format name:** ZVX — *Zero-loss Video eXtended*
 - **File extension:** `.zvx`
@@ -8,6 +8,33 @@
 - **Magic bytes:** `ZVX1` (`0x5A 0x56 0x58 0x31`) at offset 0
 - **License:** MIT (see LICENSE)
 - **Status:** DRAFT — open questions marked with [?]. libzvx
+  0.87.0 is speed recovery only, bitstream unchanged,
+  every output byte-identical to 0.86.0 (containers stay
+  v44 with audio, v32/v3 video-only; bench sizes
+  unchanged, footage 24,831,859 bytes, 29.94% of raw,
+  0.85x FFV1). Video: the v0.86 proven-lower-bound
+  abort extended to old-mode (234/60-context)
+  candidate costing, plus abort-check granularity by
+  row width (binary every 32, magnitude every 8, wide
+  generic every row), byte-identical output;
+  single-thread same-binary encode CPU vs v0.86
+  behaviour footage 0.940x, texture 0.850x, ball
+  0.937x, noise 0.874x, pan 0.988x neutral disclosed
+  (footage 0.933x vs pristine); default-thread wall
+  footage 0.899x, texture 0.905x, ball 0.891x. Audio:
+  level-17 encode cost recovery (fused mode 4+5
+  costing for segmented side channels, exact integer
+  pitch proxy, AVX-512 exact pitch dot +
+  least-squares accumulation runtime-gated with scalar
+  fallback, int32 segmented FIR proxy), byte-identical
+  at every level 0-17; level-17 encode 0.992x v0.86
+  overall (speech stereo 0.982x, speech mono 0.988x,
+  live-room 0.990x, electronic/ambient 0.991x, music
+  0.997x; piano 24-bit 1.005x / rock 1.014x within
+  level-16 control noise, disclosed), sizes unchanged
+  (suite level 17 5,656,388 bytes, piano 24-bit
+  -0.090% vs level 16, ~0.940x FLAC-12); decode
+  untouched.
   0.86.0 adds container v44 (written only for streams
   with audio, every video type; video-only files stay
   v32 8-bit RGB / v3 HDR/alpha, byte-identical; v1-v43
@@ -922,7 +949,7 @@ flags, u16 header size = 8).
 | Field | Size | Value |
 |---|---|---|
 | magic | 4 bytes | `ZVX1` |
-| version | 1 byte | `44` (files with audio written by v0.86, any depth/alpha; `43` files with audio written by v0.84/v0.85, any depth/alpha; `42` files with audio written by v0.78-v0.83, any depth/alpha; `41` files with audio written by v0.75-v0.77, any depth/alpha; `40` files with audio written by v0.73/v0.74, any depth/alpha; `39` files with audio written by v0.71/v0.72, any depth/alpha; `38` files with audio written by v0.70, any depth/alpha; `37` files with audio written by v0.68/v0.69, any depth/alpha; `36` files with audio written by v0.66/v0.67, any depth/alpha; `35` files with audio written by v0.63/v0.64/v0.65, any depth/alpha; `34` files with audio written by v0.61/v0.62, any depth/alpha; `33` files with audio written by v0.59/v0.60, any depth/alpha; `32` 8-bit RGB files written by v0.58, with or without audio, and video-only 8-bit RGB written by v0.59-v0.86; `31` files with audio written by v0.56/v0.57, any depth/alpha, and HDR/alpha with audio written by v0.58; `30` 8-bit RGB files written by v0.55, with or without audio, and video-only 8-bit RGB written by v0.56; `29` files with audio written by v0.53/v0.54, any depth/alpha, and HDR/alpha with audio written by v0.55; `28` files with audio written by v0.51/v0.52; `27` files with audio written by v0.50; `26` files with audio written by v0.49; `25` 8-bit RGB files written by v0.47/v0.48 and video-only v0.49; `24` v0.45/v0.46; `23` v0.44, `22` v0.42/v0.43, `21` v0.40/v0.41, `20` v0.38/v0.39, `19` v0.36/v0.37, `18` v0.34/v0.35, `17` v0.31-v0.33, `16` v0.30, `15` v0.29, `14` v0.28, `13` v0.26/v0.27, `12` v0.19-v0.25, `11` v0.18, `10` v0.16/v0.17, `9` v0.15, `8` v0.13/v0.14, `7` v0.12, `6` v0.11, `5` v0.10, `4` v0.8/v0.9, `3` for HDR or alpha, `2` for v0.3 files, `1` for v0.2 files) |
+| version | 1 byte | `44` (files with audio written by v0.86/v0.87, any depth/alpha; `43` files with audio written by v0.84/v0.85, any depth/alpha; `42` files with audio written by v0.78-v0.83, any depth/alpha; `41` files with audio written by v0.75-v0.77, any depth/alpha; `40` files with audio written by v0.73/v0.74, any depth/alpha; `39` files with audio written by v0.71/v0.72, any depth/alpha; `38` files with audio written by v0.70, any depth/alpha; `37` files with audio written by v0.68/v0.69, any depth/alpha; `36` files with audio written by v0.66/v0.67, any depth/alpha; `35` files with audio written by v0.63/v0.64/v0.65, any depth/alpha; `34` files with audio written by v0.61/v0.62, any depth/alpha; `33` files with audio written by v0.59/v0.60, any depth/alpha; `32` 8-bit RGB files written by v0.58, with or without audio, and video-only 8-bit RGB written by v0.59-v0.87; `31` files with audio written by v0.56/v0.57, any depth/alpha, and HDR/alpha with audio written by v0.58; `30` 8-bit RGB files written by v0.55, with or without audio, and video-only 8-bit RGB written by v0.56; `29` files with audio written by v0.53/v0.54, any depth/alpha, and HDR/alpha with audio written by v0.55; `28` files with audio written by v0.51/v0.52; `27` files with audio written by v0.50; `26` files with audio written by v0.49; `25` 8-bit RGB files written by v0.47/v0.48 and video-only v0.49; `24` v0.45/v0.46; `23` v0.44, `22` v0.42/v0.43, `21` v0.40/v0.41, `20` v0.38/v0.39, `19` v0.36/v0.37, `18` v0.34/v0.35, `17` v0.31-v0.33, `16` v0.30, `15` v0.29, `14` v0.28, `13` v0.26/v0.27, `12` v0.19-v0.25, `11` v0.18, `10` v0.16/v0.17, `9` v0.15, `8` v0.13/v0.14, `7` v0.12, `6` v0.11, `5` v0.10, `4` v0.8/v0.9, `3` for HDR or alpha, `2` for v0.3 files, `1` for v0.2 files) |
 | flags | 1 byte | bit 0: has audio; other bits reserved, must be zero (v24). Containers <= v23: bit 1 has alpha, bit 2 has index |
 | header size | 2 bytes | `8` |
 

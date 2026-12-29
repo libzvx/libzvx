@@ -6971,10 +6971,30 @@ static uint64_t exact_cost_counts_scalar(const uint32_t *counts, int nctx,
 
     uint64_t ab_last_qent = 0, ab_last_table = 0;
     int ab_last_pos = 0;
+    /* v0.87 encode speed: abort-check granularity by row
+     * width. Binary rows are cheap and arrive in 1024-row
+     * chunks, so the v0.86 every-32-rows check is right;
+     * magnitude rows (512-row chunks) check every 8; wide
+     * generic rows (tail 32-row chunks, old-mode <= 234
+     * rows in one call) check every row, so a proven abort
+     * fires at the row where partial + bound crosses the
+     * cap instead of up to 31 wide rows later. The check
+     * itself (atomic partial update + bound loads) is
+     * negligible next to a wide row's present scan and
+     * snap/swap costing. Same abort conditions, so the
+     * same schemes/candidates are marked aborted and
+     * output is byte-identical. ZVX_V087_FINE=0 restores
+     * every-32 (measurement control). */
+    static _Thread_local int v087_fine_on = -1;
+    int ab_mask;
+    if (v087_fine_on < 0)
+        v087_fine_on = getenv("ZVX_V087_FINE") == NULL;
+    ab_mask = !v087_fine_on ? 31
+              : nsyms == 2 ? 31 : nsyms == 9 ? 7 : 0;
     {
     int pos;
     for (pos = 0; pos < nctx; pos++) {
-        if (ab != NULL && (pos & 31) == 0) {
+        if (ab != NULL && (pos & ab_mask) == 0) {
             uint64_t dq = qent_tot - ab_last_qent;
             uint64_t dt = table_tot - ab_last_table;
             uint64_t pv, pq, best, second, lbv, lbq;
@@ -15071,6 +15091,15 @@ typedef struct {
     uint16_t old_present234[234];
     uint16_t old_present60[60];
     int old_npresent234, old_npresent60;
+    /* v0.87: proven-bound suffix sums over the old-mode
+     * present lists (same construction as the new-mode
+     * present_lb_* in build_present_lists; table bound
+     * base + eg_order*coef with the exact count/gap terms
+     * in base, see build_old_present). */
+    uint64_t old_lb_q234[235], old_lb_q60[61];
+    uint32_t old_lb_base234[235], old_lb_coef234[235];
+    uint32_t old_lb_base60[61], old_lb_coef60[61];
+    int old_lb_ok234, old_lb_ok60;
     int force_scheme[4];    /* ZVX_SCHEME override, -1 auto */
     int win_scheme[4];      /* v17: flag/sign/mag/tail winners
                                in stream order flag/mag/sign/
@@ -16052,6 +16081,110 @@ static void build_present_lists(cost_job *job, int si)
  * sums over disjoint context ranges, so scheme costs,
  * winners (ties to the lower scheme) and frequencies are
  * identical at any thread count. */
+
+/* v0.87 encode speed: old-mode present-row list plus proven
+ * lower-bound suffix sums, shared by the 234 and 60 schemes
+ * (previously two inline copies of the list build). Rows are
+ * bucket-sorted by decreasing total exactly as before. The
+ * per-row bound is the v0.86 entropy bound on qent (valid at
+ * every quant shift) plus a table bound for the generic set
+ * at count_order 0: table bits = 1 + eg0(npresent-1) +
+ * sum eg0(gap) + sum_{j<npresent-1} eg_{eg_order}(freq_j-1),
+ * where the count and gap terms are exact functions of the
+ * present symbols (known here) and each freq term is
+ * eg((freq-1)>>eg_order) + eg_order >= 1 + eg_order. So
+ * base = 1 + eg0(npresent-1) + sum eg0(gap) + (npresent-1)
+ * and coef = npresent-1 bound the table at every eg_order.
+ * Empty rows are not listed; their 1 table bit each is the
+ * caller's empty seed, not double-counted. */
+static void build_old_present(cost_job *job, const uint32_t *counts,
+                              int nctx, int ns, uint16_t *list,
+                              int *npresent_out, uint64_t *empty_out,
+                              uint64_t *lb_q, uint32_t *lb_base,
+                              uint32_t *lb_coef, int *lb_ok_out)
+{
+    uint8_t bucket[234];
+    uint64_t rowlb[234];
+    uint32_t rowbase[234], rowcoef[234];
+    int cnt[32] = { 0 }, boff[32];
+    int c2, np = 0, b, pos;
+    int lb_on = job->lb_on && getenv("ZVX_V087_OLDLB") == NULL;
+    *lb_ok_out = lb_on;
+    for (c2 = 0; c2 < nctx; c2++) {
+        uint16_t present[1024];
+        uint64_t total = 0;
+        int npres = present_scan(counts + ((size_t)c2 << 10), ns,
+                                 present, &total);
+        if (total == 0)
+            continue;
+        if (lb_on) {
+            uint64_t sum_ub = 0;
+            int64_t d;
+            int j, prev = -1, gap_bits = 0;
+            for (j = 0; j < npres; j++) {
+                sum_ub += xlogx_ub(counts[((size_t)c2 << 10) +
+                                           present[j]]);
+                gap_bits += eg_bits((uint32_t)(present[j] -
+                                               prev - 1));
+                prev = present[j];
+            }
+            d = (int64_t)xlogx_lb((uint32_t)total) -
+                (int64_t)sum_ub - (int64_t)((total + 1) / 2) - 2;
+            rowlb[np] = d > 0 ? (uint64_t)d : 0;
+            rowbase[np] = (uint32_t)(1 + eg_bits((uint32_t)npres - 1u) +
+                                     gap_bits + (npres - 1));
+            rowcoef[np] = (uint32_t)(npres - 1);
+        }
+        b = 64 - __builtin_clzll(total);
+        if (b > 31)
+            b = 31;
+        bucket[np] = (uint8_t)b;
+        list[np++] = (uint16_t)c2;
+        cnt[b]++;
+    }
+    *npresent_out = np;
+    *empty_out = (uint64_t)(nctx - np) * COST_SCALE;
+    if (np > 1) {
+        uint16_t tmp[234];
+        uint64_t tmplb[234];
+        uint32_t tmpb[234], tmpc[234];
+        pos = 0;
+        for (b = 31; b >= 0; b--) {
+            boff[b] = pos;
+            pos += cnt[b];
+        }
+        for (c2 = 0; c2 < np; c2++) {
+            int dpos = boff[bucket[c2]]++;
+            tmp[dpos] = list[c2];
+            if (lb_on) {
+                tmplb[dpos] = rowlb[c2];
+                tmpb[dpos] = rowbase[c2];
+                tmpc[dpos] = rowcoef[c2];
+            }
+        }
+        memcpy(list, tmp, (size_t)np * sizeof(uint16_t));
+        if (lb_on) {
+            lb_q[np] = 0;
+            lb_base[np] = 0;
+            lb_coef[np] = 0;
+            for (c2 = np - 1; c2 >= 0; c2--) {
+                lb_q[c2] = lb_q[c2 + 1] + tmplb[c2];
+                lb_base[c2] = lb_base[c2 + 1] + tmpb[c2];
+                lb_coef[c2] = lb_coef[c2 + 1] + tmpc[c2];
+            }
+        }
+    } else if (lb_on) {
+        lb_q[np] = 0;
+        lb_base[np] = 0;
+        lb_coef[np] = 0;
+        if (np == 1) {
+            lb_q[0] = rowlb[0];
+            lb_base[0] = rowbase[0];
+            lb_coef[0] = rowcoef[0];
+        }
+    }
+}
+
 static int cost_old_part(cost_job *job)
 {
     uint64_t c;
@@ -16089,43 +16222,14 @@ static int cost_old_part(cost_job *job)
          * contribute 1 table bit each. */
         uint64_t empty234 = 0, empty60 = 0;
         int have60list = 0;
-        if (job->present_ok) {
-            int ns = dom_nsyms(job->dom);
-            uint8_t bucket[234];
-            int cnt[32] = { 0 }, boff[32];
-            int c2, np = 0, b, pos;
-            for (c2 = 0; c2 < ZVX_NCTX234; c2++) {
-                uint16_t present[1024];
-                uint64_t total = 0;
-                (void)present_scan(
-                    job->pool + ((size_t)c2 << 10), ns,
-                    present, &total);
-                if (total == 0)
-                    continue;
-                b = 64 - __builtin_clzll(total);
-                if (b > 31)
-                    b = 31;
-                bucket[np] = (uint8_t)b;
-                job->old_present234[np++] = (uint16_t)c2;
-                cnt[b]++;
-            }
-            job->old_npresent234 = np;
-            empty234 = (uint64_t)(ZVX_NCTX234 - np) *
-                       COST_SCALE;
-            if (np > 1) {
-                uint16_t tmp[234];
-                pos = 0;
-                for (b = 31; b >= 0; b--) {
-                    boff[b] = pos;
-                    pos += cnt[b];
-                }
-                for (c2 = 0; c2 < np; c2++)
-                    tmp[boff[bucket[c2]]++] =
-                        job->old_present234[c2];
-                memcpy(job->old_present234, tmp,
-                       (size_t)np * sizeof(uint16_t));
-            }
-        }
+        if (job->present_ok)
+            build_old_present(job, job->pool, ZVX_NCTX234,
+                              dom_nsyms(job->dom),
+                              job->old_present234,
+                              &job->old_npresent234, &empty234,
+                              job->old_lb_q234, job->old_lb_base234,
+                              job->old_lb_coef234,
+                              &job->old_lb_ok234);
         {
             /* v22: joint (quant shift 0..5) x (EG delta
              * -1/0/+1, order clamped >= 0) exact costing;
@@ -16133,6 +16237,15 @@ static int cost_old_part(cost_job *job)
              * delta 0 only. */
             static const int eg_order_try[4] = { 0, -1, 1, -2 };
             int qi, nqi = sampled ? 1 : 6, egi;
+            /* v0.87: ZVX_OLD_EG forces the EG delta in the
+             * frame selection regardless of cost, so a
+             * forced candidate must complete exact costing
+             * (an aborted candidate is marked absent and
+             * the forced field would not be written). */
+            const char *oe = getenv("ZVX_OLD_EG");
+            int force_eg = oe != NULL ? atoi(oe) : 99;
+            if (force_eg < -2 || force_eg > 1)
+                force_eg = 99;
             for (qi = 0; qi < 6; qi++)
                 for (egi = 0; egi < 4; egi++) {
                     job->cost234q[qi][egi] = UINT64_MAX;
@@ -16150,11 +16263,33 @@ static int cost_old_part(cost_job *job)
                 cost_abort ab;
                 cost_abort *abp = NULL;
                 if (job->abort_old && !sampled &&
+                    egd != force_eg &&
                     atomic_load_explicit(
                         &cap_best, memory_order_relaxed) !=
                         UINT64_MAX) {
                     atomic_init(&ab.partial_v, empty234);
                     atomic_init(&ab.partial_qent, 0);
+                    /* v0.87: bound of all present rows;
+                     * exact_cost subtracts each row's bound
+                     * before adding its exact cost (see
+                     * cost_abort), so partial + lb_rem
+                     * never exceeds the candidate's final
+                     * exact cost and the strict-> abort
+                     * against cap_best is exact. */
+                    atomic_init(&ab.lb_rem_q,
+                                job->present_ok &&
+                                        job->old_lb_ok234
+                                    ? job->old_lb_q234[0]
+                                    : 0);
+                    atomic_init(
+                        &ab.lb_rem_v,
+                        job->present_ok && job->old_lb_ok234
+                            ? job->old_lb_q234[0] +
+                                  ((uint64_t)job->old_lb_base234[0] +
+                                   (uint64_t)eg_ord *
+                                       job->old_lb_coef234[0]) *
+                                      COST_SCALE
+                            : 0);
                     atomic_init(&ab.aborted, 0);
                     ab.cap_best = &cap_best;
                     ab.cap_second = &cap_second;
@@ -16183,7 +16318,16 @@ static int cost_old_part(cost_job *job)
                     eg_ord, 0, qshift,
                     job->present_ok ? job->old_present234
                                     : NULL,
-                    abp, NULL, NULL, NULL);
+                    abp,
+                    job->present_ok && job->old_lb_ok234
+                        ? job->old_lb_q234
+                        : NULL,
+                    job->present_ok && job->old_lb_ok234
+                        ? job->old_lb_base234
+                        : NULL,
+                    job->present_ok && job->old_lb_ok234
+                        ? job->old_lb_coef234
+                        : NULL);
                 if (job->present_ok &&
                     c != UINT64_MAX && c != COST_ABORTED) {
                     c += empty234;
@@ -16216,56 +16360,50 @@ static int cost_old_part(cost_job *job)
                 }
                 if (job->scheme60_ok) {
                     if (job->present_ok && !have60list) {
-                        int ns = dom_nsyms(job->dom);
-                        uint8_t bucket[60];
-                        int cnt[32] = { 0 }, boff[32];
-                        int c2, np = 0, b, pos;
                         have60list = 1;
-                        for (c2 = 0; c2 < ZVX_NCTX60; c2++) {
-                            uint16_t present[1024];
-                            uint64_t total = 0;
-                            (void)present_scan(
-                                job->counts60 +
-                                    ((size_t)c2 << 10),
-                                ns, present, &total);
-                            if (total == 0)
-                                continue;
-                            b = 64 - __builtin_clzll(total);
-                            if (b > 31)
-                                b = 31;
-                            bucket[np] = (uint8_t)b;
-                            job->old_present60[np++] =
-                                (uint16_t)c2;
-                            cnt[b]++;
-                        }
-                        job->old_npresent60 = np;
-                        empty60 =
-                            (uint64_t)(ZVX_NCTX60 - np) *
-                            COST_SCALE;
-                        if (np > 1) {
-                            uint16_t tmp[60];
-                            pos = 0;
-                            for (b = 31; b >= 0; b--) {
-                                boff[b] = pos;
-                                pos += cnt[b];
-                            }
-                            for (c2 = 0; c2 < np; c2++)
-                                tmp[boff[bucket[c2]]++] =
-                                    job->old_present60[c2];
-                            memcpy(job->old_present60, tmp,
-                                   (size_t)np *
-                                       sizeof(uint16_t));
-                        }
+                        build_old_present(job, job->counts60,
+                                          ZVX_NCTX60,
+                                          dom_nsyms(job->dom),
+                                          job->old_present60,
+                                          &job->old_npresent60,
+                                          &empty60,
+                                          job->old_lb_q60,
+                                          job->old_lb_base60,
+                                          job->old_lb_coef60,
+                                          &job->old_lb_ok60);
                     }
                     cost_abort ab60;
                     cost_abort *ab60p = NULL;
-                    if (job->abort_old &&
+                    if (job->abort_old && egd != force_eg &&
                         atomic_load_explicit(
                             &cap_best,
                             memory_order_relaxed) !=
                             UINT64_MAX) {
                         atomic_init(&ab60.partial_v, empty60);
                         atomic_init(&ab60.partial_qent, 0);
+                        /* v0.87: as the 234 candidate; in
+                         * sampled units the qent bound is
+                         * scaled x16 like the sampled qent
+                         * (exact_cost's subtraction does the
+                         * same). */
+                        atomic_init(
+                            &ab60.lb_rem_q,
+                            job->present_ok && job->old_lb_ok60
+                                ? (sampled
+                                       ? job->old_lb_q60[0] * 16
+                                       : job->old_lb_q60[0])
+                                : 0);
+                        atomic_init(
+                            &ab60.lb_rem_v,
+                            job->present_ok && job->old_lb_ok60
+                                ? (sampled
+                                       ? job->old_lb_q60[0] * 16
+                                       : job->old_lb_q60[0]) +
+                                      ((uint64_t)job->old_lb_base60[0] +
+                                       (uint64_t)eg_ord *
+                                           job->old_lb_coef60[0]) *
+                                          COST_SCALE
+                                : 0);
                         atomic_init(&ab60.aborted, 0);
                         ab60.cap_best = &cap_best;
                         ab60.cap_second = &cap_second;
@@ -16293,7 +16431,16 @@ static int cost_old_part(cost_job *job)
                         job->present_ok
                             ? job->old_present60
                             : NULL,
-                        ab60p, NULL, NULL, NULL);
+                        ab60p,
+                        job->present_ok && job->old_lb_ok60
+                            ? job->old_lb_q60
+                            : NULL,
+                        job->present_ok && job->old_lb_ok60
+                            ? job->old_lb_base60
+                            : NULL,
+                        job->present_ok && job->old_lb_ok60
+                            ? job->old_lb_coef60
+                            : NULL);
                     if (job->present_ok &&
                         c != UINT64_MAX &&
                         c != COST_ABORTED) {
@@ -22250,10 +22397,30 @@ static uint64_t __attribute__((aligned(64), hot,
 
     uint64_t ab_last_qent = 0, ab_last_table = 0;
     int ab_last_pos = 0;
+    /* v0.87 encode speed: abort-check granularity by row
+     * width. Binary rows are cheap and arrive in 1024-row
+     * chunks, so the v0.86 every-32-rows check is right;
+     * magnitude rows (512-row chunks) check every 8; wide
+     * generic rows (tail 32-row chunks, old-mode <= 234
+     * rows in one call) check every row, so a proven abort
+     * fires at the row where partial + bound crosses the
+     * cap instead of up to 31 wide rows later. The check
+     * itself (atomic partial update + bound loads) is
+     * negligible next to a wide row's present scan and
+     * snap/swap costing. Same abort conditions, so the
+     * same schemes/candidates are marked aborted and
+     * output is byte-identical. ZVX_V087_FINE=0 restores
+     * every-32 (measurement control). */
+    static _Thread_local int v087_fine_on = -1;
+    int ab_mask;
+    if (v087_fine_on < 0)
+        v087_fine_on = getenv("ZVX_V087_FINE") == NULL;
+    ab_mask = !v087_fine_on ? 31
+              : nsyms == 2 ? 31 : nsyms == 9 ? 7 : 0;
     {
     int pos;
     for (pos = 0; pos < nctx; pos++) {
-        if (ab != NULL && (pos & 31) == 0) {
+        if (ab != NULL && (pos & ab_mask) == 0) {
             uint64_t dq = qent_tot - ab_last_qent;
             uint64_t dt = table_tot - ab_last_table;
             uint64_t pv, pq, best, second, lbv, lbq;

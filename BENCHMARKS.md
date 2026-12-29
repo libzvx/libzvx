@@ -66,15 +66,29 @@ bit-exact (sha256 of the decoded raw matches the source).
 | FFV1 | 27.87 MiB | 35.23% | — | 2.08 s | 2.28 s |
 | x264rgb lossless | 44.76 MiB | 56.59% | 1.61x | 10.85 s | 8.47 s |
 
-(ZVX size unchanged in v0.59-v0.86 -- v0.59/v0.61/v0.63/
+(ZVX size unchanged in v0.59-v0.87 -- v0.59/v0.61/v0.63/
 v0.66/v0.68/v0.70/v0.71/v0.73/v0.75/v0.78/v0.84/v0.86 are audio
 container bumps (v33/v34/v35/v36/v37/v38/v39/v40/v41/
 v42/v43/v44) with video payloads unchanged (v0.78 video encode
 tile order is byte-identical LPT; v0.86 video
 proven-lower-bound scheme-costing abort is
 byte-identical), v0.60/v0.62/v0.64/
-v0.65/v0.67/v0.69/v0.72/v0.74/v0.76/v0.77/v0.79/v0.80/v0.81/v0.82/v0.83/v0.85 byte-identical
-speed recovery (v0.86: audio mode 19 segmented FIR
+v0.65/v0.67/v0.69/v0.72/v0.74/v0.76/v0.77/v0.79/v0.80/v0.81/v0.82/v0.83/v0.85/v0.87 byte-identical
+speed recovery (v0.87: video old-mode lower-bound
+abort + abort-check granularity by row width,
+byte-identical, single-thread same-binary encode CPU
+footage 0.940x / texture 0.850x / ball 0.937x /
+noise 0.874x / pan 0.988x neutral disclosed (footage
+0.933x vs pristine v0.86), default-thread wall
+footage 0.899x / texture 0.905x / ball 0.891x; audio
+level-17 encode 0.992x v0.86 overall (speech stereo
+0.982x, speech mono 0.988x, live-room 0.990x,
+electronic/ambient 0.991x, music 0.997x; piano
+24-bit 1.005x / rock 1.014x within level-16 control
+noise, disclosed), sizes byte-identical (suite level
+17 5,656,388 bytes, piano 24-bit -0.090% vs level
+16, ~0.940x FLAC-12), decode untouched; no new bench
+table times measured. v0.86: audio mode 19 segmented FIR
 weighted coupling at level 17, piano 24-bit -788 bytes
 (-0.090%, ~0.940x FLAC-12 derived) / live-room -36 /
 suite 5,657,212 -> 5,656,388 bytes (-824, -0.015%)

@@ -11,7 +11,7 @@ extern "C" {
 #endif
 
 #define ZVX_VERSION_MAJOR 0
-#define ZVX_VERSION_MINOR 86
+#define ZVX_VERSION_MINOR 87
 #define ZVX_VERSION_PATCH 0
 
 /* Magic bytes at the start of every .zvx file: "ZVX1" */
@@ -93,10 +93,39 @@ typedef struct {
 typedef struct zvx_encoder zvx_encoder;
 typedef struct zvx_decoder zvx_decoder;
 
-/* Library version as "0.86.0". */
+/* Library version as "0.87.0". */
 const char *zvx_version_string(void);
 
-/* --- Encoder (v0.86: container v44 for streams with
+/* --- Encoder (v0.87: speed recovery only, bitstream
+ * unchanged, every output byte-identical to v0.86
+ * (containers stay v44 with audio, v32/v3 video-only;
+ * bench sizes unchanged, footage 24,831,859 bytes,
+ * 29.94% of raw, 0.85x FFV1). Video: the v0.86
+ * proven-lower-bound abort extended to old-mode
+ * (234/60-context) candidate costing, plus abort
+ * checks at a granularity matched to row width
+ * (binary rows every 32, magnitude every 8, wide
+ * generic rows every row), byte-identical output;
+ * single-thread same-binary encode CPU vs v0.86
+ * behaviour: footage 0.940x, texture 0.850x, ball
+ * 0.937x, noise 0.874x, pan 0.988x disclosed as
+ * neutral (footage 0.933x vs pristine v0.86);
+ * default-thread wall footage 0.899x, texture
+ * 0.905x, ball 0.891x. Audio: level-17 encode cost
+ * recovery (fused mode 4+5 costing for segmented
+ * side channels, exact integer pitch proxy, AVX-512
+ * exact pitch dot + least-squares accumulation,
+ * runtime-gated with scalar fallback, int32
+ * segmented FIR proxy), byte-identical at every
+ * level 0-17; level-17 encode 0.992x v0.86 overall
+ * (speech stereo 0.982x, speech mono 0.988x,
+ * live-room 0.990x, electronic/ambient 0.991x, music
+ * 0.997x; piano 24-bit 1.005x / rock 1.014x within
+ * the level-16 control noise, disclosed), sizes
+ * unchanged (suite level 17 5,656,388 bytes, piano
+ * 24-bit -0.090% vs level 16, ~0.940x FLAC-12);
+ * decode untouched.
+ * v0.86: container v44 for streams with
  * audio -- coded audio payload v18 (entropy mode 19,
  * segmented FIR weighted coupling) exact-chosen at
  * encode level 17, so no audio frame regresses vs
@@ -583,7 +612,7 @@ void zvx_decoder_destroy(zvx_decoder *dec);
  * 34 (v0.61/v0.62 with audio; same video dispatch),
  * 33 (v0.59/v0.60 with audio; same video dispatch),
  * 32 (v0.58 8-bit RGB and video-only 8-bit RGB
- * v0.59-v0.86, v25 payload codec),
+ * v0.59-v0.87, v25 payload codec),
  * 31 (v0.56/v0.57 with audio; v24 payload codec for
  * 8-bit RGB, v3 payload codec for HDR/alpha),
  * 30 (v0.55 8-bit RGB, v24 payload codec),

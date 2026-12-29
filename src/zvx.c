@@ -1,4 +1,14 @@
-/* zvx.c - libzvx implementation (v0.86: container v44
+/* zvx.c - libzvx implementation (v0.87: speed recovery,
+ * bitstream unchanged, byte-identical to v0.86 -- video
+ * old-mode lower-bound abort + abort-check granularity
+ * by row width (footage encode CPU 0.933x v0.86
+ * single-thread, pan neutral disclosed), audio
+ * level-17 encode 0.992x v0.86 (fused mode 4+5
+ * costing, exact integer pitch proxy, AVX-512 pitch
+ * dot/LS, int32 segmented FIR proxy; piano/rock
+ * within control noise disclosed), decode untouched;
+ * containers v44/v32/v3.
+ * v0.86: container v44
  * for streams with audio, coded audio payload v18 /
  * entropy mode 19 (segmented FIR weighted coupling:
  * mode 18's 3-tap FIR gains re-fit per 4096-sample
