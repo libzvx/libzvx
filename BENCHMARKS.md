@@ -66,7 +66,7 @@ bit-exact (sha256 of the decoded raw matches the source).
 | FFV1 | 27.87 MiB | 35.23% | — | 2.08 s | 2.28 s |
 | x264rgb lossless | 44.76 MiB | 56.59% | 1.61x | 10.85 s | 8.47 s |
 
-(ZVX size unchanged in v0.59-v0.89 -- v0.59/v0.61/v0.63/
+(ZVX size unchanged in v0.59-v0.90 -- v0.59/v0.61/v0.63/
 v0.66/v0.68/v0.70/v0.71/v0.73/v0.75/v0.78/v0.84/v0.86/v0.88 are audio
 container bumps (v33/v34/v35/v36/v37/v38/v39/v40/v41/
 v42/v43/v44/v45) with video payloads unchanged (v0.78 video encode
@@ -112,7 +112,24 @@ eight signals faster), level-18/level-17 ~1.70x
 derived (was 1.855x), decode unchanged; video
 unchanged (tile histogram coalescing and
 bound-ordered scheme costing measured and rejected);
-no new bench table times measured. v0.86: audio mode 19 segmented FIR
+no new bench table times measured. v0.90:
+encoder-only audio level 19 (FIR weighted-coupling
+proxy trial gate 1024/2048 -> 256/512 units,
+exact-chosen vs level 18, container stays v45,
+payload unchanged, levels 0-18 byte-identical to
+v0.89), video sizes unchanged; suite level 19
+5,640,825 bytes vs level 18 5,642,478 same-build
+(-1,653, -0.029% -- same-build level-18 total
+differs from the 5,646,424 quoted above by a
+build/FMA difference on piano 24-bit), piano 24-bit
+-1,532 (-0.176%, ~0.930x FLAC-12 derived), live-room
+-99, music -22, rest unchanged; level-19 encode
+1.131x level 18 total paired same-binary (6-frame
+suite slices, per-signal 0.96-1.50, ambient 1.50 for
+zero gain there) disclosed, decode neutral (0.986x,
+noise); video unchanged (serial-chain loop
+restructuring within A/A noise, rejected); no new
+bench table times measured. v0.86: audio mode 19 segmented FIR
 weighted coupling at level 17, piano 24-bit -788 bytes
 (-0.090%, ~0.940x FLAC-12 derived) / live-room -36 /
 suite 5,657,212 -> 5,656,388 bytes (-824, -0.015%)

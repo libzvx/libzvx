@@ -8498,9 +8498,10 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
              * ~0.005%); the inner segmented modes adapt
              * the predictor, not the coupling, so the
              * gain drift is otherwise uncaptured. The
-             * trial gate below (proxy gain >= 2048 units
-             * against the mode 17 gain, covering the
-             * 18-byte-longer header than mode 18) keeps
+             * trial gate below (proxy gain >= 2048 units,
+             * 512 at level 19, against the mode 17 gain,
+             * covering the 18-byte-longer header than
+             * mode 18) keeps
              * the inner-mode trials off frames that
              * cannot repay them; exact choice against
              * the level-16 result is kept. */
@@ -8744,7 +8745,8 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
          * choice against the level-15 result is kept, so
          * a gated-out form can only forgo a win): trial
          * a FIR form only when its proxy gain is at
-         * least 1024 units (~16 estimated bytes). A
+         * least 1024 units (~16 estimated bytes; 256
+         * at level 19, see the gate below). A
          * weighted-proximity gate was measured and
          * rejected: the winning live-room frames had
          * no recorded mode 15/17 total (their trials
@@ -8761,9 +8763,26 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                    ((n + 4095) / 4096) * 3 * sizeof(int)) ==
                 0)
             continue;
+        /* Level 19 lowers the FIR proxy trial gate to
+         * 256/512 units: the first-difference proxy
+         * underestimates the finished-payload gain on
+         * some frames (v0.90 scout: piano24 6-frame
+         * slice -426 B and live_room -40 B from forms
+         * the 1024/2048 gate skipped, all of it already
+         * captured at 256/512; removing the gate
+         * entirely gained nothing more on those
+         * slices). Exact choice against the level-18
+         * result is kept, so a level-19 frame never
+         * regresses; levels 0-18 keep the old gate and
+         * are byte-identical. The payload format is
+         * unchanged (modes 18/19/20 already defined),
+         * so container v45 and every earlier decoder
+         * are unaffected. */
         if (coupling >= 8 &&
             wa_delta[coupling - 8] <
-                (coupling >= 12 ? 2048 : 1024))
+                (allow_level >= 19
+                     ? (coupling >= 12 ? 512 : 256)
+                     : (coupling >= 12 ? 2048 : 1024)))
             continue;
         int p, c, combo;
         size_t coupling_best = 0;

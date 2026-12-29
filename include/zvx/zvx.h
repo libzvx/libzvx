@@ -11,7 +11,7 @@ extern "C" {
 #endif
 
 #define ZVX_VERSION_MAJOR 0
-#define ZVX_VERSION_MINOR 89
+#define ZVX_VERSION_MINOR 90
 #define ZVX_VERSION_PATCH 0
 
 /* Magic bytes at the start of every .zvx file: "ZVX1" */
@@ -95,10 +95,36 @@ typedef struct {
 typedef struct zvx_encoder zvx_encoder;
 typedef struct zvx_decoder zvx_decoder;
 
-/* Library version as "0.89.0". */
+/* Library version as "0.90.0". */
 const char *zvx_version_string(void);
 
-/* --- Encoder (v0.89: speed recovery only, bitstream
+/* --- Encoder (v0.90: encoder-only audio level 19, no
+ * format change -- container stays v45 with audio
+ * (payload v19 unchanged; modes 18/19/20 already
+ * defined), v32/v3 video-only, so earlier decoders
+ * read level-19 payloads unchanged and levels 0-18
+ * are byte-identical to v0.89; video bench sizes
+ * unchanged, footage 24,831,859 bytes, 29.94% of raw,
+ * 0.85x FFV1). Audio: the FIR weighted-coupling proxy
+ * trial gate drops from 1024/2048 to 256/512 units at
+ * level 19 (the first-difference proxy underestimates
+ * some finished gains), exact-chosen against the
+ * level-18 result so no frame regresses. On the audio
+ * suite, same-build (-O3 -march=native) level 19 is
+ * 5,640,825 bytes vs level 18 5,642,478 (-1,653,
+ * -0.029%; the level-18 same-build total differs from
+ * the 5,646,424 quoted for v0.88/v0.89 by a build/FMA
+ * difference on piano 24-bit, so the delta is the
+ * same-build one): piano 24-bit -1,532 (-0.176%,
+ * ~0.930x FLAC-12 derived), live-room -99, music -22,
+ * rest unchanged. Level-19 encode 1.131x level 18
+ * total paired same-binary (6-frame suite slices,
+ * per-signal 0.96-1.50, ambient 1.50 for zero gain
+ * there) disclosed; decode neutral (0.986x, noise;
+ * decoder untouched). Video unchanged (serial-chain
+ * loop restructuring measured within A/A noise and
+ * rejected).
+ * v0.89: speed recovery only, bitstream
  * unchanged, every output byte-identical to v0.88
  * (containers stay v45 with audio, v32/v3 video-only;
  * bench sizes unchanged, footage 24,831,859 bytes,
@@ -620,7 +646,7 @@ int zvx_encode_keyframe(zvx_encoder *enc, const zvx_frame *frame,
 zvx_decoder *zvx_decoder_create(void);
 void zvx_decoder_destroy(zvx_decoder *dec);
 /* Container version of the files this decoder reads: 45
- * (v0.88/v0.89 with audio; v25 payload codec for 8-bit RGB,
+ * (v0.88-v0.90 with audio; v25 payload codec for 8-bit RGB,
  * v3 payload codec for HDR/alpha -- set the stream's video
  * info with zvx_decoder_set_video_info so HDR/alpha v45
  * payloads dispatch to the v3 codec, or set version 3),

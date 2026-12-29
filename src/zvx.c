@@ -1,4 +1,16 @@
-/* zvx.c - libzvx implementation (v0.89: speed recovery,
+/* zvx.c - libzvx implementation (v0.90: encoder-only
+ * audio level 19, no format change -- FIR weighted-
+ * coupling proxy trial gate 1024/2048 -> 256/512
+ * units, exact-chosen against level 18, levels 0-18
+ * byte-identical to v0.89, container stays v45 with
+ * audio (payload v19 unchanged), v32/v3 video-only;
+ * suite level 19 5,640,825 bytes vs level 18
+ * 5,642,478 same-build (-0.029%, piano 24-bit -0.176%
+ * ~0.930x FLAC-12 derived), encode 1.131x level 18
+ * disclosed (ambient 1.50, zero gain there), decode
+ * neutral; video unchanged (serial-chain loop
+ * restructuring within A/A noise, rejected).
+ * v0.89: speed recovery,
  * bitstream unchanged, byte-identical to v0.88 -- audio
  * level-18 encode 0.919x v0.88 total paired same-binary
  * (fused pc7+pc11 trial costing: pc11 mode-20 trial
@@ -2808,7 +2820,9 @@ int zvx_write_audio_frame(FILE *f, zvx_container_state *state,
     coded = (uint8_t *)malloc(pcm_len + 64 +
                               32u * (size_t)audio->channels);
     if (coded != NULL) {
-        /* Payload v19 only in container v45, payload v18
+        /* Payload v19 only in container v45 (encode
+         * level 19, encoder-only lowered FIR proxy
+         * gate, same payload format), payload v18
          * only in container v44, payload v17
          * only in container v43, payload v16
          * only in container v42, payload v15
@@ -2830,7 +2844,7 @@ int zvx_write_audio_frame(FILE *f, zvx_container_state *state,
         coded_len = zvx_audio_encode_ex(
             pcm, pcm_len, audio, coded,
             pcm_len + 64 + 32u * (size_t)audio->channels,
-            state->version >= 45 ? 18
+            state->version >= 45 ? 19
             : state->version >= 44 ? 17
             : state->version >= 43 ? 16
             : state->version >= 42 ? 15

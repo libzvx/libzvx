@@ -14,7 +14,12 @@
  * encode level 16, v44 payload v18 (segmented FIR
  * weighted coupling) at encode level 17, v45 payload
  * v19 (entropy mode 20, pc-to-11 contexts, below) at
- * encode level 18).
+ * encode level 18; encode level 19 is encoder-only
+ * (same payload v19, FIR weighted-coupling forms
+ * trialled from a lower proxy gate, exact-chosen
+ * against level 18, so no frame regresses and
+ * earlier decoders read level-19 payloads
+ * unchanged).
  *
  * A coded audio frame payload replaces raw interleaved PCM
  * (16/24-bit little-endian, as in the audio descriptor) with:
@@ -651,8 +656,13 @@
  * encode level 18 the mode 20 (pc-to-11) trials run
  * after the level 17 trials and are exact-chosen
  * against the level 17 result, so a level-18 frame
- * never regresses against level 17.
- * Levels 0-17 output is byte-identical to v0.87. */
+ * never regresses against level 17. At encode level
+ * 19 the FIR weighted-coupling proxy trial gate
+ * drops from 1024/2048 to 256/512 units and
+ * exact-chooses against the level 18 result, so a
+ * level-19 frame never regresses against level 18;
+ * the payload format is unchanged. Levels 0-18
+ * output is byte-identical to v0.89. */
 #ifndef ZVX_AUDIO_H
 #define ZVX_AUDIO_H
 
@@ -700,8 +710,10 @@
  * weighted coupling; exact choice against level 16),
  * 18 = payload v19 allowed (mode 20 pc-to-11 contexts
  * over the adaptive sub-modes; exact choice against
- * level 17).
- * Levels 0-17 output is byte-identical to v0.87. The
+ * level 17), 19 = payload v19 with the lowered FIR
+ * proxy trial gate above (exact choice against
+ * level 18; no format change).
+ * Levels 0-18 output is byte-identical to v0.89. The
  * caller
  * must
  * pass the

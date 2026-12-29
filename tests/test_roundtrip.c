@@ -10835,6 +10835,65 @@ static void test_audio_v18(void)
           "v18: mono level 17 identical to level 16");
 }
 
+/* Encode level 19 (v0.90, encoder-only): lowered FIR
+ * proxy trial gate, exact-chosen against level 18, so
+ * level 19 never exceeds level 18, round-trips
+ * bit-exact, and mono is identical bytes. No format
+ * change (payload v19, container v45). */
+static void test_audio_level19(void)
+{
+    static uint8_t pcm[16384 * 6];
+    static uint8_t out18[16384 * 6 + 1024];
+    static uint8_t out19[16384 * 6 + 1024];
+    static uint8_t dec[16384 * 6];
+    static double y[16384];
+    zvx_audio_info ai;
+    size_t w18, w19, need;
+    int i;
+    unsigned rng = 4242;
+    memset(&ai, 0, sizeof(ai));
+    ai.sample_rate = 44100; ai.channels = 2;
+    ai.bits_per_sample = 24;
+    for (i = 0; i < 16384; i++) {
+        double n;
+        rng = rng * 1664525u + 1013904223u;
+        n = ((int32_t)((rng >> 16) & 0xfffu) - 2048) * 900.0;
+        y[i] = n + (i >= 211 ? 0.5 * y[i - 211] : 0);
+    }
+    for (i = 0; i < 16384; i++) {
+        int seg = i / 4096;
+        double a = 0.48 + 0.05 * seg;
+        double b = 0.34 - 0.04 * seg;
+        double c = -0.16 + 0.03 * seg;
+        double m, yp = i > 0 ? y[i - 1] : 0;
+        double yn = i + 1 < 16384 ? y[i + 1] : 0;
+        rng = rng * 1664525u + 1013904223u;
+        m = ((int32_t)((rng >> 16) & 0xfffu) - 2048) * 8.0;
+        v26_put_sample(pcm, (size_t)i, 2, 3, 0, (int32_t)y[i]);
+        v26_put_sample(pcm, (size_t)i, 2, 3, 1,
+                       (int32_t)(a * y[i] + b * yp + c * yn + m));
+    }
+    w18 = zvx_audio_encode_ex(pcm, sizeof(pcm), &ai, out18,
+                              sizeof(out18), 18);
+    w19 = zvx_audio_encode_ex(pcm, sizeof(pcm), &ai, out19,
+                              sizeof(out19), 19);
+    CHECK(w18 != 0 && w19 != 0 && w19 <= w18,
+          "level19: never exceeds level 18");
+    need = zvx_audio_decoded_size(out19, w19, &ai);
+    CHECK(need == sizeof(pcm) &&
+              zvx_audio_decode(out19, w19, &ai, dec, need) == 0 &&
+              memcmp(dec, pcm, sizeof(pcm)) == 0,
+          "level19: roundtrip bit-exact");
+    ai.channels = 1;
+    w18 = zvx_audio_encode_ex(pcm, 16384 * 3, &ai, out18,
+                              sizeof(out18), 18);
+    w19 = zvx_audio_encode_ex(pcm, 16384 * 3, &ai, out19,
+                              sizeof(out19), 19);
+    CHECK(w18 != 0 && w19 == w18 &&
+              memcmp(out18, out19, w18) == 0,
+          "level19: mono identical to level 18");
+}
+
 /* Container v31 (v0.56): written only for streams with
  * audio, every video type (v24 payload codec for 8-bit
  * RGB, v3 payload codec for HDR/alpha, coded audio
@@ -11553,6 +11612,7 @@ int main(void)
     test_audio_v16();
     test_audio_v17();
     test_audio_v18();
+    test_audio_level19();
     test_audio_big_frame();
     test_container_v31();
     test_v20_backward_compat();
