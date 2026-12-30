@@ -66,7 +66,7 @@ bit-exact (sha256 of the decoded raw matches the source).
 | FFV1 | 27.87 MiB | 35.23% | — | 2.08 s | 2.28 s |
 | x264rgb lossless | 44.76 MiB | 56.59% | 1.61x | 10.85 s | 8.47 s |
 
-(ZVX size unchanged in v0.59-v0.93 -- v0.59/v0.61/v0.63/
+(ZVX size unchanged in v0.59-v0.94 -- v0.59/v0.61/v0.63/
 v0.66/v0.68/v0.70/v0.71/v0.73/v0.75/v0.78/v0.84/v0.86/v0.88 are audio
 container bumps (v33/v34/v35/v36/v37/v38/v39/v40/v41/
 v42/v43/v44/v45) with video payloads unchanged (v0.78 video encode
@@ -74,7 +74,7 @@ tile order is byte-identical LPT; v0.86 video
 proven-lower-bound scheme-costing abort is
 byte-identical; v0.88 video gate_estimates histogram
 cache is byte-identical), v0.60/v0.62/v0.64/
-v0.65/v0.67/v0.69/v0.72/v0.74/v0.76/v0.77/v0.79/v0.80/v0.81/v0.82/v0.83/v0.85/v0.87/v0.89/v0.91/v0.93 byte-identical
+v0.65/v0.67/v0.69/v0.72/v0.74/v0.76/v0.77/v0.79/v0.80/v0.81/v0.82/v0.83/v0.85/v0.87/v0.89/v0.91/v0.93/v0.94 byte-identical
 speed recovery, v0.90/v0.92 encoder-only audio levels
 19/20 with video payloads unchanged (v0.92 video
 exact_cost 2-way memo + batched swaps byte-identical)
@@ -147,7 +147,24 @@ byte-identical, same-binary paired encode CPU
 footage 0.992x single-thread / 0.977x default
 threads (texture 0.992x within its A/A drift,
 disclosed); no new bench table times measured.
-v0.93: speed recovery only, bitstream unchanged,
+v0.94: speed recovery only, bitstream unchanged,
+byte-identical to v0.93; audio level-20 encode 0.981x
+v0.93 paired same-binary toggle (level 19 0.977x,
+level 18 0.983x, A/A 1.000; mode-14 segmented-pitch
+pc11 interval parking gated level >= 18, per-signal
+level 20 ambient 0.954, live-room 0.967, rock 0.973,
+electronic 0.987, piano 24-bit 0.988, music 0.989,
+speech stereo 0.991, speech 16-bit mono 1.003
+disclosed as neutral; suite level 20 5,640,656 bytes
+unchanged, decode untouched); video exact_cost
+batched-swap other-marginals single-slot cache
+(exact/blocked slot per row, early-exit scan with
+threshold test on new extrema only), byte-identical,
+footage encode CPU 0.9825 single-thread / 0.9782
+default threads same-binary toggle (A/A 0.9946;
+texture 0.9810 / 0.9582, pan 0.9932, ball 1.0072
+single-thread disclosed, noise 0.9996 neutral);
+no new bench table times measured. v0.93: speed recovery only, bitstream unchanged,
 byte-identical to v0.92; audio level-20 encode 0.912x
 v0.92 paired same-binary toggle (level 19 0.941x,
 level 18 0.943x, A/A 1.001; pitch pc11 interval

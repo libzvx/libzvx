@@ -7963,6 +7963,16 @@ static uint64_t exact_cost_counts_scalar(const uint32_t *counts, int nctx,
                 }
             }
             int sw_bj = -1, sw_bi = -1, sw_valid = 0;
+            /* v0.94: other-marginals slot for batched
+             * swaps (see below). oth_bpos >= 0: blocked
+             * slot (that position's marginals blocked the
+             * batch); oth_bpos < 0: exact g_oth/l_oth in
+             * oth_g/oth_l. Valid only while every swap
+             * since it was stored was of the slot pair
+             * itself (other marginals unchanged). */
+            int oth_bj = -1, oth_bi = -1, oth_bpos = -1;
+            int oth_valid = 0;
+            int64_t oth_g = 0, oth_l = 0;
             int64_t sw_bg = 0, sw_bl = 0;
             for (iter = 0; iter < 96; iter++) {
                 int bj, bi2;
@@ -8104,14 +8114,99 @@ static uint64_t exact_cost_counts_scalar(const uint32_t *counts, int nctx,
                         kmax >= 2 &&
                         best_gain > gain[bi_pos] &&
                         best_loss < loss[bj_pos];
-                    if (v093_try)
-                    for (j = 0; j < npresent; j++) {
-                        if (j == bj_pos || j == bi_pos)
-                            continue;
-                        if (gain[j] > g_oth)
-                            g_oth = gain[j];
-                        if (loss[j] < l_oth)
-                            l_oth = loss[j];
+                    if (v093_try && oth_valid &&
+                        oth_bj == bj_pos && oth_bi == bi_pos &&
+                        oth_bpos >= 0 &&
+                        (gain[oth_bpos] >=
+                             cc_bj * cost_dbits[quant_shift]
+                                               [f_bj0 + 1] -
+                                 (int64_t)COST_SCALE *
+                                     (bj == last_s
+                                          ? 0
+                                          : eg_d[f_bj0 + 1]) ||
+                         loss[oth_bpos] <=
+                             cc_bi * cost_dbits[quant_shift]
+                                               [f_bi0 - 2] -
+                                 (int64_t)COST_SCALE *
+                                     (bi2 == last_s
+                                          ? 0
+                                          : eg_d[f_bi0 - 2]))) {
+                        /* v0.94 blocked slot: the stored
+                         * violator's marginals are unchanged
+                         * (only slot-pair swaps since) and
+                         * still violate the t = 1 conditions
+                         * g_bj(1) > g_oth / l_bi(1) < l_oth,
+                         * so k <= 1 exactly as the full scan
+                         * and step check would find; the
+                         * single-swap path below applies. */
+                        v093_try = 0;
+                    } else if (v093_try && oth_valid &&
+                               oth_bj == bj_pos &&
+                               oth_bi == bi_pos &&
+                               oth_bpos < 0) {
+                        /* v0.94 exact slot: other marginals
+                         * unchanged since the scan that
+                         * stored them. */
+                        g_oth = oth_g;
+                        l_oth = oth_l;
+                    } else if (v093_try) {
+                        /* v0.94: scan with early exit. k >= 2
+                         * needs the t = 1 conditions
+                         * g_bj(1) > g_oth and l_bi(1) <
+                         * l_oth, so any other position with
+                         * gain >= g_bj(1) or loss <= l_bi(1)
+                         * proves k <= 1 and the scan can
+                         * stop (that position is stored as
+                         * the blocked slot). A completed
+                         * scan stores the exact slot. */
+                        int64_t g1 = cc_bj *
+                                cost_dbits[quant_shift][f_bj0 + 1] -
+                            (int64_t)COST_SCALE *
+                                (bj == last_s ? 0 : eg_d[f_bj0 + 1]);
+                        int64_t l1 = cc_bi *
+                                cost_dbits[quant_shift][f_bi0 - 2] -
+                            (int64_t)COST_SCALE *
+                                (bi2 == last_s ? 0
+                                               : eg_d[f_bi0 - 2]);
+                        int blocked = -1;
+                        for (j = 0; j < npresent; j++) {
+                            if (j == bj_pos || j == bi_pos)
+                                continue;
+                            /* A first violator is necessarily
+                             * a new extremum (an earlier
+                             * extremum past the threshold
+                             * would itself have blocked), so
+                             * the threshold test runs only on
+                             * new extrema, not per position. */
+                            if (gain[j] > g_oth) {
+                                g_oth = gain[j];
+                                if (g_oth >= g1) {
+                                    blocked = j;
+                                    break;
+                                }
+                            }
+                            if (loss[j] < l_oth) {
+                                l_oth = loss[j];
+                                if (l_oth <= l1) {
+                                    blocked = j;
+                                    break;
+                                }
+                            }
+                        }
+                        if (blocked >= 0) {
+                            oth_bj = bj_pos;
+                            oth_bi = bi_pos;
+                            oth_bpos = blocked;
+                            oth_valid = 1;
+                            v093_try = 0;
+                        } else {
+                            oth_bj = bj_pos;
+                            oth_bi = bi_pos;
+                            oth_bpos = -1;
+                            oth_g = g_oth;
+                            oth_l = l_oth;
+                            oth_valid = 1;
+                        }
                     }
                     if (v093_try) {
                         /* v0.93: two marginals per step
@@ -8225,6 +8320,10 @@ static uint64_t exact_cost_counts_scalar(const uint32_t *counts, int nctx,
                                                        : -eg_d[f - 1]);
                             }
                         }
+                        if (oth_valid &&
+                            !(oth_bj == bj_pos &&
+                              oth_bi == bi_pos))
+                            oth_valid = 0;
                         sw_valid = 0;
                         iter += k - 1;
                         continue;
@@ -8251,6 +8350,9 @@ static uint64_t exact_cost_counts_scalar(const uint32_t *counts, int nctx,
                         (bj == last_s ? 0 : eg_d[f_bj]) +
                         (bi2 == last_s ? 0 : -eg_d[f_bi - 1]));
                 }
+                if (oth_valid &&
+                    !(oth_bj == bj_pos && oth_bi == bi_pos))
+                    oth_valid = 0;
                 opt_row[bi2]--;
                 opt_row[bj]++;
                 /* Refresh the two touched marginals. */
@@ -23876,6 +23978,16 @@ static uint64_t __attribute__((aligned(64), hot,
                 }
             }
             int sw_bj = -1, sw_bi = -1, sw_valid = 0;
+            /* v0.94: other-marginals slot for batched
+             * swaps (see below). oth_bpos >= 0: blocked
+             * slot (that position's marginals blocked the
+             * batch); oth_bpos < 0: exact g_oth/l_oth in
+             * oth_g/oth_l. Valid only while every swap
+             * since it was stored was of the slot pair
+             * itself (other marginals unchanged). */
+            int oth_bj = -1, oth_bi = -1, oth_bpos = -1;
+            int oth_valid = 0;
+            int64_t oth_g = 0, oth_l = 0;
             int64_t sw_bg = 0, sw_bl = 0;
             for (iter = 0; iter < 96; iter++) {
                 int bj, bi2;
@@ -24017,14 +24129,99 @@ static uint64_t __attribute__((aligned(64), hot,
                         kmax >= 2 &&
                         best_gain > gain[bi_pos] &&
                         best_loss < loss[bj_pos];
-                    if (v093_try)
-                    for (j = 0; j < npresent; j++) {
-                        if (j == bj_pos || j == bi_pos)
-                            continue;
-                        if (gain[j] > g_oth)
-                            g_oth = gain[j];
-                        if (loss[j] < l_oth)
-                            l_oth = loss[j];
+                    if (v093_try && oth_valid &&
+                        oth_bj == bj_pos && oth_bi == bi_pos &&
+                        oth_bpos >= 0 &&
+                        (gain[oth_bpos] >=
+                             cc_bj * cost_dbits[quant_shift]
+                                               [f_bj0 + 1] -
+                                 (int64_t)COST_SCALE *
+                                     (bj == last_s
+                                          ? 0
+                                          : eg_d[f_bj0 + 1]) ||
+                         loss[oth_bpos] <=
+                             cc_bi * cost_dbits[quant_shift]
+                                               [f_bi0 - 2] -
+                                 (int64_t)COST_SCALE *
+                                     (bi2 == last_s
+                                          ? 0
+                                          : eg_d[f_bi0 - 2]))) {
+                        /* v0.94 blocked slot: the stored
+                         * violator's marginals are unchanged
+                         * (only slot-pair swaps since) and
+                         * still violate the t = 1 conditions
+                         * g_bj(1) > g_oth / l_bi(1) < l_oth,
+                         * so k <= 1 exactly as the full scan
+                         * and step check would find; the
+                         * single-swap path below applies. */
+                        v093_try = 0;
+                    } else if (v093_try && oth_valid &&
+                               oth_bj == bj_pos &&
+                               oth_bi == bi_pos &&
+                               oth_bpos < 0) {
+                        /* v0.94 exact slot: other marginals
+                         * unchanged since the scan that
+                         * stored them. */
+                        g_oth = oth_g;
+                        l_oth = oth_l;
+                    } else if (v093_try) {
+                        /* v0.94: scan with early exit. k >= 2
+                         * needs the t = 1 conditions
+                         * g_bj(1) > g_oth and l_bi(1) <
+                         * l_oth, so any other position with
+                         * gain >= g_bj(1) or loss <= l_bi(1)
+                         * proves k <= 1 and the scan can
+                         * stop (that position is stored as
+                         * the blocked slot). A completed
+                         * scan stores the exact slot. */
+                        int64_t g1 = cc_bj *
+                                cost_dbits[quant_shift][f_bj0 + 1] -
+                            (int64_t)COST_SCALE *
+                                (bj == last_s ? 0 : eg_d[f_bj0 + 1]);
+                        int64_t l1 = cc_bi *
+                                cost_dbits[quant_shift][f_bi0 - 2] -
+                            (int64_t)COST_SCALE *
+                                (bi2 == last_s ? 0
+                                               : eg_d[f_bi0 - 2]);
+                        int blocked = -1;
+                        for (j = 0; j < npresent; j++) {
+                            if (j == bj_pos || j == bi_pos)
+                                continue;
+                            /* A first violator is necessarily
+                             * a new extremum (an earlier
+                             * extremum past the threshold
+                             * would itself have blocked), so
+                             * the threshold test runs only on
+                             * new extrema, not per position. */
+                            if (gain[j] > g_oth) {
+                                g_oth = gain[j];
+                                if (g_oth >= g1) {
+                                    blocked = j;
+                                    break;
+                                }
+                            }
+                            if (loss[j] < l_oth) {
+                                l_oth = loss[j];
+                                if (l_oth <= l1) {
+                                    blocked = j;
+                                    break;
+                                }
+                            }
+                        }
+                        if (blocked >= 0) {
+                            oth_bj = bj_pos;
+                            oth_bi = bi_pos;
+                            oth_bpos = blocked;
+                            oth_valid = 1;
+                            v093_try = 0;
+                        } else {
+                            oth_bj = bj_pos;
+                            oth_bi = bi_pos;
+                            oth_bpos = -1;
+                            oth_g = g_oth;
+                            oth_l = l_oth;
+                            oth_valid = 1;
+                        }
                     }
                     if (v093_try) {
                         /* v0.93: two marginals per step
@@ -24138,6 +24335,10 @@ static uint64_t __attribute__((aligned(64), hot,
                                                        : -eg_d[f - 1]);
                             }
                         }
+                        if (oth_valid &&
+                            !(oth_bj == bj_pos &&
+                              oth_bi == bi_pos))
+                            oth_valid = 0;
                         sw_valid = 0;
                         iter += k - 1;
                         continue;
@@ -24164,6 +24365,9 @@ static uint64_t __attribute__((aligned(64), hot,
                         (bj == last_s ? 0 : eg_d[f_bj]) +
                         (bi2 == last_s ? 0 : -eg_d[f_bi - 1]));
                 }
+                if (oth_valid &&
+                    !(oth_bj == bj_pos && oth_bi == bi_pos))
+                    oth_valid = 0;
                 opt_row[bi2]--;
                 opt_row[bj]++;
                 /* Refresh the two touched marginals. */

@@ -1,4 +1,17 @@
-/* zvx.c - libzvx implementation (v0.93: speed recovery,
+/* zvx.c - libzvx implementation (v0.94: speed recovery,
+ * bitstream unchanged, byte-identical to v0.93 -- audio
+ * level-20 encode 0.981x v0.93 paired same-binary
+ * toggle (level 19 0.977x, level 18 0.983x, A/A 1.000,
+ * speech 16-bit mono 1.003 disclosed; mode-14
+ * segmented-pitch pc11 interval parking gated
+ * level >= 18, sizes unchanged, decode untouched);
+ * video exact_cost batched-swap other-marginals
+ * single-slot cache (exact/blocked slot per row,
+ * early-exit scan), byte-identical, footage encode CPU
+ * 0.9825 single-thread / 0.9782 default threads
+ * same-binary (A/A 0.9946), ball 1.0072 disclosed;
+ * containers v45/v32/v3.
+ * v0.93: speed recovery,
  * bitstream unchanged, byte-identical to v0.92 -- audio
  * level-20 encode 0.912x v0.92 paired same-binary
  * toggle (level 19 0.941x, level 18 0.943x, A/A 1.001,

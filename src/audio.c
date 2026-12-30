@@ -7147,7 +7147,12 @@ static size_t pitch_seg_trial_channel(const int32_t *x, size_t n,
                                       size_t *hi_out,
                                       int *dlo_out,
                                       int *dhi_out, int fast,
-                                      int ctx_mode)
+                                      int ctx_mode,
+                                      int cost_pc11,
+                                      size_t *lo7_out,
+                                      size_t *hi7_out,
+                                      int *dlo7_out,
+                                      int *dhi7_out)
 {
     size_t rn, nseg, s, i, prefix, pos;
     int order0 = seg->cand[0].order;
@@ -7161,6 +7166,8 @@ static size_t pitch_seg_trial_channel(const int32_t *x, size_t n,
     *lb_out = 0;
     *lo_out = *hi_out = 0;
     *dlo_out = *dhi_out = 0;
+    *lo7_out = *hi7_out = 0;
+    *dlo7_out = *dhi7_out = 0;
     if (seg->seg_len != PITCH_SEG || (size_t)order0 >= n ||
         n < 2048 || n > 262144 || w_max < 8) {
         if (w_max >= 8)
@@ -7421,6 +7428,14 @@ static size_t pitch_seg_trial_channel(const int32_t *x, size_t n,
     }
     if (!any || tot_best > tot_base * 0.9985) {
         *lb_out = (size_t)-1; /* never emits, see above */
+        if (cost_pc11) {
+            /* The lag/gain search is context-free, so
+             * the pc11 (pass-20) trial of this stream
+             * never emits either (v0.94 parking). */
+            *lo7_out = *hi7_out = (size_t)-1 / 4;
+            *dlo7_out = 0;
+            *dhi7_out = 4;
+        }
         free(e);
         free(f);
         return 0;
@@ -7445,6 +7460,12 @@ static size_t pitch_seg_trial_channel(const int32_t *x, size_t n,
         *hi_out = (size_t)-1 / 4;
         *dlo_out = 0;
         *dhi_out = 4;
+        if (cost_pc11) {
+            *lo7_out = prefix + 3;
+            *hi7_out = (size_t)-1 / 4;
+            *dlo7_out = 0;
+            *dhi7_out = 4;
+        }
         *lb_out = prefix + 2 > w_max ? prefix + 2 : w_max;
         free(e);
         free(f);
@@ -7471,11 +7492,42 @@ static size_t pitch_seg_trial_channel(const int32_t *x, size_t n,
          * is returned even on that zero return so the
          * caller can cache it (v0.82). */
         size_t lo = 0, hi = 0;
-        int dlo = 0, dhi = 0, rc = cost_channel_adaptive(
-            x, n, depth, &seg->cand[0], ctx_mode, w_max,
-            prefix,
-            f, &done_flag, NULL, NULL, &lo, &hi, &dlo,
-            &dhi);
+        int dlo = 0, dhi = 0, rc;
+        if (cost_pc11 && ctx_mode == 4) {
+            /* Cost the pc11 counterpart in the same
+             * walk (v0.94, as pitch_trial_cost v0.93):
+             * pair47 intervals are the single costings'
+             * with prefix 0, so adding prefix back
+             * reproduces the ctx 4 interval exactly and
+             * gives the ctx 7 interval the pass-20
+             * mode-14 trial of this stream would prove;
+             * the caller parks it so pass 20 can skip
+             * the lag/gain search when it cannot win,
+             * or skip its costing walk when it can.
+             * The ctx 7 state aborts at w_max - 2
+             * (pass-20 header is 2 bytes longer and its
+             * bound never exceeds this one). */
+            size_t lo7 = 0, hi7 = 0;
+            int dlo7 = 0, dhi7 = 0, rcb;
+            rc = cost_pair47(x, n, depth, &seg->cand[0],
+                             w_max - prefix,
+                             w_max - prefix - 2, f,
+                             &done_flag, &lo, &hi, &dlo,
+                             &dhi, &lo7, &hi7, &dlo7,
+                             &dhi7, &rcb);
+            lo += prefix;
+            hi += prefix;
+            if (rcb >= 0 && lo7 != 0) {
+                *lo7_out = lo7 + prefix;
+                *hi7_out = hi7 + prefix;
+                *dlo7_out = dlo7;
+                *dhi7_out = dhi7;
+            }
+        } else
+            rc = cost_channel_adaptive(
+                x, n, depth, &seg->cand[0], ctx_mode,
+                w_max, prefix, f, &done_flag, NULL, NULL,
+                &lo, &hi, &dlo, &dhi);
         if (lo != 0) {
             *lo_out = lo;
             *hi_out = hi;
@@ -8342,6 +8394,33 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
     const char *v093_quad_env = getenv("ZVX_V093_QUAD");
     int v093_quad = !(v093_quad_env != NULL &&
                       v093_quad_env[0] == '0');
+    /* Parked pc11 intervals for mode 14 (v0.94): the
+     * pass-0 segmented-pitch trial also costs its pc11
+     * counterpart (cost_pair47 in
+     * pitch_seg_trial_channel) and parks the proven
+     * interval here, keyed by stream (data_id, -1 for
+     * mono) and segment variant ci -- the same key the
+     * adaptive cache uses for mode 14, whose trial is
+     * deterministic in the stream and segment
+     * candidates. The pass-20 mode-14 trial then skips
+     * the whole lag/gain search when the parked lo
+     * exceeds its win bound, and otherwise enters with
+     * the parked interval as its known interval,
+     * skipping its costing walk. A dedicated store
+     * (not the adaptive cache) so mono is covered and
+     * cache occupancy is untouched.
+     * ZVX_V094_SEG14PARK=0 disables parking and its
+     * use (same-binary A/B control). */
+    struct {
+        int data_id;
+        int ci;
+        size_t lo, hi;
+        int dlo, dhi;
+    } seg14_iv[64];
+    int nseg14_iv = 0;
+    const char *v094_s14_env = getenv("ZVX_V094_SEG14PARK");
+    int v094_seg14park = !(v094_s14_env != NULL &&
+                           v094_s14_env[0] == '0');
     const char *v093_pp_env = getenv("ZVX_V093_PITCHPARK");
     int v093_pitchpark = !(v093_pp_env != NULL &&
                            v093_pp_env[0] == '0');
@@ -8460,6 +8539,7 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
     if (ch_count > 2) {
         v089_fuse = 0;
         v093_quad = 0;
+        v094_seg14park = 0;
     }
     frame_bytes = (size_t)ch_count * (size_t)bps;
     if (pcm_len == 0 || pcm_len % frame_bytes != 0)
@@ -12943,6 +13023,10 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                     size_t trial_lb = 0;
                     size_t trial_lo = 0, trial_hi = 0;
                     int trial_dlo = 0, trial_dhi = 0;
+                    size_t trial_lo7 = 0, trial_hi7 = 0;
+                    int trial_dlo7 = 0, trial_dhi7 = 0;
+                    size_t park_lo = 0, park_hi = 0;
+                    int park_dlo = 0, park_dhi = 0;
                     int trial_lag_alt = 0;
                     int dup = 0, cj;
                     int data_id = ch_count == 2
@@ -13076,6 +13160,36 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                             ce->clo != 0 && ce->clo > w_max)
                             continue;
                     }
+                    if (trial_mode == 14 && pass20 &&
+                        v094_seg14park) {
+                        int ei14;
+                        for (ei14 = 0; ei14 < nseg14_iv;
+                             ei14++)
+                            if (seg14_iv[ei14].data_id ==
+                                    data_id &&
+                                seg14_iv[ei14].ci == ci) {
+                                park_lo =
+                                    seg14_iv[ei14].lo;
+                                park_hi =
+                                    seg14_iv[ei14].hi;
+                                park_dlo =
+                                    seg14_iv[ei14].dlo;
+                                park_dhi =
+                                    seg14_iv[ei14].dhi;
+                                break;
+                            }
+                        /* Parked lo above the win bound:
+                         * the pc11 trial cannot win, so
+                         * skip its lag/gain search and
+                         * costing entirely (v0.94). The
+                         * only state the unskipped trial
+                         * could have populated is the
+                         * deterministic segment/adaptive
+                         * caches, regenerated identically
+                         * when next needed. */
+                        if (park_lo > w_max)
+                            continue;
+                    }
                     /* Residual caches (v0.57: extended to the
                      * mode 4/5 extra candidates ci >= 2, incl.
                      * long-LPC type 6 -- the key is a full
@@ -13197,19 +13311,89 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                         sx, n, sdepth, waste,
                                         entry, w_max, adapt_chan,
                                         &delta, &trial_lb,
-                                        ce != NULL ? ce->clo : 0,
-                                        ce != NULL ? ce->chi : 0,
-                                        ce != NULL
-                                            ? ce->cdelta_lo : 0,
-                                        ce != NULL
-                                            ? ce->cdelta_hi : 0,
+                                        ce != NULL &&
+                                                ce->clo != 0
+                                            ? ce->clo
+                                            : park_lo,
+                                        ce != NULL &&
+                                                ce->clo != 0
+                                            ? ce->chi
+                                            : park_hi,
+                                        ce != NULL &&
+                                                ce->clo != 0
+                                            ? ce->cdelta_lo
+                                            : park_dlo,
+                                        ce != NULL &&
+                                                ce->clo != 0
+                                            ? ce->cdelta_hi
+                                            : park_dhi,
                                         &trial_lo, &trial_hi,
                                         &trial_dlo,
                                         &trial_dhi,
                                         coupling >= 12,
-                                        pass20 ? 7 : 4);
+                                        pass20 ? 7 : 4,
+                                        !pass20 &&
+                                            allow_level >= 18 &&
+                                            v094_seg14park,
+                                        &trial_lo7,
+                                        &trial_hi7,
+                                        &trial_dlo7,
+                                        &trial_dhi7);
                                     if (w == 0 && trial_lb == 0)
                                         gen_failed = 1;
+                                    if (trial_lo7 != 0) {
+                                        int slot = -1, ei14;
+                                        for (ei14 = 0;
+                                             ei14 < nseg14_iv;
+                                             ei14++)
+                                            if (seg14_iv[ei14]
+                                                        .data_id ==
+                                                    data_id &&
+                                                seg14_iv[ei14]
+                                                        .ci ==
+                                                    ci) {
+                                                slot = ei14;
+                                                break;
+                                            }
+                                        if (slot < 0 &&
+                                            nseg14_iv < 64) {
+                                            slot =
+                                                nseg14_iv++;
+                                            seg14_iv[slot]
+                                                .lo = 0;
+                                            seg14_iv[slot]
+                                                .hi =
+                                                (size_t)-1 / 4;
+                                        }
+                                        if (slot >= 0 &&
+                                            (seg14_iv[slot]
+                                                     .lo == 0 ||
+                                             trial_hi7 <
+                                                 seg14_iv[slot]
+                                                     .hi ||
+                                             (trial_hi7 ==
+                                                  seg14_iv[slot]
+                                                      .hi &&
+                                              trial_lo7 >
+                                                  seg14_iv[slot]
+                                                      .lo))) {
+                                            seg14_iv[slot]
+                                                .data_id =
+                                                data_id;
+                                            seg14_iv[slot].ci =
+                                                ci;
+                                            seg14_iv[slot].lo =
+                                                trial_lo7;
+                                            seg14_iv[slot].hi =
+                                                trial_hi7;
+                                            seg14_iv[slot]
+                                                .dlo =
+                                                trial_dlo7;
+                                            seg14_iv[slot]
+                                                .dhi =
+                                                trial_dhi7;
+                                        }
+                                    }
                                 }
                             } else if (trial_mode == 11) {
                                 w = encode_channel_seg_adaptive(
