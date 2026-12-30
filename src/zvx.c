@@ -1,4 +1,16 @@
-/* zvx.c - libzvx implementation (v0.94: speed recovery,
+/* zvx.c - libzvx implementation (v0.95: encoder-only
+ * audio level 21, no format change -- extra LPC
+ * candidates from a widened analysis pool; suite
+ * level 21 5,629,524 bytes vs level 20 5,640,656
+ * (-0.197%, piano 24-bit -9,517, electronic +130
+ * disclosed), encode 1.060x level 20 paired
+ * same-binary (A/A 1.0025), decode unchanged, levels
+ * 0-20 byte-identical, no-regress empirical; video
+ * fused exact_cost passes, byte-identical, footage
+ * encode CPU 0.9829 single-thread / 0.9828 default
+ * threads same-binary (A/A 0.9896), pan/ball neutral
+ * disclosed; containers v45/v32/v3, payload v19.
+ * v0.94: speed recovery,
  * bitstream unchanged, byte-identical to v0.93 -- audio
  * level-20 encode 0.981x v0.93 paired same-binary
  * toggle (level 19 0.977x, level 18 0.983x, A/A 1.000,
@@ -2871,8 +2883,8 @@ int zvx_write_audio_frame(FILE *f, zvx_container_state *state,
                               32u * (size_t)audio->channels);
     if (coded != NULL) {
         /* Payload v19 only in container v45 (encode
-         * level 19, encoder-only lowered FIR proxy
-         * gate, same payload format), payload v18
+         * level 21, encoder-only widened extra-LPC
+         * analysis pool, same payload format), payload v18
          * only in container v44, payload v17
          * only in container v43, payload v16
          * only in container v42, payload v15
@@ -2894,7 +2906,7 @@ int zvx_write_audio_frame(FILE *f, zvx_container_state *state,
         coded_len = zvx_audio_encode_ex(
             pcm, pcm_len, audio, coded,
             pcm_len + 64 + 32u * (size_t)audio->channels,
-            state->version >= 45 ? 20
+            state->version >= 45 ? 21
             : state->version >= 44 ? 17
             : state->version >= 43 ? 16
             : state->version >= 42 ? 15

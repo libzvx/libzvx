@@ -7634,13 +7634,34 @@ static void gen_extra_candidates(const int32_t *x, size_t n,
                                  const adapt_cand *best_std,
                                  const double *hann_win,
                                  const double *hann_r,
-                                 int extra_max,
+                                 int extra_max, int expanded,
                                  extra_cands *out)
 {
-    static const int orders[] = { 16, 24, 32, 48, 64 };
+    /* Level 21 (expanded) widens the analysis pool
+     * the extra candidates are selected from: orders
+     * 12/20/40/56 join 16/24/32/48/64, every order
+     * gets shifts 12/13/14 (only order 32 had all
+     * three), and a Blackman window joins Hann /
+     * rectangular / Welch. The number trialled and
+     * the 1.01 proxy gate are unchanged (four, as at
+     * level 20), so a better-ranked analysis can
+     * displace a level-20 candidate from the list;
+     * every trial is exact-chosen, but as at level
+     * 20 no-regress is empirical, not proven by
+     * construction (displacement plus trial-cache
+     * occupancy). The payload format is unchanged,
+     * so container v45 and every earlier decoder are
+     * unaffected. With expanded = 0 the pool,
+     * scoring and selection are exactly the earlier
+     * ones, so levels 0-20 are byte-identical. */
+    static const int orders5[] = { 16, 24, 32, 48, 64 };
+    static const int orders9[] = { 12, 16, 20, 24, 32,
+                                   40, 48, 56, 64 };
+    const int *orders = expanded ? orders9 : orders5;
+    const int norders = expanded ? 9 : 5;
     double *xw;
-    adapt_cand pool[24];
-    double score[24];
+    adapt_cand pool[108];
+    double score[108];
     int npool = 0, wt, oi, i, j;
     double best_score;
     out->n = 0;
@@ -7650,10 +7671,10 @@ static void gen_extra_candidates(const int32_t *x, size_t n,
     xw = (double *)malloc(n * sizeof(double));
     if (xw == NULL)
         return;
-    for (wt = 0; wt < 3; wt++) {
+    for (wt = 0; wt < (expanded ? 4 : 3); wt++) {
         double r[65], a[64], ap[64], err;
-        double coefs[5][64];
-        int valid[5] = { 0 };
+        double coefs[9][64];
+        int valid[9] = { 0 };
         size_t t;
         if (wt == 0 && hann_r != NULL) {
             /* Autocorrelation reused from costing: lags
@@ -7677,6 +7698,10 @@ static void gen_extra_candidates(const int32_t *x, size_t n,
                 double ph = (double)t / (double)(n - 1);
                 double w = wt == 0
                                ? 0.5 - 0.5 * cos(6.283185307179586 * ph)
+                           : wt == 3
+                               ? 0.42 -
+                                     0.5 * cos(6.283185307179586 * ph) +
+                                     0.08 * cos(12.566370614359172 * ph)
                                : 1.0 - (2 * ph - 1) * (2 * ph - 1);
                 xw[t] = (double)x[t] * w;
             }
@@ -7709,7 +7734,7 @@ static void gen_extra_candidates(const int32_t *x, size_t n,
             for (j = 0; j < i; j++)
                 ap[j] = a[j] - lambda * a[i - 1 - j];
             memcpy(a, ap, (size_t)(i + 1) * sizeof(double));
-            for (oi = 0; oi < 5; oi++)
+            for (oi = 0; oi < norders; oi++)
                 if (orders[oi] == i + 1) {
                     memcpy(coefs[oi], a,
                            (size_t)(i + 1) * sizeof(double));
@@ -7719,17 +7744,17 @@ static void gen_extra_candidates(const int32_t *x, size_t n,
             if (err <= 0)
                 break;
         }
-        for (oi = 0; oi < 5; oi++) {
+        for (oi = 0; oi < norders; oi++) {
             int order = orders[oi];
             int shifts[3] = { 13, 12, 14 };
-            int ns = order == 32 ? 3 : 1;
+            int ns = expanded || order == 32 ? 3 : 1;
             int si;
             if (!valid[oi] || (size_t)order >= n)
                 continue;
             for (si = 0; si < ns; si++) {
                 adapt_cand *cd;
                 int okq = 1;
-                if (npool >= 24)
+                if (npool >= 108)
                     break;
                 cd = &pool[npool];
                 memset(cd, 0, sizeof(*cd));
@@ -7788,7 +7813,7 @@ static void gen_extra_candidates(const int32_t *x, size_t n,
      * is unchanged, so container v45 and every earlier
      * decoder are unaffected. */
     {
-        int idx[24], a, b, n_exact = 0;
+        int idx[108], a, b, n_exact = 0;
         double top[ADAPT_EXTRA_MAX];
         double gate = best_score * 1.01;
         for (a = 0; a < npool; a++)
@@ -10015,6 +10040,7 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                         ? hann_r_cache[data_id0]
                                         : NULL,
                                     allow_level >= 20 ? 4 : 3,
+                                allow_level >= 21,
                                     &extra_cache[data_id0]);
                             ec = &extra_cache[data_id0];
                         } else if (ch_count == 1) {
@@ -10037,6 +10063,7 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                     ws.hann_r_valid ? ws.hann_r
                                                     : NULL,
                                     allow_level >= 20 ? 4 : 3,
+                                allow_level >= 21,
                                     &mono_extra);
                                 mono_extra_key = *extra_std;
                             }
@@ -10049,6 +10076,7 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                 extra_std, ws.win,
                                 NULL,
                                 allow_level >= 20 ? 4 : 3,
+                                allow_level >= 21,
                                 &local_extra);
                             ec = &local_extra;
                         }

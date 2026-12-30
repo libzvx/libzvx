@@ -14,16 +14,19 @@
  * encode level 16, v44 payload v18 (segmented FIR
  * weighted coupling) at encode level 17, v45 payload
  * v19 (entropy mode 20, pc-to-11 contexts, below) at
- * encode level 18; encode levels 19 and 20 are
+ * encode level 18; encode levels 19, 20 and 21 are
  * encoder-only (same payload v19: level 19 trials
  * FIR weighted-coupling forms from a lower proxy
  * gate, level 20 trials a fourth extra LPC
- * predictor candidate, each exact-chosen against
- * the previous level (level 20's no-regress is
- * empirical -- widened pool plus doubled trial-cache
- * caps, verified on the suite and differentials, not
- * proven by construction); earlier decoders read
- * level-19/20 payloads unchanged).
+ * predictor candidate, level 21 selects the extra
+ * candidates from a widened analysis pool (more
+ * LPC orders, shifts and windows; still four
+ * trialled), each exact-chosen against the
+ * previous level (levels 20/21 no-regress is
+ * empirical -- verified on the suite and
+ * differentials, not proven by construction);
+ * earlier decoders read level-19/20/21 payloads
+ * unchanged).
  *
  * A coded audio frame payload replaces raw interleaved PCM
  * (16/24-bit little-endian, as in the audio descriptor) with:
@@ -719,8 +722,12 @@
  * level 18; no format change), 20 = payload v19
  * with four extra LPC predictor candidates trialled
  * instead of three at the same proxy gate (exact
- * choice against level 19; no format change).
- * Levels 0-19 output is byte-identical to v0.91. The
+ * choice against level 19; no format change),
+ * 21 = payload v19 with the extra candidates
+ * selected from the widened analysis pool above
+ * (exact choice against level 20; no format
+ * change). Levels 0-20 output is byte-identical
+ * to v0.94. The
  * caller
  * must
  * pass the

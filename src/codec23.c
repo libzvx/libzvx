@@ -7746,8 +7746,28 @@ static uint64_t exact_cost_counts_scalar(const uint32_t *counts, int nctx,
             table_tot += (uint64_t)table_norm * COST_SCALE;
             continue;
         }
-        for (j = 0; j < npresent; j++)
-            opt_row[present[j]] = frow[present[j]];
+        /* v0.95 encode speed: one pass builds the opt
+         * row, finds the dominant symbol (first attaining
+         * the maximum, the old scan's tie rule) and
+         * clears eval_ver, instead of three passes over
+         * the present list. Same row, same dom_s. */
+        int dom_s = present[0];
+        int eval_ver[ZVX_SYMS_YCOCG];
+        int eval_fs[ZVX_SYMS_YCOCG];
+        {
+            int dom_f = -1;
+            for (j = 0; j < npresent; j++) {
+                int f;
+                s = present[j];
+                f = frow[s];
+                opt_row[s] = (uint16_t)f;
+                eval_ver[j] = -1;
+                if (f > dom_f) {
+                    dom_f = f;
+                    dom_s = s;
+                }
+            }
+        }
         qent_opt = qent_norm;
         table_opt = table_norm;
         {
@@ -7761,10 +7781,7 @@ static uint64_t exact_cost_counts_scalar(const uint32_t *counts, int nctx,
              * or from the dominant symbol, evaluated on the
              * exact objective. Repeat while improving. */
             int last_s = present[npresent - 1];
-            int round, dom_s = present[0];
-            for (j = 1; j < npresent; j++)
-                if (opt_row[present[j]] > opt_row[dom_s])
-                    dom_s = present[j];
+            int round;
             /* v0.43: skip a symbol whose last snap
              * evaluation saw the same dominant freq
              * (snap_ver unchanged since) and the same own
@@ -7774,10 +7791,6 @@ static uint64_t exact_cost_counts_scalar(const uint32_t *counts, int nctx,
              * round are re-evaluated next round exactly as
              * the full scan does. Same moves, same row. */
             int snap_ver = 0;
-            int eval_ver[ZVX_SYMS_YCOCG];
-            int eval_fs[ZVX_SYMS_YCOCG];
-            for (j = 0; j < npresent; j++)
-                eval_ver[j] = -1;
             for (round = 0; round < 3; round++) {
                 int moved = 0;
                 for (j = 0; j < npresent; j++) {
@@ -7920,6 +7933,19 @@ static uint64_t exact_cost_counts_scalar(const uint32_t *counts, int nctx,
             int nblk = (npresent + 7) >> 3;
             int use_blk = npresent > 24;
             int iter;
+            /* v0.95 encode speed: block winners are
+             * tracked during the gain/loss build (same
+             * strict comparisons in present order, so the
+             * same first-attaining winners) instead of a
+             * second pass over the marginals. */
+            if (use_blk) {
+                int b;
+                for (b = 0; b < nblk; b++) {
+                    blk_gain[b] = INT64_MIN / 4;
+                    blk_loss[b] = INT64_MAX / 4;
+                    blk_gpos[b] = -1;
+                    blk_lpos[b] = -1;
+                }
             for (j = 0; j < npresent; j++) {
                 int f;
                 s = present[j];
@@ -7940,27 +7966,39 @@ static uint64_t exact_cost_counts_scalar(const uint32_t *counts, int nctx,
                                         (s == last_s
                                              ? 0
                                              : -eg_d[f - 1]);
-            }
-            if (use_blk) {
-                int b, j0, j1;
-                for (b = 0; b < nblk; b++) {
-                    j0 = b << 3;
-                    j1 = j0 + 8 < npresent ? j0 + 8 : npresent;
-                    blk_gain[b] = INT64_MIN / 4;
-                    blk_loss[b] = INT64_MAX / 4;
-                    blk_gpos[b] = -1;
-                    blk_lpos[b] = -1;
-                    for (j = j0; j < j1; j++) {
-                        if (gain[j] > blk_gain[b]) {
-                            blk_gain[b] = gain[j];
-                            blk_gpos[b] = j;
-                        }
-                        if (loss[j] < blk_loss[b]) {
-                            blk_loss[b] = loss[j];
-                            blk_lpos[b] = j;
-                        }
+                {
+                    int b = j >> 3;
+                    if (gain[j] > blk_gain[b]) {
+                        blk_gain[b] = gain[j];
+                        blk_gpos[b] = j;
+                    }
+                    if (loss[j] < blk_loss[b]) {
+                        blk_loss[b] = loss[j];
+                        blk_lpos[b] = j;
                     }
                 }
+            }
+            } else
+            for (j = 0; j < npresent; j++) {
+                int f;
+                s = present[j];
+                f = opt_row[s];
+                gain[j] = f >= psize
+                              ? INT64_MIN / 4
+                              : (int64_t)cc[s] *
+                                        cost_dbits[quant_shift][f] -
+                                    (int64_t)COST_SCALE *
+                                        (s == last_s ? 0
+                                                     : eg_d[f]);
+                loss[j] = f <= 1
+                              ? INT64_MAX / 4
+                              : (int64_t)cc[s] *
+                                        cost_dbits[quant_shift]
+                                                  [f - 1] +
+                                    (int64_t)COST_SCALE *
+                                        (s == last_s
+                                             ? 0
+                                             : -eg_d[f - 1]);
             }
             int sw_bj = -1, sw_bi = -1, sw_valid = 0;
             /* v0.94: other-marginals slot for batched
@@ -8508,32 +8546,53 @@ static uint64_t exact_cost_counts_scalar(const uint32_t *counts, int nctx,
                 }
             }
         }
-        if (qent_opt + (uint64_t)table_opt * COST_SCALE <
-            qent_norm + (uint64_t)table_norm * COST_SCALE) {
-            for (j = 0; j < npresent; j++)
-                frow[present[j]] = opt_row[present[j]];
-            qent_tot += qent_opt;
-            table_tot += (uint64_t)table_opt * COST_SCALE;
-        } else {
-            qent_tot += qent_norm;
-            table_tot += (uint64_t)table_norm * COST_SCALE;
-        }
-        if (quant_shift)
-            for (j = 0; j < npresent; j++)
-                frow[present[j]] =
-                    (uint16_t)(frow[present[j]] << quant_shift);
-        if (v065_slot != NULL) {
-            int j9;
-            memcpy(v065_slot->cnt, cc,
-                   9 * sizeof(uint32_t));
-            for (j9 = 0; j9 < 9; j9++)
-                v065_slot->fr[j9] = 0;
-            for (j = 0; j < npresent; j++)
-                v065_slot->fr[present[j]] =
-                    frow[present[j]];
-            v065_slot->params = v091_mag_params;
-            v065_slot->qent = qent_tot - v065_q0;
-            v065_slot->table = table_tot - v065_t0;
+        {
+            /* v0.95 encode speed: the winning row copy,
+             * the quant shift and the magnitude-memo
+             * store run in one present-list pass instead
+             * of up to three. Same frequencies, same
+             * memo entry. */
+            int opt_wins =
+                qent_opt + (uint64_t)table_opt * COST_SCALE <
+                qent_norm +
+                    (uint64_t)table_norm * COST_SCALE;
+            if (v065_slot != NULL) {
+                int j9;
+                memcpy(v065_slot->cnt, cc,
+                       9 * sizeof(uint32_t));
+                for (j9 = 0; j9 < 9; j9++)
+                    v065_slot->fr[j9] = 0;
+            }
+            if (opt_wins) {
+                for (j = 0; j < npresent; j++) {
+                    int f;
+                    s = present[j];
+                    f = opt_row[s] << quant_shift;
+                    frow[s] = (uint16_t)f;
+                    if (v065_slot != NULL)
+                        v065_slot->fr[s] = (uint16_t)f;
+                }
+                qent_tot += qent_opt;
+                table_tot +=
+                    (uint64_t)table_opt * COST_SCALE;
+            } else {
+                for (j = 0; j < npresent; j++) {
+                    int f;
+                    s = present[j];
+                    f = frow[s] << quant_shift;
+                    frow[s] = (uint16_t)f;
+                    if (v065_slot != NULL)
+                        v065_slot->fr[s] = (uint16_t)f;
+                }
+                qent_tot += qent_norm;
+                table_tot +=
+                    (uint64_t)table_norm * COST_SCALE;
+            }
+            if (v065_slot != NULL) {
+                v065_slot->params = v091_mag_params;
+                v065_slot->qent = qent_tot - v065_q0;
+                v065_slot->table = table_tot - v065_t0;
+            }
         }
         }
         }
@@ -23761,8 +23820,28 @@ static uint64_t __attribute__((aligned(64), hot,
             table_tot += (uint64_t)table_norm * COST_SCALE;
             continue;
         }
-        for (j = 0; j < npresent; j++)
-            opt_row[present[j]] = frow[present[j]];
+        /* v0.95 encode speed: one pass builds the opt
+         * row, finds the dominant symbol (first attaining
+         * the maximum, the old scan's tie rule) and
+         * clears eval_ver, instead of three passes over
+         * the present list. Same row, same dom_s. */
+        int dom_s = present[0];
+        int eval_ver[ZVX_SYMS_YCOCG];
+        int eval_fs[ZVX_SYMS_YCOCG];
+        {
+            int dom_f = -1;
+            for (j = 0; j < npresent; j++) {
+                int f;
+                s = present[j];
+                f = frow[s];
+                opt_row[s] = (uint16_t)f;
+                eval_ver[j] = -1;
+                if (f > dom_f) {
+                    dom_f = f;
+                    dom_s = s;
+                }
+            }
+        }
         qent_opt = qent_norm;
         table_opt = table_norm;
         {
@@ -23776,10 +23855,7 @@ static uint64_t __attribute__((aligned(64), hot,
              * or from the dominant symbol, evaluated on the
              * exact objective. Repeat while improving. */
             int last_s = present[npresent - 1];
-            int round, dom_s = present[0];
-            for (j = 1; j < npresent; j++)
-                if (opt_row[present[j]] > opt_row[dom_s])
-                    dom_s = present[j];
+            int round;
             /* v0.43: skip a symbol whose last snap
              * evaluation saw the same dominant freq
              * (snap_ver unchanged since) and the same own
@@ -23789,10 +23865,6 @@ static uint64_t __attribute__((aligned(64), hot,
              * round are re-evaluated next round exactly as
              * the full scan does. Same moves, same row. */
             int snap_ver = 0;
-            int eval_ver[ZVX_SYMS_YCOCG];
-            int eval_fs[ZVX_SYMS_YCOCG];
-            for (j = 0; j < npresent; j++)
-                eval_ver[j] = -1;
             for (round = 0; round < 3; round++) {
                 int moved = 0;
                 for (j = 0; j < npresent; j++) {
@@ -23935,6 +24007,19 @@ static uint64_t __attribute__((aligned(64), hot,
             int nblk = (npresent + 7) >> 3;
             int use_blk = npresent > 24;
             int iter;
+            /* v0.95 encode speed: block winners are
+             * tracked during the gain/loss build (same
+             * strict comparisons in present order, so the
+             * same first-attaining winners) instead of a
+             * second pass over the marginals. */
+            if (use_blk) {
+                int b;
+                for (b = 0; b < nblk; b++) {
+                    blk_gain[b] = INT64_MIN / 4;
+                    blk_loss[b] = INT64_MAX / 4;
+                    blk_gpos[b] = -1;
+                    blk_lpos[b] = -1;
+                }
             for (j = 0; j < npresent; j++) {
                 int f;
                 s = present[j];
@@ -23955,27 +24040,39 @@ static uint64_t __attribute__((aligned(64), hot,
                                         (s == last_s
                                              ? 0
                                              : -eg_d[f - 1]);
-            }
-            if (use_blk) {
-                int b, j0, j1;
-                for (b = 0; b < nblk; b++) {
-                    j0 = b << 3;
-                    j1 = j0 + 8 < npresent ? j0 + 8 : npresent;
-                    blk_gain[b] = INT64_MIN / 4;
-                    blk_loss[b] = INT64_MAX / 4;
-                    blk_gpos[b] = -1;
-                    blk_lpos[b] = -1;
-                    for (j = j0; j < j1; j++) {
-                        if (gain[j] > blk_gain[b]) {
-                            blk_gain[b] = gain[j];
-                            blk_gpos[b] = j;
-                        }
-                        if (loss[j] < blk_loss[b]) {
-                            blk_loss[b] = loss[j];
-                            blk_lpos[b] = j;
-                        }
+                {
+                    int b = j >> 3;
+                    if (gain[j] > blk_gain[b]) {
+                        blk_gain[b] = gain[j];
+                        blk_gpos[b] = j;
+                    }
+                    if (loss[j] < blk_loss[b]) {
+                        blk_loss[b] = loss[j];
+                        blk_lpos[b] = j;
                     }
                 }
+            }
+            } else
+            for (j = 0; j < npresent; j++) {
+                int f;
+                s = present[j];
+                f = opt_row[s];
+                gain[j] = f >= psize
+                              ? INT64_MIN / 4
+                              : (int64_t)cc[s] *
+                                        cost_dbits[quant_shift][f] -
+                                    (int64_t)COST_SCALE *
+                                        (s == last_s ? 0
+                                                     : eg_d[f]);
+                loss[j] = f <= 1
+                              ? INT64_MAX / 4
+                              : (int64_t)cc[s] *
+                                        cost_dbits[quant_shift]
+                                                  [f - 1] +
+                                    (int64_t)COST_SCALE *
+                                        (s == last_s
+                                             ? 0
+                                             : -eg_d[f - 1]);
             }
             int sw_bj = -1, sw_bi = -1, sw_valid = 0;
             /* v0.94: other-marginals slot for batched
@@ -24523,32 +24620,53 @@ static uint64_t __attribute__((aligned(64), hot,
                 }
             }
         }
-        if (qent_opt + (uint64_t)table_opt * COST_SCALE <
-            qent_norm + (uint64_t)table_norm * COST_SCALE) {
-            for (j = 0; j < npresent; j++)
-                frow[present[j]] = opt_row[present[j]];
-            qent_tot += qent_opt;
-            table_tot += (uint64_t)table_opt * COST_SCALE;
-        } else {
-            qent_tot += qent_norm;
-            table_tot += (uint64_t)table_norm * COST_SCALE;
-        }
-        if (quant_shift)
-            for (j = 0; j < npresent; j++)
-                frow[present[j]] =
-                    (uint16_t)(frow[present[j]] << quant_shift);
-        if (v065_slot != NULL) {
-            int j9;
-            memcpy(v065_slot->cnt, cc,
-                   9 * sizeof(uint32_t));
-            for (j9 = 0; j9 < 9; j9++)
-                v065_slot->fr[j9] = 0;
-            for (j = 0; j < npresent; j++)
-                v065_slot->fr[present[j]] =
-                    frow[present[j]];
-            v065_slot->params = v091_mag_params;
-            v065_slot->qent = qent_tot - v065_q0;
-            v065_slot->table = table_tot - v065_t0;
+        {
+            /* v0.95 encode speed: the winning row copy,
+             * the quant shift and the magnitude-memo
+             * store run in one present-list pass instead
+             * of up to three. Same frequencies, same
+             * memo entry. */
+            int opt_wins =
+                qent_opt + (uint64_t)table_opt * COST_SCALE <
+                qent_norm +
+                    (uint64_t)table_norm * COST_SCALE;
+            if (v065_slot != NULL) {
+                int j9;
+                memcpy(v065_slot->cnt, cc,
+                       9 * sizeof(uint32_t));
+                for (j9 = 0; j9 < 9; j9++)
+                    v065_slot->fr[j9] = 0;
+            }
+            if (opt_wins) {
+                for (j = 0; j < npresent; j++) {
+                    int f;
+                    s = present[j];
+                    f = opt_row[s] << quant_shift;
+                    frow[s] = (uint16_t)f;
+                    if (v065_slot != NULL)
+                        v065_slot->fr[s] = (uint16_t)f;
+                }
+                qent_tot += qent_opt;
+                table_tot +=
+                    (uint64_t)table_opt * COST_SCALE;
+            } else {
+                for (j = 0; j < npresent; j++) {
+                    int f;
+                    s = present[j];
+                    f = frow[s] << quant_shift;
+                    frow[s] = (uint16_t)f;
+                    if (v065_slot != NULL)
+                        v065_slot->fr[s] = (uint16_t)f;
+                }
+                qent_tot += qent_norm;
+                table_tot +=
+                    (uint64_t)table_norm * COST_SCALE;
+            }
+            if (v065_slot != NULL) {
+                v065_slot->params = v091_mag_params;
+                v065_slot->qent = qent_tot - v065_q0;
+                v065_slot->table = table_tot - v065_t0;
+            }
         }
         }
         }
