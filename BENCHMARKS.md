@@ -66,7 +66,7 @@ bit-exact (sha256 of the decoded raw matches the source).
 | FFV1 | 27.87 MiB | 35.23% | — | 2.08 s | 2.28 s |
 | x264rgb lossless | 44.76 MiB | 56.59% | 1.61x | 10.85 s | 8.47 s |
 
-(ZVX size unchanged in v0.59-v0.92 -- v0.59/v0.61/v0.63/
+(ZVX size unchanged in v0.59-v0.93 -- v0.59/v0.61/v0.63/
 v0.66/v0.68/v0.70/v0.71/v0.73/v0.75/v0.78/v0.84/v0.86/v0.88 are audio
 container bumps (v33/v34/v35/v36/v37/v38/v39/v40/v41/
 v42/v43/v44/v45) with video payloads unchanged (v0.78 video encode
@@ -74,7 +74,7 @@ tile order is byte-identical LPT; v0.86 video
 proven-lower-bound scheme-costing abort is
 byte-identical; v0.88 video gate_estimates histogram
 cache is byte-identical), v0.60/v0.62/v0.64/
-v0.65/v0.67/v0.69/v0.72/v0.74/v0.76/v0.77/v0.79/v0.80/v0.81/v0.82/v0.83/v0.85/v0.87/v0.89/v0.91 byte-identical
+v0.65/v0.67/v0.69/v0.72/v0.74/v0.76/v0.77/v0.79/v0.80/v0.81/v0.82/v0.83/v0.85/v0.87/v0.89/v0.91/v0.93 byte-identical
 speed recovery, v0.90/v0.92 encoder-only audio levels
 19/20 with video payloads unchanged (v0.92 video
 exact_cost 2-way memo + batched swaps byte-identical)
@@ -147,7 +147,26 @@ byte-identical, same-binary paired encode CPU
 footage 0.992x single-thread / 0.977x default
 threads (texture 0.992x within its A/A drift,
 disclosed); no new bench table times measured.
-v0.92: encoder-only audio level 20 (fourth extra LPC
+v0.93: speed recovery only, bitstream unchanged,
+byte-identical to v0.92; audio level-20 encode 0.912x
+v0.92 paired same-binary toggle (level 19 0.941x,
+level 18 0.943x, A/A 1.001; pitch pc11 interval
+parking + 4-way fused plain costing gated level >= 18,
+per-signal level 20 music 0.882, electronic 0.889,
+speech stereo 0.902, speech 16-bit 0.910, live-room
+0.924, ambient 0.925, piano 24-bit 0.975, rock 1.015
+disclosed; suite level 20 5,640,656 bytes unchanged,
+decode untouched); video exact_cost batched-swap step
+check halved (two marginals per step via the
+loss[f] == gain[f-1] identity, plus pre-scan
+necessary-condition gates), byte-identical, footage
+encode 0.987-0.993 single-thread / 0.960 default
+threads same-binary toggle (pan 0.988, ball 0.981,
+texture 1.027 single-thread disclosed; cross-binary
+layout effects flip pan/ball/texture, so only
+~0.7-1.2% footage encode CPU is claimed and texture
+may regress slightly); no new bench table times
+measured. v0.92: encoder-only audio level 20 (fourth extra LPC
 candidate, pool 3 -> 4, doubled trial-cache caps at
 level 20 only, container stays v45, payload unchanged,
 levels 0-19 byte-identical to v0.91), suite level 20

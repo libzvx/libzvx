@@ -1,4 +1,16 @@
-/* zvx.c - libzvx implementation (v0.92: encoder-only
+/* zvx.c - libzvx implementation (v0.93: speed recovery,
+ * bitstream unchanged, byte-identical to v0.92 -- audio
+ * level-20 encode 0.912x v0.92 paired same-binary
+ * toggle (level 19 0.941x, level 18 0.943x, A/A 1.001,
+ * rock 1.015 disclosed; pitch pc11 interval parking +
+ * 4-way fused plain costing gated level >= 18, sizes
+ * unchanged, decode untouched); video exact_cost
+ * batched-swap step check halved (two marginals per
+ * step via loss[f] == gain[f-1] plus pre-scan gates),
+ * byte-identical, footage encode 0.987-0.993
+ * single-thread / 0.960 default threads same-binary,
+ * texture 1.027 disclosed; containers v45/v32/v3.
+ * v0.92: encoder-only
  * audio level 20, no format change -- fourth extra LPC
  * candidate (pool 3 -> 4) at the 1.01 gate, doubled
  * trial-cache caps at level 20 only; suite level 20

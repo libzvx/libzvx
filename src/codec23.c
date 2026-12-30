@@ -6632,7 +6632,8 @@ static _Thread_local int v091_pf_on = -1;
  * 2-way magnitude memo / batched small-row swaps. */
 static _Thread_local int v092_memo2_on = -1;
 static _Thread_local int v092_batch_on = -1;
-
+/* v0.93: batched-swap step check uses two marginals
+ * per step (see exact_cost_counts). */
 /* Scheme-costing abort state (v0.37 encode speed): a
  * scheme whose exact cost provably cannot win, and
  * cannot be selected for the quant pass, stops costing
@@ -8055,7 +8056,9 @@ static uint64_t exact_cost_counts_scalar(const uint32_t *counts, int nctx,
                     break;
                 if (v092_batch_on && !use_blk &&
                     iter + 1 < 96) {
-                    /* v0.92 batched swaps (small rows):
+                    /* v0.92 batched swaps (small rows;
+                     * v0.93: two-marginal step check and
+                     * pre-scan gates below, same proof):
                      * apply k swaps of the same pair at
                      * once when every intermediate step
                      * provably re-chooses this pair: at
@@ -8087,6 +8090,21 @@ static uint64_t exact_cost_counts_scalar(const uint32_t *counts, int nctx,
                         kmax = f_bi0 - 1;
                     if (kmax > psize - f_bj0)
                         kmax = psize - f_bj0;
+                    /* v0.93: cheap necessary conditions
+                     * for k >= 2, checked before the
+                     * other-marginals scan: kmax >= 2 and
+                     * the t = 0 cross conditions (the
+                     * pair marginals are best_gain /
+                     * best_loss, the cross marginals are
+                     * gain[bi_pos] / loss[bj_pos]). If
+                     * any fails, k <= 1 and the batch
+                     * cannot apply, exactly as the full
+                     * check would find. */
+                    int v093_try =
+                        kmax >= 2 &&
+                        best_gain > gain[bi_pos] &&
+                        best_loss < loss[bj_pos];
+                    if (v093_try)
                     for (j = 0; j < npresent; j++) {
                         if (j == bj_pos || j == bi_pos)
                             continue;
@@ -8095,40 +8113,61 @@ static uint64_t exact_cost_counts_scalar(const uint32_t *counts, int nctx,
                         if (loss[j] < l_oth)
                             l_oth = loss[j];
                     }
-                    for (t = 0; t < kmax; t++) {
-                        int fj = f_bj0 + t;
-                        int fi = f_bi0 - t;
-                        int64_t g_bj =
-                            cc_bj *
-                                cost_dbits[quant_shift][fj] -
-                            (int64_t)COST_SCALE *
-                                (bj == last_s ? 0 : eg_d[fj]);
-                        int64_t l_bi =
-                            cc_bi * cost_dbits[quant_shift]
-                                              [fi - 1] +
-                            (int64_t)COST_SCALE *
-                                (bi2 == last_s
-                                     ? 0
-                                     : -eg_d[fi - 1]);
-                        int64_t g_bi =
-                            cc_bi *
-                                cost_dbits[quant_shift][fi] -
-                            (int64_t)COST_SCALE *
-                                (bi2 == last_s ? 0 : eg_d[fi]);
-                        int64_t l_bj =
-                            fj <= 1
-                                ? INT64_MAX / 4
-                                : cc_bj * cost_dbits[quant_shift]
-                                                    [fj - 1] +
-                                      (int64_t)COST_SCALE *
-                                          (bj == last_s
-                                               ? 0
-                                               : -eg_d[fj - 1]);
-                        if (!(g_bj > g_oth && g_bj > g_bi &&
-                              l_bi < l_oth && l_bi < l_bj &&
-                              g_bj > l_bi))
-                            break;
-                        k = t + 1;
+                    if (v093_try) {
+                        /* v0.93: two marginals per step
+                         * instead of four. loss[f] is
+                         * gain[f - 1] as a function
+                         * (cc*dbits[f-1] - COST_SCALE*
+                         * eg_d[f-1], last-symbol term
+                         * included), so at step t >= 1
+                         * the cross marginals are the
+                         * previous step's pair:
+                         * g_bi(t) = l_bi(t - 1) and
+                         * l_bj(t) = g_bj(t - 1) (fj >= 2
+                         * and fi <= psize - 1 there, so
+                         * neither special value applies);
+                         * at t = 0 they are gain[bi_pos]
+                         * and loss[bj_pos], and the pair
+                         * marginals are best_gain /
+                         * best_loss. Every compared value
+                         * is identical to the direct
+                         * four-marginal evaluation, so k
+                         * and all choices are unchanged. */
+                        int64_t g_bj = best_gain;
+                        int64_t l_bi = best_loss;
+                        int64_t g_bi = gain[bi_pos];
+                        int64_t l_bj = loss[bj_pos];
+                        for (t = 0; t < kmax; t++) {
+                            if (!(g_bj > g_oth &&
+                                  g_bj > g_bi &&
+                                  l_bi < l_oth &&
+                                  l_bi < l_bj &&
+                                  g_bj > l_bi))
+                                break;
+                            k = t + 1;
+                            if (t + 1 < kmax) {
+                                int fj = f_bj0 + t + 1;
+                                int fi = f_bi0 - t - 1;
+                                l_bj = g_bj;
+                                g_bi = l_bi;
+                                g_bj =
+                                    cc_bj *
+                                        cost_dbits[quant_shift]
+                                                  [fj] -
+                                    (int64_t)COST_SCALE *
+                                        (bj == last_s
+                                             ? 0
+                                             : eg_d[fj]);
+                                l_bi =
+                                    cc_bi *
+                                        cost_dbits[quant_shift]
+                                                  [fi - 1] -
+                                    (int64_t)COST_SCALE *
+                                        (bi2 == last_s
+                                             ? 0
+                                             : eg_d[fi - 1]);
+                            }
+                        }
                     }
                     if (k >= 2) {
                         qent_opt += (uint64_t)(
@@ -23930,7 +23969,9 @@ static uint64_t __attribute__((aligned(64), hot,
                     break;
                 if (v092_batch_on && !use_blk &&
                     iter + 1 < 96) {
-                    /* v0.92 batched swaps (small rows):
+                    /* v0.92 batched swaps (small rows;
+                     * v0.93: two-marginal step check and
+                     * pre-scan gates below, same proof):
                      * apply k swaps of the same pair at
                      * once when every intermediate step
                      * provably re-chooses this pair: at
@@ -23962,6 +24003,21 @@ static uint64_t __attribute__((aligned(64), hot,
                         kmax = f_bi0 - 1;
                     if (kmax > psize - f_bj0)
                         kmax = psize - f_bj0;
+                    /* v0.93: cheap necessary conditions
+                     * for k >= 2, checked before the
+                     * other-marginals scan: kmax >= 2 and
+                     * the t = 0 cross conditions (the
+                     * pair marginals are best_gain /
+                     * best_loss, the cross marginals are
+                     * gain[bi_pos] / loss[bj_pos]). If
+                     * any fails, k <= 1 and the batch
+                     * cannot apply, exactly as the full
+                     * check would find. */
+                    int v093_try =
+                        kmax >= 2 &&
+                        best_gain > gain[bi_pos] &&
+                        best_loss < loss[bj_pos];
+                    if (v093_try)
                     for (j = 0; j < npresent; j++) {
                         if (j == bj_pos || j == bi_pos)
                             continue;
@@ -23970,40 +24026,61 @@ static uint64_t __attribute__((aligned(64), hot,
                         if (loss[j] < l_oth)
                             l_oth = loss[j];
                     }
-                    for (t = 0; t < kmax; t++) {
-                        int fj = f_bj0 + t;
-                        int fi = f_bi0 - t;
-                        int64_t g_bj =
-                            cc_bj *
-                                cost_dbits[quant_shift][fj] -
-                            (int64_t)COST_SCALE *
-                                (bj == last_s ? 0 : eg_d[fj]);
-                        int64_t l_bi =
-                            cc_bi * cost_dbits[quant_shift]
-                                              [fi - 1] +
-                            (int64_t)COST_SCALE *
-                                (bi2 == last_s
-                                     ? 0
-                                     : -eg_d[fi - 1]);
-                        int64_t g_bi =
-                            cc_bi *
-                                cost_dbits[quant_shift][fi] -
-                            (int64_t)COST_SCALE *
-                                (bi2 == last_s ? 0 : eg_d[fi]);
-                        int64_t l_bj =
-                            fj <= 1
-                                ? INT64_MAX / 4
-                                : cc_bj * cost_dbits[quant_shift]
-                                                    [fj - 1] +
-                                      (int64_t)COST_SCALE *
-                                          (bj == last_s
-                                               ? 0
-                                               : -eg_d[fj - 1]);
-                        if (!(g_bj > g_oth && g_bj > g_bi &&
-                              l_bi < l_oth && l_bi < l_bj &&
-                              g_bj > l_bi))
-                            break;
-                        k = t + 1;
+                    if (v093_try) {
+                        /* v0.93: two marginals per step
+                         * instead of four. loss[f] is
+                         * gain[f - 1] as a function
+                         * (cc*dbits[f-1] - COST_SCALE*
+                         * eg_d[f-1], last-symbol term
+                         * included), so at step t >= 1
+                         * the cross marginals are the
+                         * previous step's pair:
+                         * g_bi(t) = l_bi(t - 1) and
+                         * l_bj(t) = g_bj(t - 1) (fj >= 2
+                         * and fi <= psize - 1 there, so
+                         * neither special value applies);
+                         * at t = 0 they are gain[bi_pos]
+                         * and loss[bj_pos], and the pair
+                         * marginals are best_gain /
+                         * best_loss. Every compared value
+                         * is identical to the direct
+                         * four-marginal evaluation, so k
+                         * and all choices are unchanged. */
+                        int64_t g_bj = best_gain;
+                        int64_t l_bi = best_loss;
+                        int64_t g_bi = gain[bi_pos];
+                        int64_t l_bj = loss[bj_pos];
+                        for (t = 0; t < kmax; t++) {
+                            if (!(g_bj > g_oth &&
+                                  g_bj > g_bi &&
+                                  l_bi < l_oth &&
+                                  l_bi < l_bj &&
+                                  g_bj > l_bi))
+                                break;
+                            k = t + 1;
+                            if (t + 1 < kmax) {
+                                int fj = f_bj0 + t + 1;
+                                int fi = f_bi0 - t - 1;
+                                l_bj = g_bj;
+                                g_bi = l_bi;
+                                g_bj =
+                                    cc_bj *
+                                        cost_dbits[quant_shift]
+                                                  [fj] -
+                                    (int64_t)COST_SCALE *
+                                        (bj == last_s
+                                             ? 0
+                                             : eg_d[fj]);
+                                l_bi =
+                                    cc_bi *
+                                        cost_dbits[quant_shift]
+                                                  [fi - 1] -
+                                    (int64_t)COST_SCALE *
+                                        (bi2 == last_s
+                                             ? 0
+                                             : eg_d[fi - 1]);
+                            }
+                        }
                     }
                     if (k >= 2) {
                         qent_opt += (uint64_t)(

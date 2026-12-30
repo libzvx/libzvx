@@ -4220,6 +4220,321 @@ static int NAME(const int32_t *x, size_t n, int depth,            \
 COST_PAIR_FN(cost_channel_adaptive45, 4, 5)
 COST_PAIR_FN(cost_pair47, 4, 7)
 COST_PAIR_FN(cost_pair56, 5, 6)
+
+/* Four-way fused costing (v0.93, encode speed only):
+ * one residual walk computing the proven intervals of
+ * modes 4, 5, 7 and 6 for the same candidate, exactly
+ * as cost_pair47 + cost_pair56 (or, below level 18,
+ * two single costings) would: each mode keeps its own
+ * adapt_state, accumulator and w_max abort limit, so
+ * every interval -- including a partial-lo interval
+ * when a mode's proven lower bound passes its w_max
+ * at a 32-residual check -- is identical to the
+ * unfused call. Modes 4/5 share the pc cap 7 and
+ * modes 7/6 the cap 11, so two pc/pc2 pairs suffice.
+ * A mode that aborts stops updating its state; the
+ * walk continues for the rest. resid4 semantics
+ * mirror cost_channel_adaptive. Returns mode 4's
+ * result; the other results are in the rc*_out
+ * outputs. */
+#define QUAD_ABORT(LIVE, AE, WMAX, LO, HI, DLO, DHI, RC)          \
+    if (LIVE) {                                                   \
+        uint64_t acc_lo = (AE).acc > (uint64_t)(AE).pending       \
+                              ? (AE).acc - (AE).pending : 0;      \
+        size_t alen_lb;                                           \
+        acc_lo = acc_lo > (4ull << 20)                            \
+                     ? acc_lo - (4ull << 20) : 0;                 \
+        alen_lb = (size_t)((acc_lo + (8ull << 20) - 1) /          \
+                           (8ull << 20));                         \
+        if (len_pos + 1 + warm_bytes + alen_lb > (WMAX)) {        \
+            *(LO) = len_pos + 1 + warm_bytes + alen_lb;           \
+            *(HI) = (size_t)-1 / 4;                               \
+            *(DLO) = 0;                                           \
+            *(DHI) = 4;                                           \
+            LIVE = 0;                                             \
+            RC = 0;                                               \
+        }                                                         \
+    }
+#define QUAD_FIN(LIVE, AE, WMAX, LO, HI, DLO, DHI, RC)            \
+    if (LIVE) {                                                   \
+        uint64_t acc_lo = (AE).acc > (uint64_t)(AE).pending       \
+                              ? (AE).acc - (AE).pending : 0;      \
+        uint64_t acc_hi = (AE).acc + (AE).pending +               \
+                          (4ull << 20);                           \
+        size_t alen_lo, alen_hi;                                  \
+        acc_lo = acc_lo > (4ull << 20)                            \
+                     ? acc_lo - (4ull << 20) : 0;                 \
+        alen_lo = (size_t)((acc_lo + (8ull << 20) - 1) /          \
+                           (8ull << 20));                         \
+        if (alen_lo < 1)                                          \
+            alen_lo = 1;                                         \
+        alen_hi = (size_t)((acc_hi + (8ull << 20) - 1) /          \
+                           (8ull << 20));                         \
+        if (alen_hi < 1)                                          \
+            alen_hi = 1;                                         \
+        *(LO) = len_pos + uvarint_len((uint32_t)alen_lo) +        \
+                warm_bytes + alen_lo;                             \
+        *(HI) = len_pos + uvarint_len((uint32_t)alen_hi) +        \
+                warm_bytes + alen_hi;                             \
+        *(DLO) = 5 - (int)uvarint_len((uint32_t)alen_hi);         \
+        *(DHI) = 5 - (int)uvarint_len((uint32_t)alen_lo);         \
+        if (*(LO) > (WMAX))                                       \
+            RC = 0;                                               \
+    }
+static int cost_quad4576(const int32_t *x, size_t n, int depth,
+                         const adapt_cand *ch, size_t w_max4,
+                         size_t w_max5, size_t w_max7,
+                         size_t w_max6, int64_t *resid4,
+                         int *resid4_done, size_t *lo4,
+                         size_t *hi4, int *dlo4, int *dhi4,
+                         size_t *lo5, size_t *hi5, int *dlo5,
+                         int *dhi5, size_t *lo7, size_t *hi7,
+                         int *dlo7, int *dhi7, size_t *lo6,
+                         size_t *hi6, int *dlo6, int *dhi6,
+                         int *rc5_out, int *rc7_out,
+                         int *rc6_out)
+{
+    size_t i, rn, warm_bytes, len_pos, bs;
+    adapt_state st4, st5, st7, st6;
+    arith_enc ae4, ae5, ae7, ae6;
+    int live4 = 1, live5 = 1, live7 = 1, live6 = 1;
+    int rc4 = 1, rc5 = 1, rc7 = 1, rc6 = 1;
+    int use_resid4, use_avx;
+    int pc_lo = 0, pc2_lo = 0, pc_hi = 0, pc2_hi = 0;
+    int zpat = 15, s1 = 1, s2 = 1, s3 = 1;
+    int64_t rbuf[256];
+    if ((size_t)ch->order > n) {
+        *rc5_out = *rc7_out = *rc6_out = -1;
+        return -1;
+    }
+    if (ch->type == 5) {
+        size_t w = 2 + ((size_t)depth + 7) / 8;
+        *lo4 = *hi4 = *lo5 = *hi5 = *lo7 = *hi7 = *lo6 =
+            *hi6 = w;
+        *dlo4 = *dhi4 = *dlo5 = *dhi5 = *dlo7 = *dhi7 =
+            *dlo6 = *dhi6 = 4;
+        *rc5_out = w > w_max5 ? 0 : 1;
+        *rc7_out = w > w_max7 ? 0 : 1;
+        *rc6_out = w > w_max6 ? 0 : 1;
+        return w > w_max4 ? 0 : 1;
+    }
+    len_pos = 1 + (ch->type == 4 ? 1 + 2 * (size_t)ch->order
+                   : ch->type == 6 ? 2 + 2 * (size_t)ch->order
+                                   : 0);
+    warm_bytes = ((size_t)ch->order * (size_t)depth + 7) / 8;
+#define QUAD_PRE(LIVE, WMAX, LO, HI, DLO, DHI, RC)                \
+    if (len_pos + 1 + warm_bytes + 1 > (WMAX)) {                  \
+        *(LO) = len_pos + warm_bytes + 2;                         \
+        *(HI) = (size_t)-1 / 4;                                   \
+        *(DLO) = 0;                                               \
+        *(DHI) = 4;                                               \
+        LIVE = 0;                                                 \
+        RC = 0;                                                   \
+    }
+    QUAD_PRE(live4, w_max4, lo4, hi4, dlo4, dhi4, rc4)
+    QUAD_PRE(live5, w_max5, lo5, hi5, dlo5, dhi5, rc5)
+    QUAD_PRE(live7, w_max7, lo7, hi7, dlo7, dhi7, rc7)
+    QUAD_PRE(live6, w_max6, lo6, hi6, dlo6, dhi6, rc6)
+#undef QUAD_PRE
+    adapt_init(&st4, 4);
+    adapt_init(&st5, 5);
+    adapt_init(&st7, 7);
+    adapt_init(&st6, 6);
+    ae4.acc = ae5.acc = ae7.acc = ae6.acc = 0;
+    ae4.pending = ae5.pending = ae7.pending = ae6.pending = 0;
+    rn = n - (size_t)ch->order;
+    use_resid4 = resid4 != NULL && *resid4_done;
+    use_avx = !use_resid4 &&
+              adapt_resid_avx_ok(ch->type, ch->order);
+    for (bs = 0; bs < rn && (live4 || live5 || live7 || live6);
+         bs += 256) {
+        size_t be = bs + 256 < rn ? bs + 256 : rn;
+        if (use_avx)
+            adapt_resid_block_avx2(
+                x, (size_t)ch->order + bs, be - bs, ch->coef,
+                ch->order, ch->shift, 1,
+                resid4 != NULL ? resid4 + bs : rbuf, NULL);
+        for (i = bs; i < be; i++) {
+            int64_t r;
+            int pcnext_lo = 0, pcnext_hi = 0;
+            if (use_resid4) {
+                r = resid4[i];
+            } else if (use_avx) {
+                r = resid4 != NULL ? resid4[i] : rbuf[i - bs];
+            } else {
+                size_t idx = (size_t)ch->order + i;
+                r = (int64_t)x[idx] -
+                    predict_r(x, idx, ch->type, ch->coef,
+                              ch->order, ch->shift, 1);
+                if (resid4 != NULL)
+                    resid4[i] = r;
+            }
+            if (r == 0) {
+                if (live4)
+                    cost_bit4(&ae4, &st4,
+                              PAIR_FLAG_CTX(4, pc_lo, pc2_lo),
+                              PAIR_FLAG_PAR(4, pc_lo), 0, 1);
+                if (live5)
+                    cost_bit5(&ae5, &st5,
+                              PAIR_FLAG_CTX(5, pc_lo, pc2_lo),
+                              PAIR_FLAG_PAR(5, pc_lo), 0, 1);
+                if (live7)
+                    cost_bit7(&ae7, &st7,
+                              PAIR_FLAG_CTX(7, pc_hi, pc2_hi),
+                              PAIR_FLAG_PAR(7, pc_hi), 0, 1);
+                if (live6)
+                    cost_bit6(&ae6, &st6,
+                              PAIR_FLAG_CTX(6, pc_hi, pc2_hi),
+                              PAIR_FLAG_PAR(6, pc_hi), 0, 1);
+            } else {
+                uint64_t m = r > 0 ? (uint64_t)r
+                                   : (uint64_t)(-r);
+                int bl = bitlen64(m), j;
+                int cctx4 = PAIR_CLASS_BASE(4, pc_lo, pc2_lo);
+                int cctx5 = PAIR_CLASS_BASE(5, pc_lo, pc2_lo);
+                int cctx7 = PAIR_CLASS_BASE(7, pc_hi, pc2_hi);
+                int cctx6 = PAIR_CLASS_BASE(6, pc_hi, pc2_hi);
+                int lbase4 = PAIR_LOWER_BASE(4, pc_lo);
+                int lbase5 = PAIR_LOWER_BASE(5, pc_lo);
+                int lbase7 = PAIR_LOWER_BASE(7, pc_hi);
+                int lbase6 = PAIR_LOWER_BASE(6, pc_hi);
+                int dist = 0, cpos = 0;
+                pcnext_lo = bl > 7 ? 7 : bl;
+                pcnext_hi = bl > 11 ? 11 : bl;
+                if (live4) {
+                    cost_bit4(&ae4, &st4,
+                              PAIR_FLAG_CTX(4, pc_lo, pc2_lo),
+                              PAIR_FLAG_PAR(4, pc_lo), 0, 0);
+                    cost_bit4(&ae4, &st4,
+                              PAIR_SIGN_CTX(4, pc_lo, pc2_lo),
+                              PAIR_SIGN_PAR(4, pc_lo), 0,
+                              r > 0);
+                }
+                if (live5) {
+                    cost_bit5(&ae5, &st5,
+                              PAIR_FLAG_CTX(5, pc_lo, pc2_lo),
+                              PAIR_FLAG_PAR(5, pc_lo), 0, 0);
+                    cost_bit5(&ae5, &st5,
+                              PAIR_SIGN_CTX(5, pc_lo, pc2_lo),
+                              PAIR_SIGN_PAR(5, pc_lo), 0,
+                              r > 0);
+                }
+                if (live7) {
+                    cost_bit7(&ae7, &st7,
+                              PAIR_FLAG_CTX(7, pc_hi, pc2_hi),
+                              PAIR_FLAG_PAR(7, pc_hi), 0, 0);
+                    cost_bit7(&ae7, &st7,
+                              PAIR_SIGN_CTX(7, pc_hi, pc2_hi),
+                              PAIR_SIGN_PAR(7, pc_hi), 0,
+                              r > 0);
+                }
+                if (live6) {
+                    cost_bit6(&ae6, &st6,
+                              PAIR_FLAG_CTX(6, pc_hi, pc2_hi),
+                              PAIR_FLAG_PAR(6, pc_hi), 0, 0);
+                    cost_bit6(&ae6, &st6,
+                              PAIR_SIGN_CTX(6, pc_hi, pc2_hi),
+                              PAIR_SIGN_PAR(6, pc_hi), 0,
+                              r > 0);
+                }
+                for (j = 0; j < bl - 1; j++) {
+                    if (live4)
+                        cost_bit4(&ae4, &st4, cctx4,
+                                  PAIR_CLASS_PAR(4, cpos), 0,
+                                  1);
+                    if (live5)
+                        cost_bit5(&ae5, &st5, cctx5,
+                                  PAIR_CLASS_PAR(5, cpos), 0,
+                                  1);
+                    if (live7)
+                        cost_bit7(&ae7, &st7, cctx7,
+                                  PAIR_CLASS_PAR(7, cpos), 0,
+                                  1);
+                    if (live6)
+                        cost_bit6(&ae6, &st6, cctx6,
+                                  PAIR_CLASS_PAR(6, cpos), 0,
+                                  1);
+                    if (j < 11) {
+                        cctx4 += 1;
+                        cctx5 += 3;
+                        cctx7 += 1;
+                        cctx6 += 3;
+                        cpos++;
+                    }
+                }
+                if (live4)
+                    cost_bit4(&ae4, &st4, cctx4,
+                              PAIR_CLASS_PAR(4, cpos), 0, 0);
+                if (live5)
+                    cost_bit5(&ae5, &st5, cctx5,
+                              PAIR_CLASS_PAR(5, cpos), 0, 0);
+                if (live7)
+                    cost_bit7(&ae7, &st7, cctx7,
+                              PAIR_CLASS_PAR(7, cpos), 0, 0);
+                if (live6)
+                    cost_bit6(&ae6, &st6, cctx6,
+                              PAIR_CLASS_PAR(6, cpos), 0, 0);
+                for (j = bl - 2; j >= 0; j--) {
+                    int hi = (int)((m >> (j + 1)) & 1u);
+                    int lctx = ((dist * 2 + hi) * 5 +
+                                (j > 4 ? 4 : j));
+                    if (live4)
+                        cost_bit4(&ae4, &st4, lbase4 + lctx,
+                                  PAIR_LOWER_PAR(4, lctx), 1,
+                                  (int)((m >> j) & 1u));
+                    if (live5)
+                        cost_bit5(&ae5, &st5, lbase5 + lctx,
+                                  PAIR_LOWER_PAR(5, lctx), 1,
+                                  (int)((m >> j) & 1u));
+                    if (live7)
+                        cost_bit7(&ae7, &st7, lbase7 + lctx,
+                                  PAIR_LOWER_PAR(7, lctx), 1,
+                                  (int)((m >> j) & 1u));
+                    if (live6)
+                        cost_bit6(&ae6, &st6, lbase6 + lctx,
+                                  PAIR_LOWER_PAR(6, lctx), 1,
+                                  (int)((m >> j) & 1u));
+                    if (dist < 6)
+                        dist++;
+                }
+            }
+            if ((i & 31) == 31) {
+                QUAD_ABORT(live4, ae4, w_max4, lo4, hi4, dlo4,
+                           dhi4, rc4)
+                QUAD_ABORT(live5, ae5, w_max5, lo5, hi5, dlo5,
+                           dhi5, rc5)
+                QUAD_ABORT(live7, ae7, w_max7, lo7, hi7, dlo7,
+                           dhi7, rc7)
+                QUAD_ABORT(live6, ae6, w_max6, lo6, hi6, dlo6,
+                           dhi6, rc6)
+                if (!live4 && !live5 && !live7 && !live6)
+                    break;
+            }
+            pc2_lo = pc_lo;
+            pc_lo = pcnext_lo;
+            pc2_hi = pc_hi;
+            pc_hi = pcnext_hi;
+            zpat = (r == 0 ? 8 : 0) | (zpat >> 1);
+            s3 = s2;
+            s2 = s1;
+            s1 = r < 0 ? 0 : r == 0 ? 1 : 2;
+        }
+    }
+    if (live4 || live5 || live7 || live6) {
+        if (resid4 != NULL)
+            *resid4_done = 1;
+    }
+    QUAD_FIN(live4, ae4, w_max4, lo4, hi4, dlo4, dhi4, rc4)
+    QUAD_FIN(live5, ae5, w_max5, lo5, hi5, dlo5, dhi5, rc5)
+    QUAD_FIN(live7, ae7, w_max7, lo7, hi7, dlo7, dhi7, rc7)
+    QUAD_FIN(live6, ae6, w_max6, lo6, hi6, dlo6, dhi6, rc6)
+    *rc5_out = rc5;
+    *rc7_out = rc7;
+    *rc6_out = rc6;
+    return rc4;
+}
+#undef QUAD_ABORT
+#undef QUAD_FIN
 #undef COST_PAIR_FN
 #undef PAIR_FLAG_CTX
 #undef PAIR_FLAG_PAR
@@ -5987,6 +6302,9 @@ typedef struct {
     size_t lb; /* kind 0: proven bound, as *lb_out before */
     size_t lo, hi; /* kind 1/2: proven length interval */
     int dlo, dhi;  /* write-through delta range */
+    size_t lo7, hi7; /* v0.93: pc11 (ctx 7) interval
+                        costed alongside ctx 4, 0 if none */
+    int dlo7, dhi7;
     size_t w;      /* kind 2: exact length */
     int delta;     /* kind 2: exact delta */
     uint8_t *bytes; /* kind 2: owned exact substream */
@@ -6096,6 +6414,7 @@ static int pitch_trial_cost(const int32_t *x, size_t n,
                             size_t known_lo, size_t known_hi,
                             int known_dlo, int known_dhi,
                             int fast, int ctx_mode,
+                            int cost_pc11,
                             pitch_trial_state *st)
 {
     size_t rn, nseg, s, i, prefix;
@@ -6540,6 +6859,12 @@ have_e:
         st->hi = (size_t)-1 / 4;
         st->dlo = 0;
         st->dhi = 4;
+        if (cost_pc11) {
+            st->lo7 = st->lo;
+            st->hi7 = st->hi;
+            st->dlo7 = 0;
+            st->dhi7 = 4;
+        }
         st->lb = prefix + 2 > w_max ? prefix + 2 : w_max;
         if (prep == NULL) {
             free(e);
@@ -6616,6 +6941,36 @@ have_e:
         dlo = known_dlo;
         dhi = known_dhi;
         rc = 1;
+    } else if (cost_pc11 && ctx_mode == 4) {
+        /* Cost the pc11 counterpart in the same walk
+         * (v0.93): pair47 intervals are the single
+         * costings' intervals with prefix 0, so adding
+         * prefix back reproduces the ctx 4 interval
+         * exactly and gives the ctx 7 interval the
+         * pass-20 trial of this stream/candidate/lag
+         * source would prove; the caller parks it in
+         * the pitch cache under the pass-20 mode, so
+         * pass 20 enters interval-first selection and
+         * defers the gain search instead of redoing
+         * it. The ctx 7 state aborts at w_max - 2
+         * (pass-20 header is 2 bytes longer and its
+         * bound never exceeds this one), as in the
+         * plain v0.89 fusion. */
+        size_t lo7 = 0, hi7 = 0;
+        int dlo7 = 0, dhi7 = 0, rcb;
+        rc = cost_pair47(x, n, depth, cand,
+                         w_max - prefix,
+                         w_max - prefix - 2, f, &done_flag,
+                         &lo, &hi, &dlo, &dhi, &lo7, &hi7,
+                         &dlo7, &dhi7, &rcb);
+        lo += prefix;
+        hi += prefix;
+        if (rcb >= 0 && lo7 != 0) {
+            st->lo7 = lo7 + prefix;
+            st->hi7 = hi7 + prefix;
+            st->dlo7 = dlo7;
+            st->dhi7 = dhi7;
+        }
     } else
         rc = cost_channel_adaptive(x, n, depth, cand,
                                    ctx_mode,
@@ -6747,7 +7102,7 @@ static size_t pitch_trial_channel(const int32_t *x, size_t n,
                                 taps3, prep, seg_len,
                                 lag_max, variant_byte, 0,
                                 0, 0, 0, 0, fast, ctx_mode,
-                                &st);
+                                0, &st);
     size_t w = 0;
     *lb_out = st.lb;
     *lo_out = st.lo;
@@ -7923,27 +8278,33 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
      * sentinel, wa_delta[4..7] the proxy gain against
      * the mode 17 gain. */
     int wa_seg[4][24];
-    /* Pre-costed mode 5 intervals for the segmented
-     * couplings (v0.87): the mode 4 trial of a coupling
-     * >= 12 side channel costs mode 5 in the same
-     * residual walk (cost_channel_adaptive45) and parks
-     * the proven interval here; the mode 5 trial of the
-     * same coupling then enters interval-first selection
-     * with it instead of walking the residuals again.
-     * A dedicated store because the adaptive cache
+    /* Pre-costed mode 5 intervals (v0.87 for the
+     * segmented couplings' side channel; v0.93 for
+     * every plain mode 4 trial whose mode 5 trial
+     * follows): the mode 4 trial of a candidate costs
+     * mode 5 in the same residual walk
+     * (cost_channel_adaptive45, or cost_quad4576 at
+     * level 18+) and parks the proven interval here;
+     * the mode 5 trial of the same stream/candidate
+     * then enters interval-first selection with it
+     * instead of walking the residuals again. A
+     * dedicated store because the adaptive cache
      * (ADAPT_CACHE_MAX entries) is already full by the
-     * weighted couplings. Keyed by coupling and the full
-     * candidate; values are proven intervals for that
-     * stream/candidate/mode, so selection is exactly the
-     * re-costed one (as with an adaptive-cache interval
-     * hit). */
+     * weighted couplings. Keyed by stream (data_id, -1
+     * for mono) and the full candidate; values are
+     * proven intervals for that stream/candidate/mode,
+     * so selection is exactly the re-costed one (as
+     * with an adaptive-cache interval hit).
+     * ZVX_V093_QUAD=0 disables the v0.93 fusion
+     * (same-binary A/B control; segmented parking
+     * then applies, keyed by stream in this store). */
     struct {
-        int coupling;
+        int data_id;
         adapt_cand cand;
         size_t lo, hi;
         int dlo, dhi;
-    } seg5_iv[48];
-    int nseg5_iv = 0;
+    } mode5_iv[192];
+    int nmode5_iv = 0;
     /* Parked pc11 intervals for level 18 (v0.89): the
      * pass-0 mode 4/5 plain costing of a candidate also
      * costs its pc11 counterpart (mode 7/6) in the same
@@ -7953,7 +8314,7 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
      * mode) and the full candidate; the pass-20 trial
      * then enters interval-first selection with it
      * instead of walking the residuals again. A
-     * dedicated store for the same reason as seg5_iv.
+     * dedicated store for the same reason as mode5_iv.
      * The pc11 walk aborts at w_max_bound - 2, an upper
      * bound on the pass-20 per-channel win bound (the
      * pass-20 bound never exceeds the current bound --
@@ -7978,6 +8339,12 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
     const char *v089_fuse_env = getenv("ZVX_V089_FUSE");
     int v089_fuse = !(v089_fuse_env != NULL &&
                       v089_fuse_env[0] == '0');
+    const char *v093_quad_env = getenv("ZVX_V093_QUAD");
+    int v093_quad = !(v093_quad_env != NULL &&
+                      v093_quad_env[0] == '0');
+    const char *v093_pp_env = getenv("ZVX_V093_PITCHPARK");
+    int v093_pitchpark = !(v093_pp_env != NULL &&
+                           v093_pp_env[0] == '0');
     /* Retained mode-15 side streams (forms 0/1), for the
      * exact coupling 6/7 skip below; NULL/!valid disables
      * it (allocation failure keeps the v0.78 path). */
@@ -8090,8 +8457,10 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
      * with >2 channels data_id is -1 for every channel and
      * keys would collide across channels, so fuse only
      * mono/stereo (review fix; output stays byte-identical). */
-    if (ch_count > 2)
+    if (ch_count > 2) {
         v089_fuse = 0;
+        v093_quad = 0;
+    }
     frame_bytes = (size_t)ch_count * (size_t)bps;
     if (pcm_len == 0 || pcm_len % frame_bytes != 0)
         return 0;
@@ -10045,41 +10414,113 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                 }
                             }
                         }
-                        if (!pass20 && coupling >= 12 &&
-                            c == 1 && trial_mode == 5) {
+                        if (!pass20 && v093_quad &&
+                            trial_mode == 5 &&
+                            (allow_level >= 18 ||
+                             (coupling >= 12 && c == 1))) {
                             /* Interval pre-costed during
-                             * this coupling's mode 4
-                             * trial (v0.87, see seg5_iv):
-                             * enter interval-first
-                             * selection exactly as an
-                             * adaptive-cache interval hit
-                             * above. */
+                             * the mode 4 trial (v0.93,
+                             * see mode5_iv): enter
+                             * interval-first selection
+                             * exactly as an adaptive-cache
+                             * interval hit above, and
+                             * store the interval in the
+                             * adaptive cache as the
+                             * costing path would. */
                             int ei5;
-                            rc = -2;
-                            for (ei5 = 0; ei5 < nseg5_iv;
+                            for (ei5 = 0; ei5 < nmode5_iv;
                                  ei5++) {
-                                if (seg5_iv[ei5].coupling ==
-                                        coupling &&
-                                    seg5_iv[ei5].cand.type ==
+                                if (mode5_iv[ei5].data_id ==
+                                        data_id &&
+                                    mode5_iv[ei5].cand.type ==
                                         cand[ci]->type &&
-                                    seg5_iv[ei5].cand.order ==
+                                    mode5_iv[ei5].cand.order ==
                                         cand[ci]->order &&
-                                    seg5_iv[ei5].cand.shift ==
+                                    mode5_iv[ei5].cand.shift ==
                                         cand[ci]->shift &&
-                                    memcmp(seg5_iv[ei5]
+                                    memcmp(mode5_iv[ei5]
                                                .cand.coef,
                                            cand[ci]->coef,
                                            sizeof(cand[ci]
                                                       ->coef)) ==
                                         0) {
                                     clo[ci] =
-                                        seg5_iv[ei5].lo;
+                                        mode5_iv[ei5].lo;
                                     chi[ci] =
-                                        seg5_iv[ei5].hi;
+                                        mode5_iv[ei5].hi;
                                     cdelta_lo[ci] =
-                                        seg5_iv[ei5].dlo;
+                                        mode5_iv[ei5].dlo;
                                     cdelta_hi[ci] =
-                                        seg5_iv[ei5].dhi;
+                                        mode5_iv[ei5].dhi;
+                                    clo_known[ci] = 1;
+                                    cstate[ci] =
+                                        clo[ci] <=
+                                                    w_max_bound &&
+                                                (gbest_ci < 0 ||
+                                                 clo[ci] <
+                                                     gbest_hi)
+                                            ? 1
+                                            : 0;
+                                    if (allow_level >= 18 &&
+                                        acache != NULL &&
+                                        data_id >= 0) {
+                                        adapt_cache_entry *ce =
+                                            adapt_cache_entry_for(
+                                                acache, &nacache,
+                                                data_id,
+                                                acache_mode,
+                                                cand[ci]);
+                                        if (ce != NULL &&
+                                            ce->clo == 0 &&
+                                            ce->w == 0) {
+                                            ce->clo = clo[ci];
+                                            ce->chi = chi[ci];
+                                            ce->cdelta_lo =
+                                                cdelta_lo[ci];
+                                            ce->cdelta_hi =
+                                                cdelta_hi[ci];
+                                        }
+                                    }
+                                    goto have_interval;
+                                }
+                            }
+                        }
+                        if (!pass20 && !v093_quad &&
+                            coupling >= 12 &&
+                            c == 1 && trial_mode == 5) {
+                            /* Interval pre-costed during
+                             * this coupling's mode 4
+                             * trial (v0.87, see mode5_iv):
+                             * enter interval-first
+                             * selection exactly as an
+                             * adaptive-cache interval hit
+                             * above. */
+                            int ei5;
+                            rc = -2;
+                            for (ei5 = 0; ei5 < nmode5_iv;
+                                 ei5++) {
+                                if (mode5_iv[ei5].data_id ==
+                                        data_id &&
+                                    mode5_iv[ei5].cand.type ==
+                                        cand[ci]->type &&
+                                    mode5_iv[ei5].cand.order ==
+                                        cand[ci]->order &&
+                                    mode5_iv[ei5].cand.shift ==
+                                        cand[ci]->shift &&
+                                    memcmp(mode5_iv[ei5]
+                                               .cand.coef,
+                                           cand[ci]->coef,
+                                           sizeof(cand[ci]
+                                                      ->coef)) ==
+                                        0) {
+                                    clo[ci] =
+                                        mode5_iv[ei5].lo;
+                                    chi[ci] =
+                                        mode5_iv[ei5].hi;
+                                    cdelta_lo[ci] =
+                                        mode5_iv[ei5].dlo;
+                                    cdelta_hi[ci] =
+                                        mode5_iv[ei5].dhi;
                                     clo_known[ci] = 1;
                                     cstate[ci] =
                                         clo[ci] <=
@@ -10093,14 +10534,237 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                 }
                             }
                         }
-                        if (!pass20 && coupling >= 12 &&
+                        if (!pass20 && v093_quad &&
+                            trial_mode == 4 &&
+                            cresid[ci] == NULL &&
+                            allow_level >= 18 &&
+                            w_max_bound * 2 >= n) {
+                            /* Cost mode 5 (and, at level
+                             * 18+, the pc11 modes 7/6) in
+                             * the same walk and park their
+                             * proven intervals (v0.93, see
+                             * mode5_iv / pc11_iv). The mode
+                             * 5 candidate pool of this
+                             * coupling is this same pool
+                             * (same std/extras conditions
+                             * for modes 4 and 5), and
+                             * interval-first selection is
+                             * exact for any proven interval
+                             * whatever limit the later
+                             * trial runs at, so parking is
+                             * exact. Gated on a loose win
+                             * bound (w_max_bound >= n/2):
+                             * with a tight bound the later
+                             * trials abort or skip cheaply
+                             * and the extra states do not
+                             * pay (rock16 measured +4-7%
+                             * ungated); the gate is exact
+                             * either way. Below level 18
+                             * the pair45 form measured
+                             * slower than the separate
+                             * walks (level 5 1.040x, level
+                             * 14 1.012x suite totals), so
+                             * fusion is level 18+ only.
+                             * The pc11 states abort
+                             * at w_max_bound - 2, as in the
+                             * v0.89 pair fusion. */
+                            size_t lo5, hi5;
+                            int dlo5, dhi5, rc5;
+                            if (allow_level >= 18 &&
+                                v089_fuse) {
+                                size_t lo7, hi7, lo6, hi6;
+                                int dlo7, dhi7, dlo6, dhi6;
+                                int rc7, rc6, ei11;
+                                size_t w_max_b =
+                                    w_max_bound > 2
+                                        ? w_max_bound - 2
+                                        : 0;
+                                rc = cost_quad4576(
+                                    cx_in, n, cdepth,
+                                    cand[ci], limit, limit,
+                                    w_max_b, w_max_b,
+                                    cresid4[ci], cr4done[ci],
+                                    &clo[ci], &chi[ci],
+                                    &cdelta_lo[ci],
+                                    &cdelta_hi[ci], &lo5, &hi5,
+                                    &dlo5, &dhi5, &lo7, &hi7,
+                                    &dlo7, &dhi7, &lo6, &hi6,
+                                    &dlo6, &dhi6, &rc5, &rc7,
+                                    &rc6);
+                                if (rc7 >= 0 && lo7 != 0) {
+                                    int slot = -1;
+                                    for (ei11 = 0;
+                                         ei11 < npc11_iv;
+                                         ei11++)
+                                        if (pc11_iv[ei11]
+                                                    .data_id ==
+                                                data_id &&
+                                            pc11_iv[ei11].mode ==
+                                                24 &&
+                                            pc11_iv[ei11]
+                                                    .cand.type ==
+                                                cand[ci]->type &&
+                                            pc11_iv[ei11]
+                                                    .cand.order ==
+                                                cand[ci]->order &&
+                                            pc11_iv[ei11]
+                                                    .cand.shift ==
+                                                cand[ci]->shift &&
+                                            memcmp(pc11_iv[ei11]
+                                                       .cand.coef,
+                                                   cand[ci]->coef,
+                                                   sizeof(cand[ci]
+                                                              ->coef)) ==
+                                                0) {
+                                            slot = ei11;
+                                            break;
+                                        }
+                                    if (slot < 0 &&
+                                        npc11_iv < 512) {
+                                        slot = npc11_iv++;
+                                        pc11_iv[slot].lo = 0;
+                                        pc11_iv[slot].hi =
+                                            (size_t)-1 / 4;
+                                    }
+                                    if (slot >= 0 &&
+                                        (pc11_iv[slot].lo == 0 ||
+                                         hi7 <
+                                             pc11_iv[slot].hi ||
+                                         (hi7 ==
+                                              pc11_iv[slot].hi &&
+                                          lo7 >
+                                              pc11_iv[slot]
+                                                  .lo))) {
+                                        pc11_iv[slot].data_id =
+                                            data_id;
+                                        pc11_iv[slot].mode = 24;
+                                        pc11_iv[slot].variant = 0;
+                                        pc11_iv[slot].cand =
+                                            *cand[ci];
+                                        pc11_iv[slot].lo = lo7;
+                                        pc11_iv[slot].hi = hi7;
+                                        pc11_iv[slot].dlo = dlo7;
+                                        pc11_iv[slot].dhi = dhi7;
+                                    }
+                                }
+                                if (rc6 >= 0 && lo6 != 0) {
+                                    int slot = -1;
+                                    for (ei11 = 0;
+                                         ei11 < npc11_iv;
+                                         ei11++)
+                                        if (pc11_iv[ei11]
+                                                    .data_id ==
+                                                data_id &&
+                                            pc11_iv[ei11].mode ==
+                                                25 &&
+                                            pc11_iv[ei11]
+                                                    .cand.type ==
+                                                cand[ci]->type &&
+                                            pc11_iv[ei11]
+                                                    .cand.order ==
+                                                cand[ci]->order &&
+                                            pc11_iv[ei11]
+                                                    .cand.shift ==
+                                                cand[ci]->shift &&
+                                            memcmp(pc11_iv[ei11]
+                                                       .cand.coef,
+                                                   cand[ci]->coef,
+                                                   sizeof(cand[ci]
+                                                              ->coef)) ==
+                                                0) {
+                                            slot = ei11;
+                                            break;
+                                        }
+                                    if (slot < 0 &&
+                                        npc11_iv < 512) {
+                                        slot = npc11_iv++;
+                                        pc11_iv[slot].lo = 0;
+                                        pc11_iv[slot].hi =
+                                            (size_t)-1 / 4;
+                                    }
+                                    if (slot >= 0 &&
+                                        (pc11_iv[slot].lo == 0 ||
+                                         hi6 <
+                                             pc11_iv[slot].hi ||
+                                         (hi6 ==
+                                              pc11_iv[slot].hi &&
+                                          lo6 >
+                                              pc11_iv[slot]
+                                                  .lo))) {
+                                        pc11_iv[slot].data_id =
+                                            data_id;
+                                        pc11_iv[slot].mode = 25;
+                                        pc11_iv[slot].variant = 0;
+                                        pc11_iv[slot].cand =
+                                            *cand[ci];
+                                        pc11_iv[slot].lo = lo6;
+                                        pc11_iv[slot].hi = hi6;
+                                        pc11_iv[slot].dlo = dlo6;
+                                        pc11_iv[slot].dhi = dhi6;
+                                    }
+                                }
+                            } else {
+                                rc = cost_channel_adaptive45(
+                                    cx_in, n, cdepth,
+                                    cand[ci], limit, limit,
+                                    cresid4[ci], cr4done[ci],
+                                    &clo[ci], &chi[ci],
+                                    &cdelta_lo[ci],
+                                    &cdelta_hi[ci], &lo5, &hi5,
+                                    &dlo5, &dhi5, &rc5);
+                            }
+                            if (rc5 >= 0 && lo5 != 0) {
+                                int slot = -1, ei5;
+                                for (ei5 = 0; ei5 < nmode5_iv;
+                                     ei5++)
+                                    if (mode5_iv[ei5].data_id ==
+                                            data_id &&
+                                        mode5_iv[ei5].cand.type ==
+                                            cand[ci]->type &&
+                                        mode5_iv[ei5].cand.order ==
+                                            cand[ci]->order &&
+                                        mode5_iv[ei5].cand.shift ==
+                                            cand[ci]->shift &&
+                                        memcmp(mode5_iv[ei5]
+                                                   .cand.coef,
+                                               cand[ci]->coef,
+                                               sizeof(cand[ci]
+                                                          ->coef)) ==
+                                            0) {
+                                        slot = ei5;
+                                        break;
+                                    }
+                                if (slot < 0 &&
+                                    nmode5_iv < 192) {
+                                    slot = nmode5_iv++;
+                                    mode5_iv[slot].lo = 0;
+                                    mode5_iv[slot].hi =
+                                        (size_t)-1 / 4;
+                                }
+                                if (slot >= 0 &&
+                                    (mode5_iv[slot].lo == 0 ||
+                                     hi5 < mode5_iv[slot].hi ||
+                                     (hi5 == mode5_iv[slot].hi &&
+                                      lo5 > mode5_iv[slot].lo))) {
+                                    mode5_iv[slot].data_id =
+                                        data_id;
+                                    mode5_iv[slot].cand =
+                                        *cand[ci];
+                                    mode5_iv[slot].lo = lo5;
+                                    mode5_iv[slot].hi = hi5;
+                                    mode5_iv[slot].dlo = dlo5;
+                                    mode5_iv[slot].dhi = dhi5;
+                                }
+                            }
+                        } else if (!pass20 &&
+                            coupling >= 12 &&
                             c == 1 && trial_mode == 4 &&
                             cresid[ci] == NULL) {
                             /* Cost mode 5 in the same
                              * walk and park its proven
                              * interval for this
                              * coupling's mode 5 trial
-                             * (v0.87, see seg5_iv). The
+                             * (v0.87, see mode5_iv). The
                              * mode 5 candidate pool of
                              * this coupling is this same
                              * pool (same std/extras
@@ -10124,18 +10788,18 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                 &cdelta_hi[ci], &lo5, &hi5,
                                 &dlo5, &dhi5, &rc5);
                             if (rc5 >= 0 && lo5 != 0 &&
-                                nseg5_iv < 48) {
-                                seg5_iv[nseg5_iv].coupling =
-                                    coupling;
-                                seg5_iv[nseg5_iv].cand =
+                                nmode5_iv < 192) {
+                                mode5_iv[nmode5_iv].data_id =
+                                    data_id;
+                                mode5_iv[nmode5_iv].cand =
                                     *cand[ci];
-                                seg5_iv[nseg5_iv].lo = lo5;
-                                seg5_iv[nseg5_iv].hi = hi5;
-                                seg5_iv[nseg5_iv].dlo =
+                                mode5_iv[nmode5_iv].lo = lo5;
+                                mode5_iv[nmode5_iv].hi = hi5;
+                                mode5_iv[nmode5_iv].dlo =
                                     dlo5;
-                                seg5_iv[nseg5_iv].dhi =
+                                mode5_iv[nmode5_iv].dhi =
                                     dhi5;
-                                nseg5_iv++;
+                                nmode5_iv++;
                             }
                         } else if (!pass20 && v089_fuse &&
                                    allow_level >= 18 &&
@@ -11675,7 +12339,13 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                     trial_mode >= 16 &&
                                         ncand >= 6,
                                     0, 0, 0, 0, coupling >= 12,
-                                    pass20 ? 7 : 4, &pst[ei]);
+                                    pass20 ? 7 : 4,
+                                    !pass20 &&
+                                        allow_level >= 18 &&
+                                        v093_quad &&
+                                        v093_pitchpark &&
+                                        w_max_bound * 2 >= n,
+                                    &pst[ei]);
                                 if (*lags_done_ptr &&
                                     (variant16 >= 0
                                          ? lag_src16
@@ -11761,6 +12431,63 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                     phi[ei] = pst[ei].hi;
                                     pdlo[ei] = pst[ei].dlo;
                                     pdhi[ei] = pst[ei].dhi;
+                                }
+                                if (!pass20 &&
+                                    allow_level >= 18 &&
+                                    v093_quad &&
+                                    v093_pitchpark &&
+                                    pcache_use &&
+                                    lag_src != NULL &&
+                                    (pst[ei].lo7 != 0 ||
+                                     pst[ei].lb ==
+                                         (size_t)-1)) {
+                                    /* Park the pc11
+                                     * interval (or the
+                                     * never-emits bound,
+                                     * which is ctx-
+                                     * independent) in the
+                                     * pitch cache under the
+                                     * pass-20 mode (v0.93,
+                                     * see pitch_trial_cost):
+                                     * the pass-20 trial of
+                                     * this stream/candidate/
+                                     * variant/lag source
+                                     * then hits the existing
+                                     * interval-hit path and
+                                     * defers the gain search
+                                     * until picked. */
+                                    pitch_cache_entry *pce7 =
+                                        pitch_cache_find(
+                                            pcache, &npcache,
+                                            pitch_id,
+                                            20 + trial_mode,
+                                            variant16, cand[ci],
+                                            lag_src, 1);
+                                    if (pce7 != NULL &&
+                                        pce7->w == 0) {
+                                        if (pst[ei].lb ==
+                                            (size_t)-1)
+                                            pce7->lb =
+                                                (size_t)-1 - 1;
+                                        if (pst[ei].lo7 != 0 &&
+                                            (pce7->clo == 0 ||
+                                             (pce7->chi >=
+                                                  (size_t)-1 /
+                                                      8 &&
+                                              pst[ei].lo7 >
+                                                  pce7->clo) ||
+                                             pst[ei].hi7 <
+                                                 pce7->chi)) {
+                                            pce7->clo =
+                                                pst[ei].lo7;
+                                            pce7->chi =
+                                                pst[ei].hi7;
+                                            pce7->cdlo =
+                                                pst[ei].dlo7;
+                                            pce7->cdhi =
+                                                pst[ei].dhi7;
+                                        }
+                                    }
                                 }
                                 /* Cache stores the
                                  * sequential loop made at
@@ -12060,7 +12787,7 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                             plo[ei], phi[ei],
                                             pdlo[ei], pdhi[ei],
                                             coupling >= 12,
-                                            pass20 ? 7 : 4,
+                                            pass20 ? 7 : 4, 0,
                                             &pst[ei]);
                                     if (dkind == 2) {
                                         w = pst[ei].w;
