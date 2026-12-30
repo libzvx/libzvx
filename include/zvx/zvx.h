@@ -11,7 +11,7 @@ extern "C" {
 #endif
 
 #define ZVX_VERSION_MAJOR 0
-#define ZVX_VERSION_MINOR 91
+#define ZVX_VERSION_MINOR 92
 #define ZVX_VERSION_PATCH 0
 
 /* Magic bytes at the start of every .zvx file: "ZVX1" */
@@ -95,10 +95,50 @@ typedef struct {
 typedef struct zvx_encoder zvx_encoder;
 typedef struct zvx_decoder zvx_decoder;
 
-/* Library version as "0.91.0". */
+/* Library version as "0.92.0". */
 const char *zvx_version_string(void);
 
-/* --- Encoder (v0.90: encoder-only audio level 19, no
+/* --- Encoder (v0.92: encoder-only audio level 20 plus
+ * byte-identical video encode speed, no format change
+ * -- container stays v45 with audio (payload v19
+ * unchanged), v32/v3 video-only, so earlier decoders
+ * read level-20 payloads unchanged and levels 0-19 are
+ * byte-identical to v0.91; video bench sizes unchanged,
+ * footage 24,831,859 bytes, 29.94% of raw, 0.85x FFV1).
+ * Audio: level 20 trials a fourth extra LPC predictor
+ * candidate (pool 3 -> 4) at the unchanged 1.01 proxy
+ * gate, with doubled trial-cache caps at level 20 only
+ * (adaptive 512 -> 1024, pitch 1024 -> 2048). Suite
+ * level 20 is 5,640,656 bytes vs level 19 5,640,825
+ * (-169, -0.0030%): electronic -71, music -69, speech
+ * stereo -15, live-room -14, rest unchanged;
+ * level-20 encode 1.129x level 19 paired disclosed (a
+ * thin trade at the opt-in top level), decode neutral.
+ * Pool 5 / gate 1.03 measured and rejected (same gain
+ * at 1.299x encode; gate-only gained zero). Level
+ * 20's no-regress is empirical, not proven by
+ * construction. Video:
+ * exact_cost 2-way magnitude memo (8192 sets x 2 ways
+ * LRU, same TLS size) plus batched multi-unit swaps
+ * for small rows, byte-identical; footage encode
+ * 0.984x single-thread / 0.959x default threads
+ * same-binary, texture 0.963x single-thread, pan
+ * 1.007x on the earlier build disclosed.
+ * v0.91: speed recovery only, bitstream
+ * unchanged, every output byte-identical to v0.90
+ * (containers stay v45 with audio, v32/v3 video-only;
+ * bench sizes unchanged, footage 24,831,859 bytes,
+ * 29.94% of raw, 0.85x FFV1). Audio: exact trial-result
+ * caches enlarged (adaptive 64 -> 512, pitch 256 ->
+ * 1024, scaled down on huge frames); level-19 encode
+ * 0.860x v0.90 total paired (per-signal 0.806-0.994,
+ * mono neutral disclosed), sizes unchanged, decode
+ * untouched. Video: exact_cost bundle (memo hoist,
+ * fs==1 snap-skip, incremental swap winners, memo
+ * prefetch), byte-identical, footage encode 0.992x
+ * single-thread / 0.977x default threads same-binary
+ * (texture within A/A drift disclosed).
+ * v0.90: encoder-only audio level 19, no
  * format change -- container stays v45 with audio
  * (payload v19 unchanged; modes 18/19/20 already
  * defined), v32/v3 video-only, so earlier decoders

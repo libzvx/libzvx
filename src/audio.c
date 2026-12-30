@@ -5094,8 +5094,22 @@ typedef struct {
  * recomputation, and the n limits at the allocation
  * sites are unchanged).
  * ZVX_V091_BIGCACHE=0 restores the 64/256 caps
- * (same-binary A/B control). */
-#define ADAPT_CACHE_MAX 512
+ * (same-binary A/B control).
+ *
+ * v0.92: level 20 trials a fourth extra candidate in
+ * every coupling/mode, which creates still more
+ * distinct trial results; at the 512/1024 caps the
+ * caches filled before pass 20 and a level-19 winning
+ * substream could be lost to a cache-full miss plus a
+ * pitch lag-source lower-bound skip (music_mix16
+ * frame 25 regressed by 1 byte at pool 4 with the old
+ * caps). Level 20 therefore doubles the caps to
+ * 1024/2048 (scaled down on huge frames as above);
+ * levels 0-19 keep the v0.91 caps exactly, so their
+ * output is byte-identical. The allocation sizes are
+ * the level-20 caps; the cap functions gate by the
+ * encode level recorded at encode start. */
+#define ADAPT_CACHE_MAX 1024
 static int v091_bigcache(void)
 {
     static _Thread_local int cached = -1;
@@ -5106,11 +5120,16 @@ static int v091_bigcache(void)
     return cached;
 }
 static _Thread_local size_t v091_frame_n;
+static _Thread_local int v092_level;
 static int adapt_cache_cap(void)
 {
     if (!v091_bigcache())
         return 64;
-    return v091_frame_n <= 32768 ? ADAPT_CACHE_MAX
+    if (v092_level >= 20)
+        return v091_frame_n <= 32768 ? ADAPT_CACHE_MAX
+               : v091_frame_n <= 131072 ? 384
+                                        : 128;
+    return v091_frame_n <= 32768 ? 512
            : v091_frame_n <= 131072 ? 192
                                     : 64;
 }
@@ -5283,12 +5302,16 @@ typedef struct {
     uint8_t *bytes;
 } pitch_cache_entry;
 
-#define PITCH_CACHE_MAX 1024
+#define PITCH_CACHE_MAX 2048
 static int pitch_cache_cap(void)
 {
     if (!v091_bigcache())
         return 256;
-    return v091_frame_n <= 32768 ? PITCH_CACHE_MAX
+    if (v092_level >= 20)
+        return v091_frame_n <= 32768 ? PITCH_CACHE_MAX
+               : v091_frame_n <= 131072 ? 768
+                                        : 512;
+    return v091_frame_n <= 32768 ? 1024
            : v091_frame_n <= 131072 ? 384
                                     : 256;
 }
@@ -5373,12 +5396,13 @@ static void free_encode_caches(adapt_cache_entry *acache,
  * (less at 44100, where the standard pool is already good).
  * Candidates are generated per distinct channel stream,
  * ranked by a subsampled residual-size proxy, and at most
- * three are trialled, only when their proxy beats the best
+ * three are trialled (four at encode level 20, see
+ * gen_extra_candidates), only when their proxy beats the best
  * standard candidate's proxy by any margin (x1.01 slack for
  * context effects the proxy cannot see). Order > 32 uses
  * substream type 6; the rest are ordinary type 4. This is
  * encoder-side only except for type 6 signalling. */
-#define ADAPT_EXTRA_MAX 3
+#define ADAPT_EXTRA_MAX 4
 typedef struct {
     adapt_cand cand[ADAPT_EXTRA_MAX];
     int n;
@@ -7203,6 +7227,7 @@ static void gen_extra_candidates(const int32_t *x, size_t n,
                                  const adapt_cand *best_std,
                                  const double *hann_win,
                                  const double *hann_r,
+                                 int extra_max,
                                  extra_cands *out)
 {
     static const int orders[] = { 16, 24, 32, 48, 64 };
@@ -7326,13 +7351,35 @@ static void gen_extra_candidates(const int32_t *x, size_t n,
     best_score = cand_proxy(x, n, best_std, depth);
     /* Score the pool with a provable selection bound: a
      * candidate is selected only if its score is at most
-     * 1.01 * best_score and among the three smallest, so
-     * once three exact scores are known any candidate whose
-     * partial proxy already exceeds min(gate, third best)
-     * cannot be selected (three strictly smaller scores
-     * exist, or the gate fails) and its scan aborts. Larger
-     * orders are scored first only to tighten the bound
-     * sooner; scores and selection are unchanged. */
+     * 1.01 * best_score and among the extra_max smallest,
+     * so once extra_max exact scores are known any
+     * candidate whose partial proxy already exceeds
+     * min(gate, extra_max-th best) cannot be selected
+     * (extra_max strictly smaller scores exist, or the
+     * gate fails) and its scan aborts. Larger orders are
+     * scored first only to tighten the bound sooner;
+     * scores and selection are unchanged. Level 20
+     * (extra_max 4) trials one more candidate than
+     * level 19 (extra_max 3) at the same 1.01 gate: the
+     * proxy ranking is imperfect, and the 4th candidate
+     * occasionally wins the finished trial (v0.92 scout:
+     * suite -169 B at pool 4; pool 5 measured the same
+     * 6-frame gain at ~1.30x encode vs ~1.12x for pool
+     * 4, so the 5th candidate is not trialled). The
+     * widened list is a superset of the level-19 list
+     * in the same order (same proxy scores, same gate,
+     * one more slot) and every trial is exact-chosen;
+     * unlike appended-trial levels this does not by
+     * itself prove no frame regresses, because the
+     * extra trials change trial-cache occupancy and
+     * pitch lag-establishment order, which can lose a
+     * level-19 winner (observed: music_mix16 frame 25,
+     * +1 B at the old cache caps). Level 20 therefore
+     * also doubles the trial-cache caps (see
+     * adapt_cache_cap), after which no suite or
+     * differential frame regressed. The payload format
+     * is unchanged, so container v45 and every earlier
+     * decoder are unaffected. */
     {
         int idx[24], a, b, n_exact = 0;
         double top[ADAPT_EXTRA_MAX];
@@ -7351,17 +7398,17 @@ static void gen_extra_candidates(const int32_t *x, size_t n,
             int pi = idx[a];
             double limit = gate;
             double sc;
-            if (n_exact >= ADAPT_EXTRA_MAX &&
-                top[ADAPT_EXTRA_MAX - 1] < limit)
-                limit = top[ADAPT_EXTRA_MAX - 1];
+            if (n_exact >= extra_max &&
+                top[extra_max - 1] < limit)
+                limit = top[extra_max - 1];
             sc = cand_proxy_lim(x, n, &pool[pi], depth, limit);
             score[pi] = sc;
             if (sc <= limit) {
-                /* Insert into the three smallest exact
+                /* Insert into the extra_max smallest exact
                  * scores seen so far. */
-                int pos = n_exact < ADAPT_EXTRA_MAX
+                int pos = n_exact < extra_max
                               ? n_exact++
-                              : ADAPT_EXTRA_MAX - 1;
+                              : extra_max - 1;
                 while (pos > 0 && top[pos - 1] > sc) {
                     top[pos] = top[pos - 1];
                     pos--;
@@ -7370,9 +7417,9 @@ static void gen_extra_candidates(const int32_t *x, size_t n,
             }
         }
     }
-    /* Select up to ADAPT_EXTRA_MAX best by proxy, gated
+    /* Select up to extra_max best by proxy, gated
      * against the best standard candidate. */
-    for (i = 0; i < ADAPT_EXTRA_MAX; i++) {
+    for (i = 0; i < extra_max; i++) {
         int bi = -1;
         for (j = 0; j < npool; j++)
             if (score[j] > 0 && (bi < 0 || score[j] < score[bi]))
@@ -8052,6 +8099,7 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
     if (n > AUDIO_MAX_NSAMPLES)
         return 0;
     v091_frame_n = n; /* v0.91 cache-cap scaling */
+    v092_level = allow_level; /* v0.92 level-20 cache caps */
     /* Partitioning only pays on longer frames. */
     pmax = n < 1024 ? 0 : 3;
     chan = (int32_t *)malloc((size_t)ch_count * n * sizeof(int32_t));
@@ -9517,6 +9565,7 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                     hann_r_cached[data_id0]
                                         ? hann_r_cache[data_id0]
                                         : NULL,
+                                    allow_level >= 20 ? 4 : 3,
                                     &extra_cache[data_id0]);
                             ec = &extra_cache[data_id0];
                         } else if (ch_count == 1) {
@@ -9538,6 +9587,7 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                     depth, extra_std, ws.win,
                                     ws.hann_r_valid ? ws.hann_r
                                                     : NULL,
+                                    allow_level >= 20 ? 4 : 3,
                                     &mono_extra);
                                 mono_extra_key = *extra_std;
                             }
@@ -9549,6 +9599,7 @@ size_t zvx_audio_encode_ex(const uint8_t *pcm, size_t pcm_len,
                                 work + (size_t)c * n, n, depth,
                                 extra_std, ws.win,
                                 NULL,
+                                allow_level >= 20 ? 4 : 3,
                                 &local_extra);
                             ec = &local_extra;
                         }

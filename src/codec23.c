@@ -6627,6 +6627,11 @@ static inline uint32_t div_recip(uint64_t n, uint32_t total,
  * magnitude-memo hash on the same binary. */
 static _Thread_local int v091_ec_on = -1;
 static _Thread_local int v091_pf_on = -1;
+/* v0.92 exact_cost toggles (measurement):
+ * ZVX_V092_MEMO2=0 / ZVX_V092_BATCH=0 disable the
+ * 2-way magnitude memo / batched small-row swaps. */
+static _Thread_local int v092_memo2_on = -1;
+static _Thread_local int v092_batch_on = -1;
 
 /* Scheme-costing abort state (v0.37 encode speed): a
  * scheme whose exact cost provably cannot win, and
@@ -6698,7 +6703,8 @@ typedef struct {
     uint64_t qent, table;
 } v065_mag_memo_entry;
 static _Thread_local v065_mag_memo_entry
-    v065_mag_memo[16384];
+    v065_mag_memo[8192][2];
+static _Thread_local uint8_t v065_mag_mru[8192];
 static _Thread_local int v065_memo_on = -1;
 /* v0.72 encode speed: binary-row memo for exact_cost, the
  * mag memo's sibling. A binary row's chosen split, qent
@@ -6813,6 +6819,10 @@ static uint64_t exact_cost_counts_scalar(const uint32_t *counts, int nctx,
     if (v091_pf_on < 0)
         v091_pf_on = getenv("ZVX_V091_PF") == NULL;
     const int pf_on = v091_pf_on;
+    if (v092_memo2_on < 0)
+        v092_memo2_on = getenv("ZVX_V092_MEMO2") == NULL;
+    if (v092_batch_on < 0)
+        v092_batch_on = getenv("ZVX_V092_BATCH") == NULL;
     const uint8_t *eg_tab = eg_order == 0 ? eg0_tab
                             : eg_order == 1 ? eg1_tab
                             : eg_order == 2 ? eg2_tab
@@ -7144,8 +7154,13 @@ static uint64_t exact_cost_counts_scalar(const uint32_t *counts, int nctx,
                 h ^= h >> 29;
                 h *= 0xbf58476d1ce4e5b9ull;
                 __builtin_prefetch(
-                    &v065_mag_memo[(h >> 32) & 16383u],
+                    &v065_mag_memo[(h >> 32) & 8191u][0],
                     1, 1);
+                if (v092_memo2_on)
+                    __builtin_prefetch(
+                        (const char *)&v065_mag_memo[
+                            (h >> 32) & 8191u][0] + 64,
+                        1, 1);
             } else {
                 uint64_t bh =
                     (((uint64_t)cc2[0] << 32) | cc2[1]) *
@@ -7183,18 +7198,54 @@ static uint64_t exact_cost_counts_scalar(const uint32_t *counts, int nctx,
                 (uint64_t)cc[8] * 0x9fb21c651e98df25ull;
             h ^= h >> 29;
             h *= 0xbf58476d1ce4e5b9ull;
-            v065_slot =
-                &v065_mag_memo[(h >> 32) & 16383u];
-            if (v065_slot->params == params &&
-                memcmp(v065_slot->cnt, cc,
-                       9 * sizeof(uint32_t)) == 0 &&
-                (cc[0] | cc[1] | cc[2] | cc[3] | cc[4] |
-                 cc[5] | cc[6] | cc[7] | cc[8]) != 0) {
-                memcpy(frow, v065_slot->fr,
-                       9 * sizeof(uint16_t));
-                qent_tot += v065_slot->qent;
-                table_tot += v065_slot->table;
-                continue;
+            {
+                unsigned v092_set = (h >> 32) & 8191u;
+                int v092_nonzero =
+                    (cc[0] | cc[1] | cc[2] | cc[3] | cc[4] |
+                     cc[5] | cc[6] | cc[7] | cc[8]) != 0;
+                v065_slot = &v065_mag_memo[v092_set][0];
+                if (v092_nonzero &&
+                    v065_slot->params == params &&
+                    memcmp(v065_slot->cnt, cc,
+                           9 * sizeof(uint32_t)) == 0) {
+                    if (v092_memo2_on)
+                        v065_mag_mru[v092_set] = 0;
+                    memcpy(frow, v065_slot->fr,
+                           9 * sizeof(uint16_t));
+                    qent_tot += v065_slot->qent;
+                    table_tot += v065_slot->table;
+                    continue;
+                }
+                if (v092_memo2_on) {
+                    v065_mag_memo_entry *v092_w1 =
+                        &v065_mag_memo[v092_set][1];
+                    if (v092_nonzero &&
+                        v092_w1->params == params &&
+                        memcmp(v092_w1->cnt, cc,
+                               9 * sizeof(uint32_t)) == 0) {
+                        v065_mag_mru[v092_set] = 1;
+                        memcpy(frow, v092_w1->fr,
+                               9 * sizeof(uint16_t));
+                        qent_tot += v092_w1->qent;
+                        table_tot += v092_w1->table;
+                        continue;
+                    }
+                    /* Victim: an empty way first, else
+                     * the LRU way. params == 0 marks
+                     * empty (mag params are nonzero);
+                     * even if that misjudged a stored
+                     * row it would only change eviction,
+                     * never values. */
+                    int v092_vic =
+                        v065_mag_memo[v092_set][0].params == 0
+                            ? 0
+                        : v092_w1->params == 0 ? 1
+                        : v065_mag_mru[v092_set] ^ 1;
+                    v065_slot =
+                        &v065_mag_memo[v092_set][v092_vic];
+                    v065_mag_mru[v092_set] =
+                        (uint8_t)v092_vic;
+                }
             }
             v065_q0 = qent_tot;
             v065_t0 = table_tot;
@@ -7513,6 +7564,22 @@ static uint64_t exact_cost_counts_scalar(const uint32_t *counts, int nctx,
                          (size_t)eg_bits((uint32_t)s);
             qent_tot += (uint64_t)total * bits[4096];
             table_tot += (uint64_t)table1 * COST_SCALE;
+            if (v092_memo2_on && v065_slot != NULL) {
+                /* v0.92: single-symbol mag rows were
+                 * never stored; store them so repeats
+                 * hit. Values are exactly this row's. */
+                int j9;
+                memcpy(v065_slot->cnt, cc,
+                       9 * sizeof(uint32_t));
+                for (j9 = 0; j9 < 9; j9++)
+                    v065_slot->fr[j9] = 0;
+                v065_slot->fr[s] = 4096;
+                v065_slot->params = v091_mag_params;
+                v065_slot->qent =
+                    (uint64_t)total * bits[4096];
+                v065_slot->table =
+                    (uint64_t)table1 * COST_SCALE;
+            }
             continue;
         }
         /* Normalized row + qent_norm in one present pass
@@ -7986,6 +8053,144 @@ static uint64_t exact_cost_counts_scalar(const uint32_t *counts, int nctx,
                 }
                 if (best_gain - best_loss <= 0)
                     break;
+                if (v092_batch_on && !use_blk &&
+                    iter + 1 < 96) {
+                    /* v0.92 batched swaps (small rows):
+                     * apply k swaps of the same pair at
+                     * once when every intermediate step
+                     * provably re-chooses this pair: at
+                     * step t the pair's gain/loss must
+                     * strictly beat every other
+                     * position's (unchanged) marginal
+                     * and each other's cross marginal
+                     * (gain of the donor, loss of the
+                     * receiver, which also move), with
+                     * gain > loss. Strictness makes the
+                     * winners unique, so no tie rule or
+                     * runner-up path can intervene; the
+                     * state after k batched swaps is
+                     * exactly k single swaps (qent and
+                     * table deltas telescope over the
+                     * k steps). The first step that
+                     * fails any test ends the batch and
+                     * the normal single-swap path below
+                     * handles it. Winners are rescanned
+                     * next iteration (sw_valid cleared),
+                     * exactly the scan's winners. */
+                    int64_t g_oth = INT64_MIN / 4;
+                    int64_t l_oth = INT64_MAX / 4;
+                    int f_bj0 = opt_row[bj];
+                    int f_bi0 = opt_row[bi2];
+                    int64_t cc_bj = cc[bj], cc_bi = cc[bi2];
+                    int kmax = 96 - iter, k = 0, t;
+                    if (kmax > f_bi0 - 1)
+                        kmax = f_bi0 - 1;
+                    if (kmax > psize - f_bj0)
+                        kmax = psize - f_bj0;
+                    for (j = 0; j < npresent; j++) {
+                        if (j == bj_pos || j == bi_pos)
+                            continue;
+                        if (gain[j] > g_oth)
+                            g_oth = gain[j];
+                        if (loss[j] < l_oth)
+                            l_oth = loss[j];
+                    }
+                    for (t = 0; t < kmax; t++) {
+                        int fj = f_bj0 + t;
+                        int fi = f_bi0 - t;
+                        int64_t g_bj =
+                            cc_bj *
+                                cost_dbits[quant_shift][fj] -
+                            (int64_t)COST_SCALE *
+                                (bj == last_s ? 0 : eg_d[fj]);
+                        int64_t l_bi =
+                            cc_bi * cost_dbits[quant_shift]
+                                              [fi - 1] +
+                            (int64_t)COST_SCALE *
+                                (bi2 == last_s
+                                     ? 0
+                                     : -eg_d[fi - 1]);
+                        int64_t g_bi =
+                            cc_bi *
+                                cost_dbits[quant_shift][fi] -
+                            (int64_t)COST_SCALE *
+                                (bi2 == last_s ? 0 : eg_d[fi]);
+                        int64_t l_bj =
+                            fj <= 1
+                                ? INT64_MAX / 4
+                                : cc_bj * cost_dbits[quant_shift]
+                                                    [fj - 1] +
+                                      (int64_t)COST_SCALE *
+                                          (bj == last_s
+                                               ? 0
+                                               : -eg_d[fj - 1]);
+                        if (!(g_bj > g_oth && g_bj > g_bi &&
+                              l_bi < l_oth && l_bi < l_bj &&
+                              g_bj > l_bi))
+                            break;
+                        k = t + 1;
+                    }
+                    if (k >= 2) {
+                        qent_opt += (uint64_t)(
+                            cc_bi *
+                                ((int64_t)bits[(f_bi0 - k)
+                                               << quant_shift] -
+                                 bits[f_bi0 << quant_shift]) +
+                            cc_bj *
+                                ((int64_t)bits[(f_bj0 + k)
+                                               << quant_shift] -
+                                 bits[f_bj0 << quant_shift]));
+                        table_opt = (size_t)(
+                            (int64_t)table_opt +
+                            (bj == last_s
+                                 ? 0
+                                 : eg_tab[f_bj0 + k - 1] -
+                                       eg_tab[f_bj0 - 1]) +
+                            (bi2 == last_s
+                                 ? 0
+                                 : eg_tab[f_bi0 - k - 1] -
+                                       eg_tab[f_bi0 - 1]));
+                        opt_row[bi2] =
+                            (uint16_t)(f_bi0 - k);
+                        opt_row[bj] =
+                            (uint16_t)(f_bj0 + k);
+                        {
+                            int syms2[2] = { bi2, bj };
+                            int pos2[2] = { bi_pos, bj_pos };
+                            int t2;
+                            for (t2 = 0; t2 < 2; t2++) {
+                                int f;
+                                s = syms2[t2];
+                                f = opt_row[s];
+                                gain[pos2[t2]] =
+                                    f >= psize
+                                        ? INT64_MIN / 4
+                                        : (int64_t)cc[s] *
+                                                  cost_dbits
+                                                      [quant_shift]
+                                                      [f] -
+                                              (int64_t)COST_SCALE *
+                                                  (s == last_s
+                                                       ? 0
+                                                       : eg_d[f]);
+                                loss[pos2[t2]] =
+                                    f <= 1
+                                        ? INT64_MAX / 4
+                                        : (int64_t)cc[s] *
+                                                  cost_dbits
+                                                      [quant_shift]
+                                                      [f - 1] +
+                                              (int64_t)COST_SCALE *
+                                                  (s == last_s
+                                                       ? 0
+                                                       : -eg_d[f - 1]);
+                            }
+                        }
+                        sw_valid = 0;
+                        iter += k - 1;
+                        continue;
+                    }
+                }
                 {
                     /* v0.71 encode speed: the swap deltas
                      * via the difference tables --
@@ -22489,6 +22694,10 @@ static uint64_t __attribute__((aligned(64), hot,
     if (v091_pf_on < 0)
         v091_pf_on = getenv("ZVX_V091_PF") == NULL;
     const int pf_on = v091_pf_on;
+    if (v092_memo2_on < 0)
+        v092_memo2_on = getenv("ZVX_V092_MEMO2") == NULL;
+    if (v092_batch_on < 0)
+        v092_batch_on = getenv("ZVX_V092_BATCH") == NULL;
     const uint8_t *eg_tab = eg_order == 0 ? eg0_tab
                             : eg_order == 1 ? eg1_tab
                             : eg_order == 2 ? eg2_tab
@@ -22820,8 +23029,13 @@ static uint64_t __attribute__((aligned(64), hot,
                 h ^= h >> 29;
                 h *= 0xbf58476d1ce4e5b9ull;
                 __builtin_prefetch(
-                    &v065_mag_memo[(h >> 32) & 16383u],
+                    &v065_mag_memo[(h >> 32) & 8191u][0],
                     1, 1);
+                if (v092_memo2_on)
+                    __builtin_prefetch(
+                        (const char *)&v065_mag_memo[
+                            (h >> 32) & 8191u][0] + 64,
+                        1, 1);
             } else {
                 uint64_t bh =
                     (((uint64_t)cc2[0] << 32) | cc2[1]) *
@@ -22859,18 +23073,54 @@ static uint64_t __attribute__((aligned(64), hot,
                 (uint64_t)cc[8] * 0x9fb21c651e98df25ull;
             h ^= h >> 29;
             h *= 0xbf58476d1ce4e5b9ull;
-            v065_slot =
-                &v065_mag_memo[(h >> 32) & 16383u];
-            if (v065_slot->params == params &&
-                memcmp(v065_slot->cnt, cc,
-                       9 * sizeof(uint32_t)) == 0 &&
-                (cc[0] | cc[1] | cc[2] | cc[3] | cc[4] |
-                 cc[5] | cc[6] | cc[7] | cc[8]) != 0) {
-                memcpy(frow, v065_slot->fr,
-                       9 * sizeof(uint16_t));
-                qent_tot += v065_slot->qent;
-                table_tot += v065_slot->table;
-                continue;
+            {
+                unsigned v092_set = (h >> 32) & 8191u;
+                int v092_nonzero =
+                    (cc[0] | cc[1] | cc[2] | cc[3] | cc[4] |
+                     cc[5] | cc[6] | cc[7] | cc[8]) != 0;
+                v065_slot = &v065_mag_memo[v092_set][0];
+                if (v092_nonzero &&
+                    v065_slot->params == params &&
+                    memcmp(v065_slot->cnt, cc,
+                           9 * sizeof(uint32_t)) == 0) {
+                    if (v092_memo2_on)
+                        v065_mag_mru[v092_set] = 0;
+                    memcpy(frow, v065_slot->fr,
+                           9 * sizeof(uint16_t));
+                    qent_tot += v065_slot->qent;
+                    table_tot += v065_slot->table;
+                    continue;
+                }
+                if (v092_memo2_on) {
+                    v065_mag_memo_entry *v092_w1 =
+                        &v065_mag_memo[v092_set][1];
+                    if (v092_nonzero &&
+                        v092_w1->params == params &&
+                        memcmp(v092_w1->cnt, cc,
+                               9 * sizeof(uint32_t)) == 0) {
+                        v065_mag_mru[v092_set] = 1;
+                        memcpy(frow, v092_w1->fr,
+                               9 * sizeof(uint16_t));
+                        qent_tot += v092_w1->qent;
+                        table_tot += v092_w1->table;
+                        continue;
+                    }
+                    /* Victim: an empty way first, else
+                     * the LRU way. params == 0 marks
+                     * empty (mag params are nonzero);
+                     * even if that misjudged a stored
+                     * row it would only change eviction,
+                     * never values. */
+                    int v092_vic =
+                        v065_mag_memo[v092_set][0].params == 0
+                            ? 0
+                        : v092_w1->params == 0 ? 1
+                        : v065_mag_mru[v092_set] ^ 1;
+                    v065_slot =
+                        &v065_mag_memo[v092_set][v092_vic];
+                    v065_mag_mru[v092_set] =
+                        (uint8_t)v092_vic;
+                }
             }
             v065_q0 = qent_tot;
             v065_t0 = table_tot;
@@ -23189,6 +23439,22 @@ static uint64_t __attribute__((aligned(64), hot,
                          (size_t)eg_bits((uint32_t)s);
             qent_tot += (uint64_t)total * bits[4096];
             table_tot += (uint64_t)table1 * COST_SCALE;
+            if (v092_memo2_on && v065_slot != NULL) {
+                /* v0.92: single-symbol mag rows were
+                 * never stored; store them so repeats
+                 * hit. Values are exactly this row's. */
+                int j9;
+                memcpy(v065_slot->cnt, cc,
+                       9 * sizeof(uint32_t));
+                for (j9 = 0; j9 < 9; j9++)
+                    v065_slot->fr[j9] = 0;
+                v065_slot->fr[s] = 4096;
+                v065_slot->params = v091_mag_params;
+                v065_slot->qent =
+                    (uint64_t)total * bits[4096];
+                v065_slot->table =
+                    (uint64_t)table1 * COST_SCALE;
+            }
             continue;
         }
         /* Normalized row + qent_norm in one present pass
@@ -23662,6 +23928,144 @@ static uint64_t __attribute__((aligned(64), hot,
                 }
                 if (best_gain - best_loss <= 0)
                     break;
+                if (v092_batch_on && !use_blk &&
+                    iter + 1 < 96) {
+                    /* v0.92 batched swaps (small rows):
+                     * apply k swaps of the same pair at
+                     * once when every intermediate step
+                     * provably re-chooses this pair: at
+                     * step t the pair's gain/loss must
+                     * strictly beat every other
+                     * position's (unchanged) marginal
+                     * and each other's cross marginal
+                     * (gain of the donor, loss of the
+                     * receiver, which also move), with
+                     * gain > loss. Strictness makes the
+                     * winners unique, so no tie rule or
+                     * runner-up path can intervene; the
+                     * state after k batched swaps is
+                     * exactly k single swaps (qent and
+                     * table deltas telescope over the
+                     * k steps). The first step that
+                     * fails any test ends the batch and
+                     * the normal single-swap path below
+                     * handles it. Winners are rescanned
+                     * next iteration (sw_valid cleared),
+                     * exactly the scan's winners. */
+                    int64_t g_oth = INT64_MIN / 4;
+                    int64_t l_oth = INT64_MAX / 4;
+                    int f_bj0 = opt_row[bj];
+                    int f_bi0 = opt_row[bi2];
+                    int64_t cc_bj = cc[bj], cc_bi = cc[bi2];
+                    int kmax = 96 - iter, k = 0, t;
+                    if (kmax > f_bi0 - 1)
+                        kmax = f_bi0 - 1;
+                    if (kmax > psize - f_bj0)
+                        kmax = psize - f_bj0;
+                    for (j = 0; j < npresent; j++) {
+                        if (j == bj_pos || j == bi_pos)
+                            continue;
+                        if (gain[j] > g_oth)
+                            g_oth = gain[j];
+                        if (loss[j] < l_oth)
+                            l_oth = loss[j];
+                    }
+                    for (t = 0; t < kmax; t++) {
+                        int fj = f_bj0 + t;
+                        int fi = f_bi0 - t;
+                        int64_t g_bj =
+                            cc_bj *
+                                cost_dbits[quant_shift][fj] -
+                            (int64_t)COST_SCALE *
+                                (bj == last_s ? 0 : eg_d[fj]);
+                        int64_t l_bi =
+                            cc_bi * cost_dbits[quant_shift]
+                                              [fi - 1] +
+                            (int64_t)COST_SCALE *
+                                (bi2 == last_s
+                                     ? 0
+                                     : -eg_d[fi - 1]);
+                        int64_t g_bi =
+                            cc_bi *
+                                cost_dbits[quant_shift][fi] -
+                            (int64_t)COST_SCALE *
+                                (bi2 == last_s ? 0 : eg_d[fi]);
+                        int64_t l_bj =
+                            fj <= 1
+                                ? INT64_MAX / 4
+                                : cc_bj * cost_dbits[quant_shift]
+                                                    [fj - 1] +
+                                      (int64_t)COST_SCALE *
+                                          (bj == last_s
+                                               ? 0
+                                               : -eg_d[fj - 1]);
+                        if (!(g_bj > g_oth && g_bj > g_bi &&
+                              l_bi < l_oth && l_bi < l_bj &&
+                              g_bj > l_bi))
+                            break;
+                        k = t + 1;
+                    }
+                    if (k >= 2) {
+                        qent_opt += (uint64_t)(
+                            cc_bi *
+                                ((int64_t)bits[(f_bi0 - k)
+                                               << quant_shift] -
+                                 bits[f_bi0 << quant_shift]) +
+                            cc_bj *
+                                ((int64_t)bits[(f_bj0 + k)
+                                               << quant_shift] -
+                                 bits[f_bj0 << quant_shift]));
+                        table_opt = (size_t)(
+                            (int64_t)table_opt +
+                            (bj == last_s
+                                 ? 0
+                                 : eg_tab[f_bj0 + k - 1] -
+                                       eg_tab[f_bj0 - 1]) +
+                            (bi2 == last_s
+                                 ? 0
+                                 : eg_tab[f_bi0 - k - 1] -
+                                       eg_tab[f_bi0 - 1]));
+                        opt_row[bi2] =
+                            (uint16_t)(f_bi0 - k);
+                        opt_row[bj] =
+                            (uint16_t)(f_bj0 + k);
+                        {
+                            int syms2[2] = { bi2, bj };
+                            int pos2[2] = { bi_pos, bj_pos };
+                            int t2;
+                            for (t2 = 0; t2 < 2; t2++) {
+                                int f;
+                                s = syms2[t2];
+                                f = opt_row[s];
+                                gain[pos2[t2]] =
+                                    f >= psize
+                                        ? INT64_MIN / 4
+                                        : (int64_t)cc[s] *
+                                                  cost_dbits
+                                                      [quant_shift]
+                                                      [f] -
+                                              (int64_t)COST_SCALE *
+                                                  (s == last_s
+                                                       ? 0
+                                                       : eg_d[f]);
+                                loss[pos2[t2]] =
+                                    f <= 1
+                                        ? INT64_MAX / 4
+                                        : (int64_t)cc[s] *
+                                                  cost_dbits
+                                                      [quant_shift]
+                                                      [f - 1] +
+                                              (int64_t)COST_SCALE *
+                                                  (s == last_s
+                                                       ? 0
+                                                       : -eg_d[f - 1]);
+                            }
+                        }
+                        sw_valid = 0;
+                        iter += k - 1;
+                        continue;
+                    }
+                }
                 {
                     /* v0.71 encode speed: the swap deltas
                      * via the difference tables --

@@ -1,4 +1,15 @@
-/* zvx.c - libzvx implementation (v0.91: speed recovery,
+/* zvx.c - libzvx implementation (v0.92: encoder-only
+ * audio level 20, no format change -- fourth extra LPC
+ * candidate (pool 3 -> 4) at the 1.01 gate, doubled
+ * trial-cache caps at level 20 only; suite level 20
+ * 5,640,656 bytes vs level 19 5,640,825 (-0.0030%),
+ * encode 1.129x level 19 disclosed, decode neutral,
+ * levels 0-19 byte-identical to v0.91; video exact_cost
+ * 2-way magnitude memo + batched multi-unit swaps,
+ * byte-identical, footage encode 0.984x single-thread /
+ * 0.959x default threads same-binary, pan 1.007x
+ * on the earlier build disclosed; containers v45/v32/v3.
+ * v0.91: speed recovery,
  * bitstream unchanged, byte-identical to v0.90 -- audio
  * level-19 encode 0.860x v0.90 total paired (exact
  * trial-result caches enlarged: adaptive 64 -> 512,
@@ -2858,7 +2869,7 @@ int zvx_write_audio_frame(FILE *f, zvx_container_state *state,
         coded_len = zvx_audio_encode_ex(
             pcm, pcm_len, audio, coded,
             pcm_len + 64 + 32u * (size_t)audio->channels,
-            state->version >= 45 ? 19
+            state->version >= 45 ? 20
             : state->version >= 44 ? 17
             : state->version >= 43 ? 16
             : state->version >= 42 ? 15

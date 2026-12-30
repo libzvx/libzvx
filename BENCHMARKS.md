@@ -66,7 +66,7 @@ bit-exact (sha256 of the decoded raw matches the source).
 | FFV1 | 27.87 MiB | 35.23% | — | 2.08 s | 2.28 s |
 | x264rgb lossless | 44.76 MiB | 56.59% | 1.61x | 10.85 s | 8.47 s |
 
-(ZVX size unchanged in v0.59-v0.91 -- v0.59/v0.61/v0.63/
+(ZVX size unchanged in v0.59-v0.92 -- v0.59/v0.61/v0.63/
 v0.66/v0.68/v0.70/v0.71/v0.73/v0.75/v0.78/v0.84/v0.86/v0.88 are audio
 container bumps (v33/v34/v35/v36/v37/v38/v39/v40/v41/
 v42/v43/v44/v45) with video payloads unchanged (v0.78 video encode
@@ -75,6 +75,9 @@ proven-lower-bound scheme-costing abort is
 byte-identical; v0.88 video gate_estimates histogram
 cache is byte-identical), v0.60/v0.62/v0.64/
 v0.65/v0.67/v0.69/v0.72/v0.74/v0.76/v0.77/v0.79/v0.80/v0.81/v0.82/v0.83/v0.85/v0.87/v0.89/v0.91 byte-identical
+speed recovery, v0.90/v0.92 encoder-only audio levels
+19/20 with video payloads unchanged (v0.92 video
+exact_cost 2-way memo + batched swaps byte-identical)
 speed recovery (v0.87: video old-mode lower-bound
 abort + abort-check granularity by row width,
 byte-identical, single-thread same-binary encode CPU
@@ -144,7 +147,20 @@ byte-identical, same-binary paired encode CPU
 footage 0.992x single-thread / 0.977x default
 threads (texture 0.992x within its A/A drift,
 disclosed); no new bench table times measured.
-v0.86: audio mode 19 segmented FIR
+v0.92: encoder-only audio level 20 (fourth extra LPC
+candidate, pool 3 -> 4, doubled trial-cache caps at
+level 20 only, container stays v45, payload unchanged,
+levels 0-19 byte-identical to v0.91), suite level 20
+5,640,656 bytes vs level 19 5,640,825 (-169, -0.0030%:
+electronic -71, music -69, speech stereo -15,
+live-room -14, rest unchanged, piano 24-bit unchanged
+~0.930x FLAC-12 derived), level-20 encode 1.129x level
+19 paired disclosed, decode neutral; video exact_cost
+2-way magnitude memo + batched multi-unit swaps,
+byte-identical, footage encode 0.984x single-thread /
+0.959x default threads same-binary, texture 0.963x
+single-thread, pan 1.007x on the earlier build disclosed; no new bench
+table times measured. v0.86: audio mode 19 segmented FIR
 weighted coupling at level 17, piano 24-bit -788 bytes
 (-0.090%, ~0.940x FLAC-12 derived) / live-room -36 /
 suite 5,657,212 -> 5,656,388 bytes (-824, -0.015%)

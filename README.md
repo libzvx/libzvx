@@ -11,7 +11,7 @@ decodes faster.
 
 | | |
 |---|---|
-| **Version** | v0.91 (container v45 with audio; v32/v3 video-only) |
+| **Version** | v0.92 (container v45 with audio; v32/v3 video-only) |
 | **Extension / magic** | `.zvx` / `ZVX1` |
 | **Implementation** | C11, no dependencies |
 | **License** | MIT |
@@ -255,6 +255,34 @@ ERR_BUFFER. Intra residuals are now wrapped modulo the
 alphabet size and unwrapped on decode (a no-op for every
 previously valid pixel, so bench output is unchanged);
 a correlated-noise regression test covers it.
+v0.92 is an encoder-only audio level 20 plus byte-identical video
+encode speed, no format change: the container stays v45 with audio
+(payload v19 unchanged), v32/v3 video-only, so earlier decoders read
+level-20 payloads unchanged and levels 0-19 are byte-identical to
+v0.91; video bench sizes unchanged (footage 24,831,859 bytes, 29.94%
+of raw, 0.85x FFV1). Audio: level 20 trials a fourth extra LPC
+predictor candidate (pool 3 -> 4) at the unchanged 1.01 proxy gate,
+with doubled trial-cache caps at level 20 only (adaptive 512 -> 1024,
+pitch 1024 -> 2048; at the old caps the extra trials could fill the
+adaptive cache before pass 20 and lose a level-19 winner -- measured
++1 byte on one suite frame, fixed by the doubled caps). Suite level
+20 is 5,640,656 bytes vs level 19 5,640,825 (-169, -0.0030%):
+electronic -71, music -69, speech stereo -15, live-room -14, rest
+unchanged (piano 24-bit unchanged, ~0.930x FLAC-12 derived);
+level-20 encode 1.129x level 19 paired (per-signal 1.006-1.169,
+A/A control 0.993) disclosed -- a thin trade at the opt-in top
+level; decode neutral (decoder untouched). Pool 5 / gate 1.03 was
+measured and rejected (same gain at 1.299x encode; gate-only gained
+zero). No-regress for the widened pool is empirical (208/208 suite
+frames and all differentials show none), not proven by construction.
+Video: exact_cost 2-way magnitude memo (8192 sets x 2 ways LRU, same
+TLS size; single-symbol rows now stored) plus batched multi-unit
+swaps for small rows when every intermediate step provably re-chooses
+the same pair, byte-identical; same-binary paired encode CPU footage
+0.984x single-thread / 0.959x default threads, texture 0.963x
+single-thread (A/A footage 1.014/0.999; pan 1.007x disclosed on the
+earlier build). Snap-skip beyond fs==1 was measured dead (~2% of
+evals) and not shipped.
 v0.91 is speed recovery only, bitstream unchanged, every output
 byte-identical to v0.90 (containers stay v45 with audio, v32/v3
 video-only; bench sizes unchanged, footage 24,831,859 bytes, 29.94%
@@ -1725,15 +1753,14 @@ ideas that were measured and rejected, is in [SPEC.md](SPEC.md).
 
 ZVX is developed in small, measured, incremental releases
 (v0.2, v0.3, …), each one benchmarked against FFV1 and lossless
-x264rgb before it ships. Current state: **v0.91** — smaller than
+x264rgb before it ships. Current state: **v0.92** — smaller than
 FFV1 on real footage (0.85×), still slower; closing the speed
-gap is the active work. (v0.91 is byte-identical speed
-recovery: audio level-19 encode 0.860x v0.90 (exact
-trial-result caches enlarged, per-signal 0.806-0.994,
-mono neutral disclosed), video exact_cost bundle,
-footage encode 0.992x single-thread / 0.977x default
-threads same-binary (texture within A/A drift
-disclosed), sizes unchanged.
+gap is the active work. (v0.92: encoder-only audio level 20, suite -0.0030%
+vs level 19 at 1.129x encode disclosed, container
+stays v45; video exact_cost 2-way memo + batched
+swaps byte-identical, footage encode 0.984x
+single-thread / 0.959x default threads same-binary,
+sizes unchanged.
 v0.90 is encoder-only audio
 level 19 (FIR proxy trial gate 1024/2048 -> 256/512,
 exact-chosen vs level 18; container stays v45, payload
