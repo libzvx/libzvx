@@ -11,7 +11,7 @@ extern "C" {
 #endif
 
 #define ZVX_VERSION_MAJOR 0
-#define ZVX_VERSION_MINOR 97
+#define ZVX_VERSION_MINOR 98
 #define ZVX_VERSION_PATCH 0
 
 /* Magic bytes at the start of every .zvx file: "ZVX1" */
@@ -95,28 +95,30 @@ typedef struct {
 typedef struct zvx_encoder zvx_encoder;
 typedef struct zvx_decoder zvx_decoder;
 
-/* Library version as "0.97.0". */
+/* Library version as "0.98.0". */
 const char *zvx_version_string(void);
 
-/* --- Encoder (v0.97: speed recovery only, bitstream
- * unchanged, byte-identical to v0.96 -- containers
+/* --- Encoder (v0.98: speed recovery only, bitstream
+ * unchanged, byte-identical to v0.97 -- containers
  * stay v45 with audio (payload v19 unchanged),
  * v32/v3 video-only; bench sizes unchanged, footage
  * 24,831,859 bytes, 29.94% of raw, 0.85x FFV1; audio
  * suite level 21 5,629,524 bytes unchanged). Audio:
- * register-blocked LPC prediction sums + AVX2
- * cand_proxy_lim; level-21 encode 0.9825x v0.96 total
- * paired same-binary toggle (per-signal 0.9755-0.9992,
- * level 20 0.9945x, A/A 1.0042), byte-identical at all
- * levels 0-21, decode untouched. Video: lazy binary-row
- * candidates + boundary-snap delta hoist (scalar and
- * AVX2 copies in sync), byte-identical; texture encode
- * CPU 0.9688 / footage 0.9927 single-thread same-binary,
- * ball 1.0103 disclosed; decode untouched.
- * v0.96: speed recovery only, bitstream unchanged,
- * byte-identical to v0.95 -- audio shared parent banks
- * in fused costing, level-21 encode 0.9416x; video
- * center-first binary split search + wide-row runner-up.
+ * pitch fast paths for every coupling + register
+ * costing accumulators + branchless histogram adds;
+ * level-21 encode 0.9507x v0.97 total paired
+ * same-binary toggle (per-signal 0.8558-0.9733,
+ * level 20 0.9685x, A/A 1.0004), byte-identical at all
+ * levels 0-21, decode untouched. Video: exact
+ * batched-swap other-marginals (scalar and AVX2
+ * copies in sync), byte-identical; texture encode
+ * CPU 0.9761 / footage 0.9878 single-thread
+ * same-binary, pan/ball/noise neutral disclosed;
+ * decode untouched.
+ * v0.97: speed recovery only, bitstream unchanged,
+ * byte-identical to v0.96 -- audio register-blocked
+ * LPC sums + AVX2 cand_proxy, level-21 encode
+ * 0.9825x; video lazy binary candidates + snap delta.
  * (v0.95: encoder-only audio level 21, no
  * format change -- container stays v45 with audio
  * (payload v19 unchanged), v32/v3 video-only; levels
@@ -778,7 +780,7 @@ int zvx_encode_keyframe(zvx_encoder *enc, const zvx_frame *frame,
 zvx_decoder *zvx_decoder_create(void);
 void zvx_decoder_destroy(zvx_decoder *dec);
 /* Container version of the files this decoder reads: 45
- * (v0.88-v0.97 with audio; v25 payload codec for 8-bit RGB,
+ * (v0.88-v0.98 with audio; v25 payload codec for 8-bit RGB,
  * v3 payload codec for HDR/alpha -- set the stream's video
  * info with zvx_decoder_set_video_info so HDR/alpha v45
  * payloads dispatch to the v3 codec, or set version 3),

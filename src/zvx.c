@@ -1,16 +1,17 @@
-/* zvx.c - libzvx implementation (v0.97: speed recovery,
- * bitstream unchanged, byte-identical to v0.96 --
- * audio register-blocked LPC sums + AVX2 cand_proxy,
- * level-21 encode 0.9825x v0.96 paired same-binary
- * (level 20 0.9945x, A/A 1.0042, sizes unchanged,
- * decode untouched); video lazy binary candidates +
- * snap delta hoist, byte-identical, texture encode
- * CPU 0.9688 / footage 0.9927 single-thread
- * same-binary, ball 1.0103 disclosed; containers
+/* zvx.c - libzvx implementation (v0.98: speed recovery,
+ * bitstream unchanged, byte-identical to v0.97 --
+ * audio pitch fast paths for every coupling +
+ * register costing accumulators, level-21 encode
+ * 0.9507x v0.97 paired same-binary (level 20 0.9685x,
+ * A/A 1.0004, sizes unchanged, decode untouched);
+ * video exact batched-swap other-marginals,
+ * byte-identical, texture encode CPU 0.9761 /
+ * footage 0.9878 single-thread same-binary,
+ * pan/ball/noise neutral disclosed; containers
  * v45/v32/v3, payload v19.
- * v0.96: audio shared parent banks, level-21 encode
- * 0.9416x; video center-first binary split search +
- * wide-row runner-up, byte-identical.
+ * v0.97: audio register-blocked LPC sums + AVX2
+ * cand_proxy, level-21 encode 0.9825x; video lazy
+ * binary candidates + snap delta hoist, byte-identical.
  * v0.95: encoder-only
  * audio level 21, no format change -- extra LPC
  * candidates from a widened analysis pool; suite

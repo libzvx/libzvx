@@ -11,7 +11,7 @@ decodes faster.
 
 | | |
 |---|---|
-| **Version** | v0.97 (container v45 with audio; v32/v3 video-only) |
+| **Version** | v0.98 (container v45 with audio; v32/v3 video-only) |
 | **Extension / magic** | `.zvx` / `ZVX1` |
 | **Implementation** | C11, no dependencies |
 | **License** | MIT |
@@ -255,6 +255,28 @@ ERR_BUFFER. Intra residuals are now wrapped modulo the
 alphabet size and unwrapped on decode (a no-op for every
 previously valid pixel, so bench output is unchanged);
 a correlated-noise regression test covers it.
+v0.98 is speed recovery only, bitstream unchanged, every
+output byte-identical to v0.97 (containers stay v45 with
+audio, v32/v3 video-only, payload v19 unchanged; bench sizes
+unchanged, footage 24,831,859 bytes, 29.94% of raw, 0.85x
+FFV1; audio suite level 21 5,629,524 bytes, level 20
+5,640,656 bytes, unchanged). Audio: pitch fast paths
+(exact integer proxy walks + AVX-512 dot) enabled for every
+coupling instead of only coupling >= 12, register-resident
+costing accumulators in the fused costing walks, and
+branchless histogram adds; level-21 encode 0.9507x v0.97
+total paired same-binary toggle (per-signal 0.8558-0.9733,
+none regressed; level 20 0.9685x, music 1.0172 in two
+rounds disclosed; A/A control 1.0004), byte-identical at
+all levels 0-21, decode untouched. Video: batched-swap
+other-marginals in exact_cost always exact via a masked
+4-way max/min reduction instead of the early-exit scan
+(scalar and AVX2 copies in sync), byte-identical;
+same-binary encode CPU texture 0.9761 / footage 0.9878
+single-thread, footage default 0.9679; pan/ball/noise
+neutral within noise disclosed; decode untouched. Snap
+candidate bounds and 4-way winner scans were measured
+slower and rejected.
 v0.97 is speed recovery only, bitstream unchanged, every
 output byte-identical to v0.96 (containers stay v45 with
 audio, v32/v3 video-only, payload v19 unchanged; bench sizes
@@ -1867,16 +1889,19 @@ ideas that were measured and rejected, is in [SPEC.md](SPEC.md).
 
 ZVX is developed in small, measured, incremental releases
 (v0.2, v0.3, …), each one benchmarked against FFV1 and lossless
-x264rgb before it ships. Current state: **v0.97** — smaller than
+x264rgb before it ships. Current state: **v0.98** — smaller than
 FFV1 on real footage (0.85×), still slower; closing the speed
-gap is the active work. (v0.97 is byte-identical speed
-recovery: audio register-blocked LPC sums + AVX2
-cand_proxy, level-21 encode 0.9825x v0.96 paired
-same-binary (level 20 0.9945x, A/A 1.0042, sizes
-unchanged, decode untouched), video lazy binary
-candidates + snap delta hoist, texture encode CPU
-0.9688 / footage 0.9927 single-thread same-binary
-(ball 1.0103 disclosed); v0.96 was audio shared
+gap is the active work. (v0.98 is byte-identical speed
+recovery: audio pitch fast paths for every coupling +
+register costing accumulators, level-21 encode 0.9507x
+v0.97 paired same-binary (level 20 0.9685x, A/A 1.0004,
+sizes unchanged, decode untouched), video exact
+batched-swap other-marginals, texture encode CPU
+0.9761 / footage 0.9878 single-thread same-binary
+(pan/ball/noise neutral disclosed); v0.97 was audio
+register-blocked LPC sums + AVX2 cand_proxy,
+level-21 encode 0.9825x, video lazy binary candidates
++ snap delta hoist; v0.96 was audio shared
 parent banks, level-21 encode 0.9416x, video
 center-first binary split search + wide-row runner-up
 from block winners,
