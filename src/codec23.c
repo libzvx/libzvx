@@ -6877,6 +6877,8 @@ static uint64_t exact_cost_counts_scalar(const uint32_t *counts, int nctx,
     const int *snap_vals = snap_vals_buf;
     int nsnap = 0;
     int snap_bits[12], snap_eg[12], vi;
+    uint8_t snap_eg_u8[12];
+    static const uint8_t zero_eg_tab[4096] = { 0 };
     for (vi = 0; vi < 12; vi++) {
         int v = (1 << eg_order) * ((1 << (vi + 1)) - 1);
         if (v > psize)
@@ -6886,6 +6888,7 @@ static uint64_t exact_cost_counts_scalar(const uint32_t *counts, int nctx,
     for (vi = 0; vi < nsnap; vi++) {
         snap_bits[vi] = (int)bits[snap_vals[vi] << quant_shift];
         snap_eg[vi] = eg_tab[snap_vals[vi] - 1];
+        snap_eg_u8[vi] = (uint8_t)snap_eg[vi];
     }
     /* v0.91: smallest snap candidate above 1 (0 if none),
      * for the fs == 1 snap-skip bound below. */
@@ -6917,6 +6920,18 @@ static uint64_t exact_cost_counts_scalar(const uint32_t *counts, int nctx,
      * into a break; tie priority is preserved by
      * carrying the original index (see the search). */
     int bcand_ord[2][64], nbcand_ord = 0;
+    /* v0.97 encode speed: bcand candidates in visit
+     * order with big/small qent terms resolved per
+     * order (order 0: big is bcand_b0, order 1: big
+     * is bcand_b1), built lazily on first use in this
+     * call, so the per-search loop streams one array
+     * instead of gathering through bcand_ord indices
+     * into four arrays. Same candidates, visit order,
+     * costs, prune/break and tie priority. */
+    struct { int f1, prio; uint32_t big, small;
+             uint64_t tab; int tabbits; }
+        bcand_o[2][64];
+    int bcand_o_built[2] = { 0, 0 };
     /* v0.41 encode speed: bin_table_bits_q(f1, psize,
      * eg_order) via the EG length table for eg_order
      * (bin_eg_tab[v - 1] is egk_bits(v - 1, eg_order))
@@ -7371,7 +7386,7 @@ static uint64_t exact_cost_counts_scalar(const uint32_t *counts, int nctx,
                  * or a boundary. Boundaries are the first
                  * v of each EG length: (1 << eg_order) *
                  * (2^m - 1) + 1. */
-                int bi, d;
+                int d;
                 /* v0.67 encode speed: track the winning
                  * candidate's table bits (the fstar loop
                  * and the precomputed bcand_tab already
@@ -7383,10 +7398,6 @@ static uint64_t exact_cost_counts_scalar(const uint32_t *counts, int nctx,
                  * a candidate cannot strictly improve and
                  * ties never replace. Same best/f1_best/
                  * table_opt. */
-                const uint32_t *b_big =
-                    c1 >= c0 ? bcand_b1 : bcand_b0;
-                const uint32_t *b_small =
-                    c1 >= c0 ? bcand_b0 : bcand_b1;
                 uint32_t c_big = c1 >= c0 ? c1 : c0;
                 uint32_t c_small = c1 >= c0 ? c0 : c1;
                 best = UINT64_MAX;
@@ -7454,40 +7465,65 @@ static uint64_t exact_cost_counts_scalar(const uint32_t *counts, int nctx,
                      * original-order strict-< scan did
                      * (fstar candidates keep priority -1
                      * and are never tie-replaced). */
-                    const int *ord =
-                        bcand_ord[c1 >= c0 ? 1 : 0];
                     int best_prio = -1, oi2;
-                    for (oi2 = 0; oi2 < nbcand_ord; oi2++) {
-                        uint64_t cost, part;
-                        bi = ord[oi2];
-                        /* Already evaluated in the fstar
-                         * +- 2 loop above (same split,
-                         * same cost, strict < cannot
-                         * replace). */
-                        if (bcand[bi] >= fstar - 2 &&
-                            bcand[bi] <= fstar + 2)
-                            continue;
-                        part = (uint64_t)c_big * b_big[bi];
-                        if (part >= best)
-                            /* Sorted: every later part is
-                             * at least this large and the
-                             * remaining terms are positive,
-                             * so none can strictly improve
-                             * or tie-replace. */
-                            break;
-                        cost = part +
-                               (uint64_t)c_small *
-                                   b_small[bi] +
-                               bcand_tab[bi];
-                        if (cost < best ||
-                            (cost == best &&
-                             bi < best_prio)) {
-                            best = cost;
-                            best_prio = bi;
-                            f1_best = bcand[bi];
-                            table_opt =
-                                (size_t)(bcand_tab[bi] /
-                                         COST_SCALE);
+                    {
+                        int oi = c1 >= c0 ? 1 : 0;
+                        if (!bcand_o_built[oi]) {
+                            int i2;
+                            bcand_o_built[oi] = 1;
+                            for (i2 = 0; i2 < nbcand_ord;
+                                 i2++) {
+                                int b2 = bcand_ord[oi][i2];
+                                bcand_o[oi][i2].f1 = bcand[b2];
+                                bcand_o[oi][i2].prio = b2;
+                                bcand_o[oi][i2].big = oi
+                                    ? bcand_b1[b2]
+                                    : bcand_b0[b2];
+                                bcand_o[oi][i2].small = oi
+                                    ? bcand_b0[b2]
+                                    : bcand_b1[b2];
+                                bcand_o[oi][i2].tab =
+                                    bcand_tab[b2];
+                                bcand_o[oi][i2].tabbits =
+                                    (int)(bcand_tab[b2] /
+                                          COST_SCALE);
+                            }
+                        }
+                        for (oi2 = 0; oi2 < nbcand_ord;
+                             oi2++) {
+                            uint64_t cost, part;
+                            /* Already evaluated in the
+                             * fstar +- 2 loop above. */
+                            if (bcand_o[oi][oi2].f1 >=
+                                    fstar - 2 &&
+                                bcand_o[oi][oi2].f1 <=
+                                    fstar + 2)
+                                continue;
+                            part = (uint64_t)c_big *
+                                   bcand_o[oi][oi2].big;
+                            if (part >= best)
+                                /* Sorted by big term: no
+                                 * later candidate can
+                                 * strictly improve or
+                                 * tie-replace. */
+                                break;
+                            cost = part +
+                                   (uint64_t)c_small *
+                                       bcand_o[oi][oi2]
+                                           .small +
+                                   bcand_o[oi][oi2].tab;
+                            if (cost < best ||
+                                (cost == best &&
+                                 bcand_o[oi][oi2].prio <
+                                     best_prio)) {
+                                best = cost;
+                                best_prio =
+                                    bcand_o[oi][oi2].prio;
+                                f1_best =
+                                    bcand_o[oi][oi2].f1;
+                                table_opt = (size_t)
+                                    bcand_o[oi][oi2].tabbits;
+                            }
                         }
                     }
                 }
@@ -7881,6 +7917,17 @@ static uint64_t exact_cost_counts_scalar(const uint32_t *counts, int nctx,
                         }
                     }
                     best_f = fs;
+                    const int64_t snap_const =
+                        -cc_s * bits_fs - cc_dom * bits_fd -
+                        (int64_t)COST_SCALE *
+                            ((s == last_s ? 0 : eg_fs) +
+                             (dom_s == last_s ? 0 : eg_fd));
+                    const uint8_t *snap_eg_p =
+                        s == last_s ? zero_eg_tab
+                                    : snap_eg_u8;
+                    const uint8_t *eg_dom_p =
+                        dom_s == last_s ? zero_eg_tab
+                                        : eg_tab;
                     for (vi = 0; vi < nsnap; vi++) {
                         int nf = snap_vals[vi], nfd;
                         int64_t delta;
@@ -7893,18 +7940,19 @@ static uint64_t exact_cost_counts_scalar(const uint32_t *counts, int nctx,
                                     * shrink nfd further */
                         if (nfd > psize)
                             continue;
-                        delta =
-                            cc_s * (snap_bits[vi] - bits_fs) +
-                            cc_dom * ((int64_t)bits[nfd
-                                                    << quant_shift] -
-                                      bits_fd) +
+                        /* v0.97: hoisted form of the same
+                         * delta (snap_const / eg pointers
+                         * above): identical integer value,
+                         * no per-candidate last-symbol
+                         * branches or invariant terms. */
+                        delta = snap_const +
+                            cc_s * snap_bits[vi] +
+                            cc_dom *
+                                (int64_t)bits[nfd
+                                              << quant_shift] +
                             (int64_t)COST_SCALE *
-                                ((s == last_s
-                                      ? 0
-                                      : snap_eg[vi] - eg_fs) +
-                                 (dom_s == last_s
-                                      ? 0
-                                      : eg_tab[nfd - 1] - eg_fd));
+                                (snap_eg_p[vi] +
+                                 eg_dom_p[nfd - 1]);
                         if (delta < best_delta) {
                             best_delta = delta;
                             best_f = nf;
@@ -23028,6 +23076,8 @@ static uint64_t __attribute__((aligned(64), hot,
     const int *snap_vals = snap_vals_buf;
     int nsnap = 0;
     int snap_bits[12], snap_eg[12], vi;
+    uint8_t snap_eg_u8[12];
+    static const uint8_t zero_eg_tab[4096] = { 0 };
     for (vi = 0; vi < 12; vi++) {
         int v = (1 << eg_order) * ((1 << (vi + 1)) - 1);
         if (v > psize)
@@ -23037,6 +23087,7 @@ static uint64_t __attribute__((aligned(64), hot,
     for (vi = 0; vi < nsnap; vi++) {
         snap_bits[vi] = (int)bits[snap_vals[vi] << quant_shift];
         snap_eg[vi] = eg_tab[snap_vals[vi] - 1];
+        snap_eg_u8[vi] = (uint8_t)snap_eg[vi];
     }
     /* v0.91: smallest snap candidate above 1 (0 if none),
      * for the fs == 1 snap-skip bound below. */
@@ -23068,6 +23119,18 @@ static uint64_t __attribute__((aligned(64), hot,
      * into a break; tie priority is preserved by
      * carrying the original index (see the search). */
     int bcand_ord[2][64], nbcand_ord = 0;
+    /* v0.97 encode speed: bcand candidates in visit
+     * order with big/small qent terms resolved per
+     * order (order 0: big is bcand_b0, order 1: big
+     * is bcand_b1), built lazily on first use in this
+     * call, so the per-search loop streams one array
+     * instead of gathering through bcand_ord indices
+     * into four arrays. Same candidates, visit order,
+     * costs, prune/break and tie priority. */
+    struct { int f1, prio; uint32_t big, small;
+             uint64_t tab; int tabbits; }
+        bcand_o[2][64];
+    int bcand_o_built[2] = { 0, 0 };
     /* v0.41 encode speed: bin_table_bits_q(f1, psize,
      * eg_order) via the EG length table for eg_order
      * (bin_eg_tab[v - 1] is egk_bits(v - 1, eg_order))
@@ -23522,7 +23585,7 @@ static uint64_t __attribute__((aligned(64), hot,
                  * or a boundary. Boundaries are the first
                  * v of each EG length: (1 << eg_order) *
                  * (2^m - 1) + 1. */
-                int bi, d;
+                int d;
                 /* v0.67 encode speed: track the winning
                  * candidate's table bits (the fstar loop
                  * and the precomputed bcand_tab already
@@ -23534,10 +23597,6 @@ static uint64_t __attribute__((aligned(64), hot,
                  * a candidate cannot strictly improve and
                  * ties never replace. Same best/f1_best/
                  * table_opt. */
-                const uint32_t *b_big =
-                    c1 >= c0 ? bcand_b1 : bcand_b0;
-                const uint32_t *b_small =
-                    c1 >= c0 ? bcand_b0 : bcand_b1;
                 uint32_t c_big = c1 >= c0 ? c1 : c0;
                 uint32_t c_small = c1 >= c0 ? c0 : c1;
                 best = UINT64_MAX;
@@ -23605,40 +23664,65 @@ static uint64_t __attribute__((aligned(64), hot,
                      * original-order strict-< scan did
                      * (fstar candidates keep priority -1
                      * and are never tie-replaced). */
-                    const int *ord =
-                        bcand_ord[c1 >= c0 ? 1 : 0];
                     int best_prio = -1, oi2;
-                    for (oi2 = 0; oi2 < nbcand_ord; oi2++) {
-                        uint64_t cost, part;
-                        bi = ord[oi2];
-                        /* Already evaluated in the fstar
-                         * +- 2 loop above (same split,
-                         * same cost, strict < cannot
-                         * replace). */
-                        if (bcand[bi] >= fstar - 2 &&
-                            bcand[bi] <= fstar + 2)
-                            continue;
-                        part = (uint64_t)c_big * b_big[bi];
-                        if (part >= best)
-                            /* Sorted: every later part is
-                             * at least this large and the
-                             * remaining terms are positive,
-                             * so none can strictly improve
-                             * or tie-replace. */
-                            break;
-                        cost = part +
-                               (uint64_t)c_small *
-                                   b_small[bi] +
-                               bcand_tab[bi];
-                        if (cost < best ||
-                            (cost == best &&
-                             bi < best_prio)) {
-                            best = cost;
-                            best_prio = bi;
-                            f1_best = bcand[bi];
-                            table_opt =
-                                (size_t)(bcand_tab[bi] /
-                                         COST_SCALE);
+                    {
+                        int oi = c1 >= c0 ? 1 : 0;
+                        if (!bcand_o_built[oi]) {
+                            int i2;
+                            bcand_o_built[oi] = 1;
+                            for (i2 = 0; i2 < nbcand_ord;
+                                 i2++) {
+                                int b2 = bcand_ord[oi][i2];
+                                bcand_o[oi][i2].f1 = bcand[b2];
+                                bcand_o[oi][i2].prio = b2;
+                                bcand_o[oi][i2].big = oi
+                                    ? bcand_b1[b2]
+                                    : bcand_b0[b2];
+                                bcand_o[oi][i2].small = oi
+                                    ? bcand_b0[b2]
+                                    : bcand_b1[b2];
+                                bcand_o[oi][i2].tab =
+                                    bcand_tab[b2];
+                                bcand_o[oi][i2].tabbits =
+                                    (int)(bcand_tab[b2] /
+                                          COST_SCALE);
+                            }
+                        }
+                        for (oi2 = 0; oi2 < nbcand_ord;
+                             oi2++) {
+                            uint64_t cost, part;
+                            /* Already evaluated in the
+                             * fstar +- 2 loop above. */
+                            if (bcand_o[oi][oi2].f1 >=
+                                    fstar - 2 &&
+                                bcand_o[oi][oi2].f1 <=
+                                    fstar + 2)
+                                continue;
+                            part = (uint64_t)c_big *
+                                   bcand_o[oi][oi2].big;
+                            if (part >= best)
+                                /* Sorted by big term: no
+                                 * later candidate can
+                                 * strictly improve or
+                                 * tie-replace. */
+                                break;
+                            cost = part +
+                                   (uint64_t)c_small *
+                                       bcand_o[oi][oi2]
+                                           .small +
+                                   bcand_o[oi][oi2].tab;
+                            if (cost < best ||
+                                (cost == best &&
+                                 bcand_o[oi][oi2].prio <
+                                     best_prio)) {
+                                best = cost;
+                                best_prio =
+                                    bcand_o[oi][oi2].prio;
+                                f1_best =
+                                    bcand_o[oi][oi2].f1;
+                                table_opt = (size_t)
+                                    bcand_o[oi][oi2].tabbits;
+                            }
                         }
                     }
                 }
@@ -24032,6 +24116,17 @@ static uint64_t __attribute__((aligned(64), hot,
                         }
                     }
                     best_f = fs;
+                    const int64_t snap_const =
+                        -cc_s * bits_fs - cc_dom * bits_fd -
+                        (int64_t)COST_SCALE *
+                            ((s == last_s ? 0 : eg_fs) +
+                             (dom_s == last_s ? 0 : eg_fd));
+                    const uint8_t *snap_eg_p =
+                        s == last_s ? zero_eg_tab
+                                    : snap_eg_u8;
+                    const uint8_t *eg_dom_p =
+                        dom_s == last_s ? zero_eg_tab
+                                        : eg_tab;
                     for (vi = 0; vi < nsnap; vi++) {
                         int nf = snap_vals[vi], nfd;
                         int64_t delta;
@@ -24044,18 +24139,19 @@ static uint64_t __attribute__((aligned(64), hot,
                                     * shrink nfd further */
                         if (nfd > psize)
                             continue;
-                        delta =
-                            cc_s * (snap_bits[vi] - bits_fs) +
-                            cc_dom * ((int64_t)bits[nfd
-                                                    << quant_shift] -
-                                      bits_fd) +
+                        /* v0.97: hoisted form of the same
+                         * delta (snap_const / eg pointers
+                         * above): identical integer value,
+                         * no per-candidate last-symbol
+                         * branches or invariant terms. */
+                        delta = snap_const +
+                            cc_s * snap_bits[vi] +
+                            cc_dom *
+                                (int64_t)bits[nfd
+                                              << quant_shift] +
                             (int64_t)COST_SCALE *
-                                ((s == last_s
-                                      ? 0
-                                      : snap_eg[vi] - eg_fs) +
-                                 (dom_s == last_s
-                                      ? 0
-                                      : eg_tab[nfd - 1] - eg_fd));
+                                (snap_eg_p[vi] +
+                                 eg_dom_p[nfd - 1]);
                         if (delta < best_delta) {
                             best_delta = delta;
                             best_f = nf;

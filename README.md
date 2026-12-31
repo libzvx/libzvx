@@ -11,7 +11,7 @@ decodes faster.
 
 | | |
 |---|---|
-| **Version** | v0.96 (container v45 with audio; v32/v3 video-only) |
+| **Version** | v0.97 (container v45 with audio; v32/v3 video-only) |
 | **Extension / magic** | `.zvx` / `ZVX1` |
 | **Implementation** | C11, no dependencies |
 | **License** | MIT |
@@ -255,6 +255,31 @@ ERR_BUFFER. Intra residuals are now wrapped modulo the
 alphabet size and unwrapped on decode (a no-op for every
 previously valid pixel, so bench output is unchanged);
 a correlated-noise regression test covers it.
+v0.97 is speed recovery only, bitstream unchanged, every
+output byte-identical to v0.96 (containers stay v45 with
+audio, v32/v3 video-only, payload v19 unchanged; bench sizes
+unchanged, footage 24,831,859 bytes, 29.94% of raw, 0.85x
+FFV1; audio suite level 21 5,629,524 bytes, level 20
+5,640,656 bytes, unchanged). Audio: register-blocked LPC
+prediction sums (the four AVX2/FMA memory-resident sums[256]
+loops share one helper keeping 16 accumulators in registers;
+per-element FMA sequence identical, sums exact integers in
+double) plus AVX2 cand_proxy_lim for LPC candidates
+(reversed-coefficient dot product, identical scores/abort
+points); level-21 encode 0.9825x v0.96 total paired
+same-binary toggle (per-signal 0.9755 electronic to 0.9987
+piano 24-bit / 0.9992 speech 16-bit near-neutral disclosed,
+none regressed in aggregate; level 20 0.9945x; A/A control
+1.0042), byte-identical at all levels 0-21, decode
+untouched. An AVX-512 LPC-sum form won an isolated
+microbench but was slower in situ and was rejected. Video:
+binary-row split candidates materialised lazily into one
+streamed struct array plus boundary-snap delta hoist
+(scalar and AVX2 copies in sync), byte-identical;
+same-binary encode CPU texture 0.9688 / footage 0.9927
+single-thread (footage default 0.9894, pan 0.9975), ball
+1.0103 disclosed; decode untouched. A small-row top-2 swap
+cache was measured no-gain (texture 1.0025) and rejected.
 v0.96 is speed recovery only, bitstream unchanged, every
 output byte-identical to v0.95 (containers stay v45 with
 audio, v32/v3 video-only, payload v19 unchanged; bench sizes
@@ -1842,14 +1867,19 @@ ideas that were measured and rejected, is in [SPEC.md](SPEC.md).
 
 ZVX is developed in small, measured, incremental releases
 (v0.2, v0.3, …), each one benchmarked against FFV1 and lossless
-x264rgb before it ships. Current state: **v0.96** — smaller than
+x264rgb before it ships. Current state: **v0.97** — smaller than
 FFV1 on real footage (0.85×), still slower; closing the speed
-gap is the active work. (v0.96 is byte-identical speed
-recovery: audio shared parent banks in fused costing,
-level-21 encode 0.9416x v0.95 paired same-binary
-(level 20 0.9366x, A/A 0.9973, sizes unchanged,
-decode untouched), video center-first binary split
-search + wide-row runner-up from block winners,
+gap is the active work. (v0.97 is byte-identical speed
+recovery: audio register-blocked LPC sums + AVX2
+cand_proxy, level-21 encode 0.9825x v0.96 paired
+same-binary (level 20 0.9945x, A/A 1.0042, sizes
+unchanged, decode untouched), video lazy binary
+candidates + snap delta hoist, texture encode CPU
+0.9688 / footage 0.9927 single-thread same-binary
+(ball 1.0103 disclosed); v0.96 was audio shared
+parent banks, level-21 encode 0.9416x, video
+center-first binary split search + wide-row runner-up
+from block winners,
 texture encode CPU 0.9862 single-thread same-binary,
 footage neutral and pan/ball slightly slower
 disclosed, sizes unchanged.)

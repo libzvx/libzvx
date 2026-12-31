@@ -695,6 +695,122 @@ static inline int audio_cpu_avx512f(void)
     return cached;
 }
 
+
+/* Register-blocked LPC prediction-sum blocks (v0.97,
+ * encode speed only). sums[i] = sum_j coef[j] * xb[i - j]
+ * for i in [0, bn), where xb points at the sample before
+ * the first residual of the block. The per-element FMA
+ * sequence (j ascending, starting from 0) is exactly the
+ * one the previous memory-resident sums loops ran, and
+ * every partial sum is an exact integer in double (see
+ * lpc_hist_avx2 below), so every sum -- hence every
+ * residual, histogram and output byte -- is identical.
+ * Blocking keeps 16 accumulators in registers instead
+ * of loading/storing sums[] per tap. (An AVX-512 form
+ * was measured in v0.97 and was slower in situ despite
+ * winning an isolated microbenchmark, so it is not
+ * shipped.) The scalar tail
+ * runs the same ascending-j sequence. ZVX_V097_LPCSUM=0
+ * restores the previous loops (A/B toggle). */
+static AUDIO_ALWAYS_INLINE __attribute__((target("avx2,fma"))) void
+lpc_sums_avx2(const int32_t *xb, size_t bn,
+              const int16_t *coef, int order, double *sums)
+{
+    size_t i = 0;
+    int j;
+    for (; i + 16 <= bn; i += 16) {
+        __m256d a0 = _mm256_setzero_pd(), a1 = a0, a2 = a0,
+                a3 = a0;
+        for (j = 0; j < order; j++) {
+            __m256d cd = _mm256_set1_pd((double)coef[j]);
+            const int32_t *xp = xb + i - (size_t)j;
+            a0 = _mm256_fmadd_pd(
+                cd,
+                _mm256_cvtepi32_pd(_mm_loadu_si128(
+                    (const __m128i *)xp)),
+                a0);
+            a1 = _mm256_fmadd_pd(
+                cd,
+                _mm256_cvtepi32_pd(_mm_loadu_si128(
+                    (const __m128i *)(xp + 4))),
+                a1);
+            a2 = _mm256_fmadd_pd(
+                cd,
+                _mm256_cvtepi32_pd(_mm_loadu_si128(
+                    (const __m128i *)(xp + 8))),
+                a2);
+            a3 = _mm256_fmadd_pd(
+                cd,
+                _mm256_cvtepi32_pd(_mm_loadu_si128(
+                    (const __m128i *)(xp + 12))),
+                a3);
+        }
+        _mm256_storeu_pd(sums + i, a0);
+        _mm256_storeu_pd(sums + i + 4, a1);
+        _mm256_storeu_pd(sums + i + 8, a2);
+        _mm256_storeu_pd(sums + i + 12, a3);
+    }
+    for (; i + 4 <= bn; i += 4) {
+        __m256d a0 = _mm256_setzero_pd();
+        for (j = 0; j < order; j++) {
+            __m256d cd = _mm256_set1_pd((double)coef[j]);
+            a0 = _mm256_fmadd_pd(
+                cd,
+                _mm256_cvtepi32_pd(_mm_loadu_si128(
+                    (const __m128i *)(xb + i - (size_t)j))),
+                a0);
+        }
+        _mm256_storeu_pd(sums + i, a0);
+    }
+    for (; i < bn; i++) {
+        double acc = 0;
+        for (j = 0; j < order; j++)
+            acc += (double)coef[j] * (double)xb[i - (size_t)j];
+        sums[i] = acc;
+    }
+}
+
+/* Previous memory-resident form, kept for the toggle. */
+static AUDIO_ALWAYS_INLINE __attribute__((target("avx2,fma"))) void
+lpc_sums_old_avx2(const int32_t *xb, size_t bn,
+                  const int16_t *coef, int order, double *sums)
+{
+    size_t i;
+    int j;
+    for (i = 0; i < bn; i++)
+        sums[i] = 0;
+    for (j = 0; j < order; j++) {
+        __m256d cd = _mm256_set1_pd((double)coef[j]);
+        const int32_t *xp = xb - (size_t)j;
+        i = 0;
+        for (; i + 4 <= bn; i += 4)
+            _mm256_storeu_pd(
+                sums + i,
+                _mm256_fmadd_pd(
+                    cd,
+                    _mm256_cvtepi32_pd(_mm_loadu_si128(
+                        (const __m128i *)(xp + i))),
+                    _mm256_loadu_pd(sums + i)));
+        for (; i < bn; i++)
+            sums[i] += (double)coef[j] * (double)xp[i];
+    }
+}
+
+static AUDIO_ALWAYS_INLINE __attribute__((target("avx2,fma"))) void
+lpc_sums_block(const int32_t *xb, size_t bn,
+               const int16_t *coef, int order, double *sums)
+{
+    static _Thread_local int tog = -1;
+    if (tog < 0) {
+        const char *e = getenv("ZVX_V097_LPCSUM");
+        tog = !(e != NULL && e[0] == '0');
+    }
+    if (!tog)
+        lpc_sums_old_avx2(xb, bn, coef, order, sums);
+    else
+        lpc_sums_avx2(xb, bn, coef, order, sums);
+}
+
 /* AVX2/FMA clone of the LPC histogram below. Prediction
  * sums are accumulated in double over blocks of residuals:
  * every product coef*x is an integer below 2^39 in
@@ -725,31 +841,9 @@ lpc_hist_avx2(const int32_t *x, size_t n, int order, int nv,
             double sums[3][256];
             size_t be = bs + 256 < end ? bs + 256 : end;
             size_t bn = be - bs, i;
-            int j;
-            for (v = 0; v < nv; v++) {
-                for (i = 0; i < bn; i++)
-                    sums[v][i] = 0;
-                for (j = 0; j < order; j++) {
-                    __m256d cd =
-                        _mm256_set1_pd((double)coef[v][j]);
-                    const int32_t *xp =
-                        x + (size_t)order + bs - 1 - (size_t)j;
-                    i = 0;
-                    for (; i + 4 <= bn; i += 4) {
-                        __m256d xv = _mm256_cvtepi32_pd(
-                            _mm_loadu_si128(
-                                (const __m128i *)(xp + i)));
-                        _mm256_storeu_pd(
-                            sums[v] + i,
-                            _mm256_fmadd_pd(
-                                cd, xv,
-                                _mm256_loadu_pd(sums[v] + i)));
-                    }
-                    for (; i < bn; i++)
-                        sums[v][i] +=
-                            (double)coef[v][j] * (double)xp[i];
-                }
-            }
+            for (v = 0; v < nv; v++)
+                lpc_sums_block(x + (size_t)order + bs - 1, bn,
+                               coef[v], order, sums[v]);
             for (i = 0; i < bn; i++) {
                 int64_t xv = x[(size_t)order + bs + i];
                 for (v = 0; v < nv; v++) {
@@ -897,32 +991,11 @@ lpc_hist_avx2_prune(const int32_t *x, size_t n, int order, int nv,
             double sums[3][256];
             size_t be = bs + 256 < end ? bs + 256 : end;
             size_t bn = be - bs, i;
-            int j;
             for (v = 0; v < nv; v++) {
                 if (dead[v])
                     continue;
-                for (i = 0; i < bn; i++)
-                    sums[v][i] = 0;
-                for (j = 0; j < order; j++) {
-                    __m256d cd =
-                        _mm256_set1_pd((double)coef[v][j]);
-                    const int32_t *xp =
-                        x + (size_t)order + bs - 1 - (size_t)j;
-                    i = 0;
-                    for (; i + 4 <= bn; i += 4) {
-                        __m256d xv = _mm256_cvtepi32_pd(
-                            _mm_loadu_si128(
-                                (const __m128i *)(xp + i)));
-                        _mm256_storeu_pd(
-                            sums[v] + i,
-                            _mm256_fmadd_pd(
-                                cd, xv,
-                                _mm256_loadu_pd(sums[v] + i)));
-                    }
-                    for (; i < bn; i++)
-                        sums[v][i] +=
-                            (double)coef[v][j] * (double)xp[i];
-                }
+                lpc_sums_block(x + (size_t)order + bs - 1, bn,
+                               coef[v], order, sums[v]);
             }
             for (i = 0; i < bn; i++) {
                 int64_t xv = x[(size_t)order + bs + i];
@@ -1698,29 +1771,8 @@ seg_rice_lpc_avx2(bit_writer *bw, const int32_t *x,
             double sums[256];
             size_t be = bs + 256 < end ? bs + 256 : end;
             size_t bn = be - bs, i;
-            int j;
-            for (i = 0; i < bn; i++)
-                sums[i] = 0;
-            for (j = 0; j < sc->order; j++) {
-                __m256d cd =
-                    _mm256_set1_pd((double)sc->coef[j]);
-                const int32_t *xp =
-                    x + first_idx + bs - 1 - (size_t)j;
-                i = 0;
-                for (; i + 4 <= bn; i += 4) {
-                    __m256d xv = _mm256_cvtepi32_pd(
-                        _mm_loadu_si128(
-                            (const __m128i *)(xp + i)));
-                    _mm256_storeu_pd(
-                        sums + i,
-                        _mm256_fmadd_pd(
-                            cd, xv,
-                            _mm256_loadu_pd(sums + i)));
-                }
-                for (; i < bn; i++)
-                    sums[i] += (double)sc->coef[j] *
-                               (double)xp[i];
-            }
+            lpc_sums_block(x + first_idx + bs - 1, bn,
+                           sc->coef, sc->order, sums);
             for (i = 0; i < bn; i++) {
                 size_t idx = first_idx + bs + i;
                 uint64_t zz = zigzag64(
@@ -3507,24 +3559,7 @@ adapt_resid_block_avx2(const int32_t *x, size_t first_idx,
 {
     double sums[256];
     size_t i;
-    int j;
-    for (i = 0; i < bn; i++)
-        sums[i] = 0;
-    for (j = 0; j < order; j++) {
-        __m256d cd = _mm256_set1_pd((double)coef[j]);
-        const int32_t *xp = x + first_idx - 1 - (size_t)j;
-        i = 0;
-        for (; i + 4 <= bn; i += 4) {
-            __m256d xv = _mm256_cvtepi32_pd(
-                _mm_loadu_si128((const __m128i *)(xp + i)));
-            _mm256_storeu_pd(sums + i,
-                             _mm256_fmadd_pd(
-                                 cd, xv,
-                                 _mm256_loadu_pd(sums + i)));
-        }
-        for (; i < bn; i++)
-            sums[i] += (double)coef[j] * (double)xp[i];
-    }
+    lpc_sums_block(x + first_idx - 1, bn, coef, order, sums);
     for (i = 0; i < bn; i++) {
         int64_t sum = (int64_t)sums[i];
         int64_t xv = x[first_idx + i];
@@ -7955,10 +7990,91 @@ static size_t pitch_seg_trial_channel(const int32_t *x, size_t n,
     return w ? prefix + w : 0;
 }
 
+#if AUDIO_HAVE_AVX2_RT
+/* AVX2/FMA form of cand_proxy_lim for LPC candidates
+ * (v0.97, encode speed only): the sampled prediction
+ * sum_j coef[j] * x[t-1-j] is an exact integer in
+ * double (as in lpc_hist_avx2), so the reversed-
+ * coefficient dot product below -- any accumulation
+ * order -- gives the identical sum, residual, score
+ * and limit-abort point as the scalar predict_r loop.
+ * ZVX_V097_CANDPROXY=0 restores the scalar loop. */
+static __attribute__((target("avx2,fma"))) double
+cand_proxy_lim_avx2(const int32_t *x, size_t n,
+                    const adapt_cand *cd, int depth,
+                    double limit)
+{
+    size_t step = n > 8192 ? 8 : 4;
+    size_t t;
+    double score = 0;
+    double overhead = (2.0 * cd->order + 4 +
+                       (double)cd->order * depth / 8.0) *
+                      8.0 / (double)step;
+    double rcd[AUDIO_MAX_ORDER4];
+    int since_check = 0, k;
+    for (k = 0; k < cd->order; k++)
+        rcd[k] = (double)cd->coef[cd->order - 1 - k];
+    for (t = (size_t)cd->order; t < n; t += step) {
+        const int32_t *xp = x + t - (size_t)cd->order;
+        __m256d acc = _mm256_setzero_pd();
+        double sum;
+        int64_t r;
+        uint64_t m;
+        for (k = 0; k + 4 <= cd->order; k += 4)
+            acc = _mm256_fmadd_pd(
+                _mm256_loadu_pd(rcd + k),
+                _mm256_cvtepi32_pd(_mm_loadu_si128(
+                    (const __m128i *)(xp + k))),
+                acc);
+        {
+            __m128d lo = _mm256_castpd256_pd128(acc);
+            __m128d hi = _mm256_extractf128_pd(acc, 1);
+            __m128d pair = _mm_add_pd(lo, hi);
+            sum = _mm_cvtsd_f64(pair) +
+                  _mm_cvtsd_f64(_mm_shuffle_pd(pair, pair, 1));
+        }
+        for (; k < cd->order; k++)
+            sum += rcd[k] * (double)xp[k];
+        r = (int64_t)x[t] -
+            floor_shift((int64_t)sum +
+                            (cd->shift > 0
+                                 ? (1ll << (cd->shift - 1))
+                                 : 0),
+                        cd->shift);
+        m = r > 0 ? (uint64_t)r : (uint64_t)(-r);
+        if (m) {
+            int bl = bitlen64(m);
+            score += bl + (double)(m >> (bl > 3 ? bl - 3 : 0)) / 8.0;
+        } else {
+            score += 0.5;
+        }
+        if (++since_check == 64) {
+            since_check = 0;
+            if (score + overhead > limit)
+                return limit + 1.0;
+        }
+    }
+    score += overhead;
+    return score;
+}
+#endif
+
 static double cand_proxy_lim(const int32_t *x, size_t n,
                              const adapt_cand *cd, int depth,
                              double limit)
 {
+#if AUDIO_HAVE_AVX2_RT
+    if ((cd->type == 4 || cd->type == 6) && cd->order >= 8 &&
+        audio_cpu_avx2_fma()) {
+        static _Thread_local int tog = -1;
+        if (tog < 0) {
+            const char *e = getenv("ZVX_V097_CANDPROXY");
+            tog = !(e != NULL && e[0] == '0');
+        }
+        if (tog)
+            return cand_proxy_lim_avx2(x, n, cd, depth, limit);
+    }
+#endif
     size_t step = n > 8192 ? 8 : 4;
     size_t t;
     double score = 0;

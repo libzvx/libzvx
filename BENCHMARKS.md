@@ -66,7 +66,7 @@ bit-exact (sha256 of the decoded raw matches the source).
 | FFV1 | 27.87 MiB | 35.23% | — | 2.08 s | 2.28 s |
 | x264rgb lossless | 44.76 MiB | 56.59% | 1.61x | 10.85 s | 8.47 s |
 
-(ZVX size unchanged in v0.59-v0.96 -- v0.59/v0.61/v0.63/
+(ZVX size unchanged in v0.59-v0.97 -- v0.59/v0.61/v0.63/
 v0.66/v0.68/v0.70/v0.71/v0.73/v0.75/v0.78/v0.84/v0.86/v0.88 are audio
 container bumps (v33/v34/v35/v36/v37/v38/v39/v40/v41/
 v42/v43/v44/v45) with video payloads unchanged (v0.78 video encode
@@ -74,13 +74,14 @@ tile order is byte-identical LPT; v0.86 video
 proven-lower-bound scheme-costing abort is
 byte-identical; v0.88 video gate_estimates histogram
 cache is byte-identical), v0.60/v0.62/v0.64/
-v0.65/v0.67/v0.69/v0.72/v0.74/v0.76/v0.77/v0.79/v0.80/v0.81/v0.82/v0.83/v0.85/v0.87/v0.89/v0.91/v0.93/v0.94/v0.96 byte-identical
+v0.65/v0.67/v0.69/v0.72/v0.74/v0.76/v0.77/v0.79/v0.80/v0.81/v0.82/v0.83/v0.85/v0.87/v0.89/v0.91/v0.93/v0.94/v0.96/v0.97 byte-identical
 speed recovery, v0.90/v0.92/v0.95 encoder-only audio
 levels 19/20/21 with video payloads unchanged (v0.92
 video exact_cost 2-way memo + batched swaps, v0.95
-video fused exact_cost passes and v0.96 video
-center-first binary search + wide-row runner-up
-byte-identical)
+video fused exact_cost passes, v0.96 video
+center-first binary search + wide-row runner-up and
+v0.97 video lazy binary candidates + snap delta
+hoist byte-identical)
 speed recovery (v0.87: video old-mode lower-bound
 abort + abort-check granularity by row width,
 byte-identical, single-thread same-binary encode CPU
