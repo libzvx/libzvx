@@ -280,6 +280,39 @@ static int v098_hist(void)
     return tog;
 }
 
+/* v0.99 speed recovery toggles (encode speed only, each
+ * restores the v0.98 path when set to 0; read once per
+ * thread): pc<7 flag/sign parent sharing in the fused
+ * costing walks, unrolled pitch proxy walks, and the
+ * pending==0 fast emit in ae_bit. */
+static int v099_parshare7(void)
+{
+    static _Thread_local int tog = -1;
+    if (tog < 0) {
+        const char *e = getenv("ZVX_V099_PARSHARE7");
+        tog = !(e != NULL && e[0] == '0');
+    }
+    return tog;
+}
+static int v099_pitchwalk(void)
+{
+    static _Thread_local int tog = -1;
+    if (tog < 0) {
+        const char *e = getenv("ZVX_V099_PITCHWALK");
+        tog = !(e != NULL && e[0] == '0');
+    }
+    return tog;
+}
+static int v099_aeemit(void)
+{
+    static _Thread_local int tog = -1;
+    if (tog < 0) {
+        const char *e = getenv("ZVX_V099_AEEMIT");
+        tog = !(e != NULL && e[0] == '0');
+    }
+    return tog;
+}
+
 static AUDIO_ALWAYS_INLINE void hist_add2(seg_hist *h, seg_hist *ch, uint64_t v)
 {
     if (v > h->maxzz)
@@ -2314,9 +2347,15 @@ static AUDIO_ALWAYS_INLINE int adapt5_mix(int p, int pp, int c)
         }                                                             \
         for (;;) {                                                    \
             if (ae->high < 0x80000000u) {                             \
-                ae_emit_pending(ae, 0);                               \
+                if (v098 && ae->pending == 0)                         \
+                    ae_emit(ae, 0);                                   \
+                else                                                  \
+                    ae_emit_pending(ae, 0);                           \
             } else if (ae->low >= 0x80000000u) {                      \
-                ae_emit_pending(ae, 1);                               \
+                if (v098 && ae->pending == 0)                         \
+                    ae_emit(ae, 1);                                   \
+                else                                                  \
+                    ae_emit_pending(ae, 1);                           \
                 ae->low -= 0x80000000u;                               \
                 ae->high -= 0x80000000u;                              \
             } else if (ae->low >= 0x40000000u &&                      \
@@ -3727,7 +3766,7 @@ static size_t encode_channel_adaptive(const int32_t *x, size_t n,
     arith_enc ae;
     bit_writer bw;
     uint64_t cost_acc = 0, cost_pend = 0; /* ADAPT_LOOP dummies */
-    int v098 = 0;
+    int v098 = v099_aeemit(); /* ae_bit fast-emit flag */
     /* Header (type byte + LPC order/shift + coefficients)
      * must fit before anything is written: at small caps
      * fail cleanly like the Rice paths. */
@@ -4243,7 +4282,10 @@ static int NAME(const int32_t *x, size_t n, int depth,            \
     int v098 = V098;                                    \
     uint64_t acca = 0, accb = 0, pend = 0;            \
     int share_fs = share && MODEA == 4 && MODEB == 5;             \
-    uint32_t par_fs[32], par_cl[82];                              \
+    int share7 = share && v099_parshare7() &&                     \
+                 ((MODEA == 4 && MODEB == 7) ||                   \
+                  (MODEA == 5 && MODEB == 6));                    \
+    uint32_t par_fs[64], par_cl[82];                              \
     if ((size_t)ch->order > n) {                                  \
         *rcb_out = -1;                                            \
         return -1;                                                \
@@ -4283,6 +4325,8 @@ static int NAME(const int32_t *x, size_t n, int depth,            \
         cost_par_init_cl(par_cl);                                 \
         if (share_fs)                                             \
             cost_par_init_fs(par_fs, 32);                         \
+        else if (share7)                                          \
+            cost_par_init_fs(par_fs, 64);                         \
     }                                                             \
     aea.acc = aeb.acc = 0;                                        \
     aea.pending = aeb.pending = 0;                                \
@@ -4325,6 +4369,36 @@ static int NAME(const int32_t *x, size_t n, int depth,            \
                         accb += cost_bit##MODEB##_np(&aeb, &stb,          \
                             PAIR_FLAG_CTX(MODEB, pcb, pc2b),      \
                             pp, 0, 1, v098);                            \
+                } else if (share7) {                              \
+                    /* pc<7 flag/sign parents (v0.99): pca<7     \
+                     * means the previous bitlen was pca, so     \
+                     * pcb == pca and both modes visit this      \
+                     * parent entry on exactly the same          \
+                     * residuals; one shared step is exact.      \
+                     * pca==7 implies pcb>=7, and the modes'     \
+                     * entries then live apart (par_fs[7] vs      \
+                     * par_fs[8+pcb-7], sign par_fs[37+s1] vs     \
+                     * par_fs[40+(pcb-7)*3+s1]). */               \
+                    int ppa, ppb;                                 \
+                    if (pca < 7)                                  \
+                        ppa = ppb = cost_par_step(                \
+                            &par_fs[pca], 1);                     \
+                    else {                                        \
+                        ppa = livea ? cost_par_step(              \
+                                          &par_fs[7], 1)          \
+                                    : 0;                          \
+                        ppb = liveb ? cost_par_step(              \
+                                          &par_fs[1 + pcb], 1)    \
+                                    : 0;                          \
+                    }                                             \
+                    if (livea)                                    \
+                        acca += cost_bit##MODEA##_np(&aea, &sta,  \
+                            PAIR_FLAG_CTX(MODEA, pca, pc2a),      \
+                            ppa, 0, 1, v098);                     \
+                    if (liveb)                                    \
+                        accb += cost_bit##MODEB##_np(&aeb, &stb,  \
+                            PAIR_FLAG_CTX(MODEB, pcb, pc2b),      \
+                            ppb, 0, 1, v098);                     \
                 } else {                                          \
                     if (livea)                                    \
                         acca += cost_bit##MODEA(&aea, &sta,               \
@@ -4370,6 +4444,50 @@ static int NAME(const int32_t *x, size_t n, int depth,            \
                         accb += cost_bit##MODEB##_np(&aeb, &stb,          \
                             PAIR_SIGN_CTX(MODEB, pcb, pc2b),      \
                             pp, 0, r > 0, v098);                        \
+                } else if (share7) {                              \
+                    int ppa, ppb;                                 \
+                    if (pca < 7)                                  \
+                        ppa = ppb = cost_par_step(                \
+                            &par_fs[pca], 0);                     \
+                    else {                                        \
+                        ppa = livea ? cost_par_step(              \
+                                          &par_fs[7], 0)          \
+                                    : 0;                          \
+                        ppb = liveb ? cost_par_step(              \
+                                          &par_fs[1 + pcb], 0)    \
+                                    : 0;                          \
+                    }                                             \
+                    if (livea)                                    \
+                        acca += cost_bit##MODEA##_np(&aea, &sta,  \
+                            PAIR_FLAG_CTX(MODEA, pca, pc2a),      \
+                            ppa, 0, 0, v098);                     \
+                    if (liveb)                                    \
+                        accb += cost_bit##MODEB##_np(&aeb, &stb,  \
+                            PAIR_FLAG_CTX(MODEB, pcb, pc2b),      \
+                            ppb, 0, 0, v098);                     \
+                    if (pca < 7)                                  \
+                        ppa = ppb = cost_par_step(                \
+                            &par_fs[16 + pca * 3 + s1], r > 0);   \
+                    else {                                        \
+                        ppa = livea ? cost_par_step(              \
+                                          &par_fs[37 + s1],       \
+                                          r > 0)                  \
+                                    : 0;                          \
+                        ppb = liveb ? cost_par_step(              \
+                                          &par_fs[40 +            \
+                                                  (pcb - 7) * 3 + \
+                                                  s1],            \
+                                          r > 0)                  \
+                                    : 0;                          \
+                    }                                             \
+                    if (livea)                                    \
+                        acca += cost_bit##MODEA##_np(&aea, &sta,  \
+                            PAIR_SIGN_CTX(MODEA, pca, pc2a),      \
+                            ppa, 0, r > 0, v098);                 \
+                    if (liveb)                                    \
+                        accb += cost_bit##MODEB##_np(&aeb, &stb,  \
+                            PAIR_SIGN_CTX(MODEB, pcb, pc2b),      \
+                            ppb, 0, r > 0, v098);                 \
                 } else {                                          \
                     if (livea) {                                  \
                         acca += cost_bit##MODEA(&aea, &sta,               \
@@ -4731,6 +4849,7 @@ static int NAME(const int32_t *x, size_t n, int depth, \
     int zpat = 15, s1 = 1, s2 = 1, s3 = 1; \
     int64_t rbuf[256]; \
     int share = v096_parshare(); \
+    int share7 = share && v099_parshare7(); \
     int v098 = V098; \
     uint64_t acc4 = 0, acc5 = 0, acc7 = 0, acc6 = 0; \
     uint64_t pend = 0; \
@@ -4801,10 +4920,22 @@ static int NAME(const int32_t *x, size_t n, int depth, \
                     pend++; \
                 if (share) { \
                     int pp_lo = 0, pp_hi = 0; \
-                    if (live4 || live5) \
-                        pp_lo = cost_par_step(&par_lo[pc_lo], 1); \
-                    if (live7 || live6) \
-                        pp_hi = cost_par_step(&par_hi[pc_hi], 1); \
+                    if (share7 && pc_lo < 7) { \
+                        /* pc_lo<7 => pc_hi == pc_lo and all \
+                         * four modes visit this flag parent \
+                         * together (v0.99); par_hi[pc_hi] is \
+                         * then never used. */ \
+                        if (live4 || live5 || live7 || live6) \
+                            pp_lo = pp_hi = cost_par_step( \
+                                &par_lo[pc_lo], 1); \
+                    } else { \
+                        if (live4 || live5) \
+                            pp_lo = cost_par_step( \
+                                &par_lo[pc_lo], 1); \
+                        if (live7 || live6) \
+                            pp_hi = cost_par_step( \
+                                &par_hi[pc_hi], 1); \
+                    } \
                     if (live4) \
                         acc4 += cost_bit4_np(&ae4, &st4, \
                                      PAIR_FLAG_CTX(4, pc_lo, \
@@ -4862,10 +4993,18 @@ static int NAME(const int32_t *x, size_t n, int depth, \
                 pcnext_hi = bl > 11 ? 11 : bl; \
                 if (share) { \
                     int pp_lo = 0, pp_hi = 0; \
-                    if (live4 || live5) \
-                        pp_lo = cost_par_step(&par_lo[pc_lo], 0); \
-                    if (live7 || live6) \
-                        pp_hi = cost_par_step(&par_hi[pc_hi], 0); \
+                    if (share7 && pc_lo < 7) { \
+                        if (live4 || live5 || live7 || live6) \
+                            pp_lo = pp_hi = cost_par_step( \
+                                &par_lo[pc_lo], 0); \
+                    } else { \
+                        if (live4 || live5) \
+                            pp_lo = cost_par_step( \
+                                &par_lo[pc_lo], 0); \
+                        if (live7 || live6) \
+                            pp_hi = cost_par_step( \
+                                &par_hi[pc_hi], 0); \
+                    } \
                     if (live4) \
                         acc4 += cost_bit4_np(&ae4, &st4, \
                                      PAIR_FLAG_CTX(4, pc_lo, \
@@ -4886,12 +5025,21 @@ static int NAME(const int32_t *x, size_t n, int depth, \
                                      PAIR_FLAG_CTX(6, pc_hi, \
                                                    pc2_hi), \
                                      pp_hi, 0, 0, v098); \
-                    if (live4 || live5) \
-                        pp_lo = cost_par_step( \
-                            &par_lo[8 + pc_lo * 3 + s1], r > 0); \
-                    if (live7 || live6) \
-                        pp_hi = cost_par_step( \
-                            &par_hi[12 + pc_hi * 3 + s1], r > 0); \
+                    if (share7 && pc_lo < 7) { \
+                        if (live4 || live5 || live7 || live6) \
+                            pp_lo = pp_hi = cost_par_step( \
+                                &par_lo[8 + pc_lo * 3 + s1], \
+                                r > 0); \
+                    } else { \
+                        if (live4 || live5) \
+                            pp_lo = cost_par_step( \
+                                &par_lo[8 + pc_lo * 3 + s1], \
+                                r > 0); \
+                        if (live7 || live6) \
+                            pp_hi = cost_par_step( \
+                                &par_hi[12 + pc_hi * 3 + s1], \
+                                r > 0); \
+                    } \
                     if (live4) \
                         acc4 += cost_bit4_np(&ae4, &st4, \
                                      PAIR_SIGN_CTX(4, pc_lo, \
@@ -5202,7 +5350,7 @@ static size_t encode_channel_seg_adaptive(const int32_t *x,
     arith_enc ae;
     bit_writer bw;
     uint64_t cost_acc = 0, cost_pend = 0; /* SEG loop dummies */
-    int v098 = 0;
+    int v098 = v099_aeemit(); /* ae_bit fast-emit flag */
     while ((1024u << seg_code) < seg_len)
         seg_code++;
     if (cap < 1)
@@ -5572,9 +5720,10 @@ static int NAME(const int32_t *x, size_t n, \
     int zpat = 15, s1 = 1, s2 = 1, s3 = 1; \
     int64_t rbuf[256]; \
     int share = v096_parshare(); \
+    int share7 = share && v099_parshare7(); \
     int v098 = V098; \
     uint64_t acca = 0, accb = 0, pend = 0; \
-    uint32_t par_cl[82]; \
+    uint32_t par_cl[82], par_fs[64]; \
     if ((size_t)seg->cand[0].order > n) { \
         *rcb_out = -1; \
         return -1; \
@@ -5610,8 +5759,11 @@ static int NAME(const int32_t *x, size_t n, \
     } \
     adapt_init(&sta, 4); \
     adapt_init(&stb, 7); \
-    if (share) \
+    if (share) { \
         cost_par_init_cl(par_cl); \
+        if (share7) \
+            cost_par_init_fs(par_fs, 64); \
+    } \
     aea.acc = aeb.acc = 0; \
     aea.pending = aeb.pending = 0; \
     for (si3 = 0; si3 < nseg && (livea || liveb); si3++) { \
@@ -5644,12 +5796,36 @@ static int NAME(const int32_t *x, size_t n, \
                 if (r == 0) { \
                     if (v098) \
                         pend++; \
-                    if (livea) \
-                        acca += cost_bit4(&aea, &sta, pca * 16 + zpat, \
-                                  1008 + pca, 0, 1, v098); \
-                    if (liveb) \
-                        accb += cost_bit7(&aeb, &stb, pcb * 16 + zpat, \
-                                  1500 + pcb, 0, 1, v098); \
+                    if (share7) { \
+                        int ppa, ppb; \
+                        if (pca < 7) \
+                            ppa = ppb = cost_par_step( \
+                                &par_fs[pca], 1); \
+                        else { \
+                            ppa = livea ? cost_par_step( \
+                                              &par_fs[7], 1) \
+                                        : 0; \
+                            ppb = liveb ? cost_par_step( \
+                                              &par_fs[1 + pcb], \
+                                              1) \
+                                        : 0; \
+                        } \
+                        if (livea) \
+                            acca += cost_bit4_np( \
+                                &aea, &sta, pca * 16 + zpat, \
+                                ppa, 0, 1, v098); \
+                        if (liveb) \
+                            accb += cost_bit7_np( \
+                                &aeb, &stb, pcb * 16 + zpat, \
+                                ppb, 0, 1, v098); \
+                    } else { \
+                        if (livea) \
+                            acca += cost_bit4(&aea, &sta, pca * 16 + zpat, \
+                                      1008 + pca, 0, 1, v098); \
+                        if (liveb) \
+                            accb += cost_bit7(&aeb, &stb, pcb * 16 + zpat, \
+                                      1500 + pcb, 0, 1, v098); \
+                    } \
                 } else { \
                     uint64_t m = r > 0 ? (uint64_t)r \
                                        : (uint64_t)(-r); \
@@ -5663,23 +5839,76 @@ static int NAME(const int32_t *x, size_t n, \
                         pend += 2 * bl + 1; \
                     pcnexta = bl > 7 ? 7 : bl; \
                     pcnextb = bl > 11 ? 11 : bl; \
-                    if (livea) { \
-                        acca += cost_bit4(&aea, &sta, pca * 16 + zpat, \
-                                  1008 + pca, 0, 0, v098); \
-                        acca += cost_bit4(&aea, &sta, \
-                                  128 + ((pca * 3 + s1) * 3 + \
-                                         s2) * 3 + s3, \
-                                  1016 + pca * 3 + s1, 0, \
-                                  r > 0, v098); \
-                    } \
-                    if (liveb) { \
-                        accb += cost_bit7(&aeb, &stb, pcb * 16 + zpat, \
-                                  1500 + pcb, 0, 0, v098); \
-                        accb += cost_bit7(&aeb, &stb, \
-                                  192 + ((pcb * 3 + s1) * 3 + \
-                                         s2) * 3 + s3, \
-                                  1512 + pcb * 3 + s1, 0, \
-                                  r > 0, v098); \
+                    if (share7) { \
+                        int ppa, ppb; \
+                        if (pca < 7) \
+                            ppa = ppb = cost_par_step( \
+                                &par_fs[pca], 0); \
+                        else { \
+                            ppa = livea ? cost_par_step( \
+                                              &par_fs[7], 0) \
+                                        : 0; \
+                            ppb = liveb ? cost_par_step( \
+                                              &par_fs[1 + pcb], \
+                                              0) \
+                                        : 0; \
+                        } \
+                        if (livea) \
+                            acca += cost_bit4_np( \
+                                &aea, &sta, pca * 16 + zpat, \
+                                ppa, 0, 0, v098); \
+                        if (liveb) \
+                            accb += cost_bit7_np( \
+                                &aeb, &stb, pcb * 16 + zpat, \
+                                ppb, 0, 0, v098); \
+                        if (pca < 7) \
+                            ppa = ppb = cost_par_step( \
+                                &par_fs[16 + pca * 3 + s1], \
+                                r > 0); \
+                        else { \
+                            ppa = livea ? cost_par_step( \
+                                              &par_fs[37 + s1], \
+                                              r > 0) \
+                                        : 0; \
+                            ppb = liveb ? cost_par_step( \
+                                              &par_fs[40 + \
+                                                      (pcb - 7) * \
+                                                          3 + \
+                                                      s1], \
+                                              r > 0) \
+                                        : 0; \
+                        } \
+                        if (livea) \
+                            acca += cost_bit4_np( \
+                                &aea, &sta, \
+                                128 + ((pca * 3 + s1) * 3 + s2) * \
+                                    3 + s3, \
+                                ppa, 0, r > 0, v098); \
+                        if (liveb) \
+                            accb += cost_bit7_np( \
+                                &aeb, &stb, \
+                                192 + ((pcb * 3 + s1) * 3 + s2) * \
+                                    3 + s3, \
+                                ppb, 0, r > 0, v098); \
+                    } else { \
+                        if (livea) { \
+                            acca += cost_bit4(&aea, &sta, pca * 16 + zpat, \
+                                      1008 + pca, 0, 0, v098); \
+                            acca += cost_bit4(&aea, &sta, \
+                                      128 + ((pca * 3 + s1) * 3 + \
+                                             s2) * 3 + s3, \
+                                      1016 + pca * 3 + s1, 0, \
+                                      r > 0, v098); \
+                        } \
+                        if (liveb) { \
+                            accb += cost_bit7(&aeb, &stb, pcb * 16 + zpat, \
+                                      1500 + pcb, 0, 0, v098); \
+                            accb += cost_bit7(&aeb, &stb, \
+                                      192 + ((pcb * 3 + s1) * 3 + \
+                                             s2) * 3 + s3, \
+                                      1512 + pcb * 3 + s1, 0, \
+                                      r > 0, v098); \
+                        } \
                     } \
                     for (j = 0; j < bl - 1; j++) { \
                         if (share) { \
@@ -6537,6 +6766,22 @@ static uint64_t pitch_base_proxy8(const int64_t *e, size_t rs,
 {
     uint64_t sum = 0;
     size_t i;
+    if (v099_pitchwalk()) {
+        /* Four independent accumulators (v0.99): integer
+         * addition is exact and associative, so the sum is
+         * identical; only the add chain is split. */
+        uint64_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+        for (i = rs; i + 4 <= re; i += 4) {
+            s0 += pitch_proxy8(e[i]);
+            s1 += pitch_proxy8(e[i + 1]);
+            s2 += pitch_proxy8(e[i + 2]);
+            s3 += pitch_proxy8(e[i + 3]);
+        }
+        sum = (s0 + s1) + (s2 + s3);
+        for (; i < re; i++)
+            sum += pitch_proxy8(e[i]);
+        return sum;
+    }
     for (i = rs; i < re; i++)
         sum += pitch_proxy8(e[i]);
     return sum;
@@ -6547,6 +6792,58 @@ static uint64_t pitch_gain_walk8(const int64_t *e, int64_t *f,
 {
     uint64_t proxy = 0;
     size_t i;
+    if (v099_pitchwalk()) {
+        /* Head/main split + 4-wide unroll (v0.99). The
+         * recurrence values written to f are the same;
+         * the early break is checked once per 4 residuals
+         * instead of per residual, so a breaking walk may
+         * write up to 3 further (correct) f entries and
+         * return a larger partial sum -- the caller only
+         * uses a breaking return for the >= best8
+         * comparison, and f past a break is overwritten
+         * before it is read (see pitch_proxy8 comment).
+         * A completing walk returns the exact sum. */
+        size_t head = re < (size_t)lag ? re : (size_t)lag;
+        uint64_t p0 = 0, p1 = 0, p2 = 0, p3 = 0;
+        if (head < rs)
+            head = rs;
+        for (i = rs; i < head; i++) {
+            f[i] = e[i];
+            proxy += pitch_proxy8(e[i]);
+            if (proxy >= best8)
+                return proxy;
+        }
+        for (; i + 4 <= re; i += 4) {
+            int64_t f0 = e[i] - floor_shift(
+                (int64_t)q * f[i - (size_t)lag], 5);
+            int64_t f1 = e[i + 1] - floor_shift(
+                (int64_t)q * f[i + 1 - (size_t)lag], 5);
+            int64_t f2 = e[i + 2] - floor_shift(
+                (int64_t)q * f[i + 2 - (size_t)lag], 5);
+            int64_t f3 = e[i + 3] - floor_shift(
+                (int64_t)q * f[i + 3 - (size_t)lag], 5);
+            f[i] = f0;
+            f[i + 1] = f1;
+            f[i + 2] = f2;
+            f[i + 3] = f3;
+            p0 += pitch_proxy8(f0);
+            p1 += pitch_proxy8(f1);
+            p2 += pitch_proxy8(f2);
+            p3 += pitch_proxy8(f3);
+            if (proxy + (p0 + p1) + (p2 + p3) >= best8)
+                return proxy + (p0 + p1) + (p2 + p3);
+        }
+        proxy += (p0 + p1) + (p2 + p3);
+        for (; i < re; i++) {
+            int64_t fv = e[i] - floor_shift(
+                (int64_t)q * f[i - (size_t)lag], 5);
+            f[i] = fv;
+            proxy += pitch_proxy8(fv);
+            if (proxy >= best8)
+                break;
+        }
+        return proxy;
+    }
     for (i = rs; i < re; i++) {
         int64_t fv = e[i];
         if (i >= (size_t)lag)
@@ -6566,6 +6863,68 @@ static uint64_t pitch_proxy3_walk8(const int64_t *e, int64_t *f,
 {
     uint64_t proxy = 0;
     size_t i;
+    if (v099_pitchwalk()) {
+        /* As pitch_gain_walk8 (v0.99): head/main split +
+         * 4-wide unroll, break checked per 4 residuals;
+         * a breaking return is only used for the
+         * >= base8 comparison. */
+        size_t head = re < (size_t)lag + 1 ? re
+                                           : (size_t)lag + 1;
+        uint64_t p0 = 0, p1 = 0, p2 = 0, p3 = 0;
+        if (head < rs)
+            head = rs;
+        for (i = rs; i < head; i++) {
+            f[i] = e[i];
+            proxy += pitch_proxy8(e[i]);
+            if (proxy >= base8)
+                return proxy;
+        }
+        for (; i + 4 <= re; i += 4) {
+            int64_t f0 = e[i] - floor_shift(
+                (int64_t)q3[0] * f[i - (size_t)lag + 1] +
+                    (int64_t)q3[1] * f[i - (size_t)lag] +
+                    (int64_t)q3[2] * f[i - (size_t)lag - 1],
+                5);
+            f[i] = f0; /* lag may be < 4: store before use */
+            int64_t f1 = e[i + 1] - floor_shift(
+                (int64_t)q3[0] * f[i + 2 - (size_t)lag] +
+                    (int64_t)q3[1] * f[i + 1 - (size_t)lag] +
+                    (int64_t)q3[2] * f[i - (size_t)lag],
+                5);
+            f[i + 1] = f1;
+            int64_t f2 = e[i + 2] - floor_shift(
+                (int64_t)q3[0] * f[i + 3 - (size_t)lag] +
+                    (int64_t)q3[1] * f[i + 2 - (size_t)lag] +
+                    (int64_t)q3[2] * f[i + 1 - (size_t)lag],
+                5);
+            f[i + 2] = f2;
+            int64_t f3 = e[i + 3] - floor_shift(
+                (int64_t)q3[0] * f[i + 4 - (size_t)lag] +
+                    (int64_t)q3[1] * f[i + 3 - (size_t)lag] +
+                    (int64_t)q3[2] * f[i + 2 - (size_t)lag],
+                5);
+            f[i + 3] = f3;
+            p0 += pitch_proxy8(f0);
+            p1 += pitch_proxy8(f1);
+            p2 += pitch_proxy8(f2);
+            p3 += pitch_proxy8(f3);
+            if (proxy + (p0 + p1) + (p2 + p3) >= base8)
+                return proxy + (p0 + p1) + (p2 + p3);
+        }
+        proxy += (p0 + p1) + (p2 + p3);
+        for (; i < re; i++) {
+            int64_t fv = e[i] - floor_shift(
+                (int64_t)q3[0] * f[i - (size_t)lag + 1] +
+                    (int64_t)q3[1] * f[i - (size_t)lag] +
+                    (int64_t)q3[2] * f[i - (size_t)lag - 1],
+                5);
+            f[i] = fv;
+            proxy += pitch_proxy8(fv);
+            if (proxy >= base8)
+                break;
+        }
+        return proxy;
+    }
     for (i = rs; i < re; i++) {
         int64_t fv = e[i];
         if (i > (size_t)lag)

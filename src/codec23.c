@@ -7792,8 +7792,12 @@ static uint64_t exact_cost_counts_scalar(const uint32_t *counts, int nctx,
                                  count_order);
             for (j = 0; j < npresent; j++) {
                 s = present[j];
-                table_norm += (size_t)eg_bits(
-                    (uint32_t)(s - prev - 1));
+                /* v0.99 encode speed: gap EG length
+                 * from eg0_tab (eg0_tab[v] is
+                 * egk_bits(v, 0) == eg_bits(v)) instead
+                 * of the clz chain per present symbol.
+                 * Same value. */
+                table_norm += (size_t)eg0_tab[s - prev - 1];
                 if (j + 1 < npresent)
                     table_norm += eg_tab[frow[s] - 1];
                 prev = s;
@@ -7854,6 +7858,15 @@ static uint64_t exact_cost_counts_scalar(const uint32_t *counts, int nctx,
              * round are re-evaluated next round exactly as
              * the full scan does. Same moves, same row. */
             int snap_ver = 0;
+            /* v0.99 encode speed: dominant-symbol snap
+             * terms cached across symbol evaluations of
+             * this row: cc_dom is row-constant and
+             * bits_fd/eg_fd/dom_const depend only on fd,
+             * which changes only on a snap move, so they
+             * are recomputed only when fd differs from
+             * the cached value. Same integers. */
+            int fd_c = -1, bits_fd_c = 0, eg_fd_c = 0;
+            int64_t cc_dom_c = 0, dom_const_c = 0;
             for (round = 0; round < 3; round++) {
                 int moved = 0;
                 for (j = 0; j < npresent; j++) {
@@ -7872,11 +7885,27 @@ static uint64_t exact_cost_counts_scalar(const uint32_t *counts, int nctx,
                     eval_fs[j] = fs;
                     fd = opt_row[dom_s];
                     cc_s = cc[s];
-                    cc_dom = cc[dom_s];
                     bits_fs = (int)bits[fs << quant_shift];
-                    bits_fd = (int)bits[fd << quant_shift];
                     eg_fs = s == last_s ? 0 : eg_tab[fs - 1];
-                    eg_fd = dom_s == last_s ? 0 : eg_tab[fd - 1];
+                    if (fd == fd_c) {
+                        cc_dom = cc_dom_c;
+                        bits_fd = bits_fd_c;
+                        eg_fd = eg_fd_c;
+                    } else {
+                        cc_dom = cc[dom_s];
+                        bits_fd =
+                            (int)bits[fd << quant_shift];
+                        eg_fd = dom_s == last_s
+                                    ? 0
+                                    : eg_tab[fd - 1];
+                        fd_c = fd;
+                        cc_dom_c = cc_dom;
+                        bits_fd_c = bits_fd;
+                        eg_fd_c = eg_fd;
+                        dom_const_c =
+                            -cc_dom * bits_fd -
+                            (int64_t)COST_SCALE * eg_fd;
+                    }
                     if (ec_on && fs == 1 && fd >= 2 &&
                         snap_min_gt1 > 1) {
                         /* v0.91 snap-skip bound: every
@@ -7917,18 +7946,73 @@ static uint64_t exact_cost_counts_scalar(const uint32_t *counts, int nctx,
                         }
                     }
                     best_f = fs;
+                    /* eg_fs/eg_fd are already 0 for the
+                     * last symbol, so this is the same
+                     * snap_const with the dominant part
+                     * taken from the cache above. */
                     const int64_t snap_const =
-                        -cc_s * bits_fs - cc_dom * bits_fd -
-                        (int64_t)COST_SCALE *
-                            ((s == last_s ? 0 : eg_fs) +
-                             (dom_s == last_s ? 0 : eg_fd));
+                        -cc_s * bits_fs -
+                        (int64_t)COST_SCALE * eg_fs +
+                        dom_const_c;
                     const uint8_t *snap_eg_p =
                         s == last_s ? zero_eg_tab
                                     : snap_eg_u8;
                     const uint8_t *eg_dom_p =
                         dom_s == last_s ? zero_eg_tab
                                         : eg_tab;
-                    for (vi = 0; vi < nsnap; vi++) {
+                    /* v0.99 encode speed: snap candidates
+                     * two at a time (the delta computations
+                     * are independent; best updates stay in
+                     * candidate order with strict <, so
+                     * ties and the chosen candidate are
+                     * identical). The nf == fs candidate
+                     * needs no skip: its delta is exactly
+                     * 0 and best_delta <= 0, so the strict
+                     * comparison never takes it. Pairs
+                     * whose larger candidate would break
+                     * (nfd < 1) or whose smaller is out of
+                     * range (nfd > psize) fall back to the
+                     * scalar loop below. */
+                    vi = 0;
+                    while (vi + 1 < nsnap) {
+                        int nf0 = snap_vals[vi];
+                        int nf1 = snap_vals[vi + 1];
+                        int nfd0 = fd + fs - nf0;
+                        int nfd1 = fd + fs - nf1;
+                        int64_t delta0, delta1;
+                        if (nfd1 < 1)
+                            break;
+                        if (nfd0 > psize) {
+                            vi++;
+                            continue;
+                        }
+                        delta0 = snap_const +
+                            cc_s * snap_bits[vi] +
+                            cc_dom *
+                                (int64_t)bits[nfd0
+                                              << quant_shift] +
+                            (int64_t)COST_SCALE *
+                                (snap_eg_p[vi] +
+                                 eg_dom_p[nfd0 - 1]);
+                        delta1 = snap_const +
+                            cc_s * snap_bits[vi + 1] +
+                            cc_dom *
+                                (int64_t)bits[nfd1
+                                              << quant_shift] +
+                            (int64_t)COST_SCALE *
+                                (snap_eg_p[vi + 1] +
+                                 eg_dom_p[nfd1 - 1]);
+                        if (delta0 < best_delta) {
+                            best_delta = delta0;
+                            best_f = nf0;
+                        }
+                        if (delta1 < best_delta) {
+                            best_delta = delta1;
+                            best_f = nf1;
+                        }
+                        vi += 2;
+                    }
+                    for (; vi < nsnap; vi++) {
                         int nf = snap_vals[vi], nfd;
                         int64_t delta;
                         if (nf == fs)
@@ -23972,8 +24056,12 @@ static uint64_t __attribute__((aligned(64), hot,
                                  count_order);
             for (j = 0; j < npresent; j++) {
                 s = present[j];
-                table_norm += (size_t)eg_bits(
-                    (uint32_t)(s - prev - 1));
+                /* v0.99 encode speed: gap EG length
+                 * from eg0_tab (eg0_tab[v] is
+                 * egk_bits(v, 0) == eg_bits(v)) instead
+                 * of the clz chain per present symbol.
+                 * Same value. */
+                table_norm += (size_t)eg0_tab[s - prev - 1];
                 if (j + 1 < npresent)
                     table_norm += eg_tab[frow[s] - 1];
                 prev = s;
@@ -24034,6 +24122,15 @@ static uint64_t __attribute__((aligned(64), hot,
              * round are re-evaluated next round exactly as
              * the full scan does. Same moves, same row. */
             int snap_ver = 0;
+            /* v0.99 encode speed: dominant-symbol snap
+             * terms cached across symbol evaluations of
+             * this row: cc_dom is row-constant and
+             * bits_fd/eg_fd/dom_const depend only on fd,
+             * which changes only on a snap move, so they
+             * are recomputed only when fd differs from
+             * the cached value. Same integers. */
+            int fd_c = -1, bits_fd_c = 0, eg_fd_c = 0;
+            int64_t cc_dom_c = 0, dom_const_c = 0;
             for (round = 0; round < 3; round++) {
                 int moved = 0;
                 for (j = 0; j < npresent; j++) {
@@ -24052,11 +24149,27 @@ static uint64_t __attribute__((aligned(64), hot,
                     eval_fs[j] = fs;
                     fd = opt_row[dom_s];
                     cc_s = cc[s];
-                    cc_dom = cc[dom_s];
                     bits_fs = (int)bits[fs << quant_shift];
-                    bits_fd = (int)bits[fd << quant_shift];
                     eg_fs = s == last_s ? 0 : eg_tab[fs - 1];
-                    eg_fd = dom_s == last_s ? 0 : eg_tab[fd - 1];
+                    if (fd == fd_c) {
+                        cc_dom = cc_dom_c;
+                        bits_fd = bits_fd_c;
+                        eg_fd = eg_fd_c;
+                    } else {
+                        cc_dom = cc[dom_s];
+                        bits_fd =
+                            (int)bits[fd << quant_shift];
+                        eg_fd = dom_s == last_s
+                                    ? 0
+                                    : eg_tab[fd - 1];
+                        fd_c = fd;
+                        cc_dom_c = cc_dom;
+                        bits_fd_c = bits_fd;
+                        eg_fd_c = eg_fd;
+                        dom_const_c =
+                            -cc_dom * bits_fd -
+                            (int64_t)COST_SCALE * eg_fd;
+                    }
                     if (ec_on && fs == 1 && fd >= 2 &&
                         snap_min_gt1 > 1) {
                         /* v0.91 snap-skip bound: every
@@ -24097,18 +24210,73 @@ static uint64_t __attribute__((aligned(64), hot,
                         }
                     }
                     best_f = fs;
+                    /* eg_fs/eg_fd are already 0 for the
+                     * last symbol, so this is the same
+                     * snap_const with the dominant part
+                     * taken from the cache above. */
                     const int64_t snap_const =
-                        -cc_s * bits_fs - cc_dom * bits_fd -
-                        (int64_t)COST_SCALE *
-                            ((s == last_s ? 0 : eg_fs) +
-                             (dom_s == last_s ? 0 : eg_fd));
+                        -cc_s * bits_fs -
+                        (int64_t)COST_SCALE * eg_fs +
+                        dom_const_c;
                     const uint8_t *snap_eg_p =
                         s == last_s ? zero_eg_tab
                                     : snap_eg_u8;
                     const uint8_t *eg_dom_p =
                         dom_s == last_s ? zero_eg_tab
                                         : eg_tab;
-                    for (vi = 0; vi < nsnap; vi++) {
+                    /* v0.99 encode speed: snap candidates
+                     * two at a time (the delta computations
+                     * are independent; best updates stay in
+                     * candidate order with strict <, so
+                     * ties and the chosen candidate are
+                     * identical). The nf == fs candidate
+                     * needs no skip: its delta is exactly
+                     * 0 and best_delta <= 0, so the strict
+                     * comparison never takes it. Pairs
+                     * whose larger candidate would break
+                     * (nfd < 1) or whose smaller is out of
+                     * range (nfd > psize) fall back to the
+                     * scalar loop below. */
+                    vi = 0;
+                    while (vi + 1 < nsnap) {
+                        int nf0 = snap_vals[vi];
+                        int nf1 = snap_vals[vi + 1];
+                        int nfd0 = fd + fs - nf0;
+                        int nfd1 = fd + fs - nf1;
+                        int64_t delta0, delta1;
+                        if (nfd1 < 1)
+                            break;
+                        if (nfd0 > psize) {
+                            vi++;
+                            continue;
+                        }
+                        delta0 = snap_const +
+                            cc_s * snap_bits[vi] +
+                            cc_dom *
+                                (int64_t)bits[nfd0
+                                              << quant_shift] +
+                            (int64_t)COST_SCALE *
+                                (snap_eg_p[vi] +
+                                 eg_dom_p[nfd0 - 1]);
+                        delta1 = snap_const +
+                            cc_s * snap_bits[vi + 1] +
+                            cc_dom *
+                                (int64_t)bits[nfd1
+                                              << quant_shift] +
+                            (int64_t)COST_SCALE *
+                                (snap_eg_p[vi + 1] +
+                                 eg_dom_p[nfd1 - 1]);
+                        if (delta0 < best_delta) {
+                            best_delta = delta0;
+                            best_f = nf0;
+                        }
+                        if (delta1 < best_delta) {
+                            best_delta = delta1;
+                            best_f = nf1;
+                        }
+                        vi += 2;
+                    }
+                    for (; vi < nsnap; vi++) {
                         int nf = snap_vals[vi], nfd;
                         int64_t delta;
                         if (nf == fs)
