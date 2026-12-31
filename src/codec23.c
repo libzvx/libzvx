@@ -7392,7 +7392,31 @@ static uint64_t exact_cost_counts_scalar(const uint32_t *counts, int nctx,
                 best = UINT64_MAX;
                 f1_best = f1_norm;
                 table_opt = 0;
-                for (d = -2; d <= 2; d++) {
+                {
+                    /* v0.96 encode speed: evaluate the
+                     * proportional split first, then
+                     * +-1, then +-2, so the part >=
+                     * best prune can skip the far
+                     * candidates' table/small terms
+                     * when the larger count makes
+                     * their qent term alone reach the
+                     * incumbent. Exact ties keep the
+                     * original ascending-d winner via
+                     * best_d (a tie at a smaller d
+                     * replaces, exactly as the
+                     * ascending strict-< scan kept the
+                     * first attaining d; a pruned
+                     * candidate cannot tie, since its
+                     * table term alone is >= COST_SCALE
+                     * as BIN_TB_Q >= 1), so best /
+                     * f1_best / table_opt and the
+                     * bcand priority -1 are unchanged. */
+                    static const int ford[5] = {
+                        0, -1, 1, -2, 2
+                    };
+                    int oi3, best_d = 3;
+                    for (oi3 = 0; oi3 < 5; oi3++) {
+                    d = ford[oi3];
                     int f1 = fstar + d, f0;
                     uint64_t cost;
                     size_t tab_q;
@@ -7413,10 +7437,13 @@ static uint64_t exact_cost_counts_scalar(const uint32_t *counts, int nctx,
                                         << quant_shift] +
                                (uint64_t)tab_q * COST_SCALE;
                     }
-                    if (cost < best) {
+                    if (cost < best ||
+                        (cost == best && d < best_d)) {
                         best = cost;
+                        best_d = d;
                         f1_best = f1;
                         table_opt = tab_q;
+                    }
                     }
                 }
                 {
@@ -8073,6 +8100,56 @@ static uint64_t exact_cost_counts_scalar(const uint32_t *counts, int nctx,
                     int sg_pos = -1, sl_pos = -1;
                     int64_t second_gain = INT64_MIN / 4;
                     int64_t second_loss = INT64_MAX / 4;
+                    if (use_blk) {
+                        /* v0.96 encode speed: runner-ups
+                         * from the block winners instead
+                         * of a full present-list rescan.
+                         * Every block other than the
+                         * winner's contributes its cached
+                         * first-attaining winner; the
+                         * winner's own block (8 positions)
+                         * is rescanned excluding the
+                         * winner. Blocks are visited in
+                         * order with strict comparisons,
+                         * so the first position attaining
+                         * each runner-up value is exactly
+                         * the full rescan's. */
+                        int b;
+                        for (b = 0; b < nblk; b++) {
+                            int gp, lp;
+                            if (b == (bj_pos >> 3)) {
+                                int j0 = b << 3;
+                                int j1 = j0 + 8 < npresent
+                                             ? j0 + 8
+                                             : npresent;
+                                gp = -1;
+                                lp = -1;
+                                for (j = j0; j < j1; j++) {
+                                    if (j == bj_pos)
+                                        continue;
+                                    if (gp < 0 ||
+                                        gain[j] > gain[gp])
+                                        gp = j;
+                                    if (lp < 0 ||
+                                        loss[j] < loss[lp])
+                                        lp = j;
+                                }
+                            } else {
+                                gp = blk_gpos[b];
+                                lp = blk_lpos[b];
+                            }
+                            if (gp >= 0 &&
+                                gain[gp] > second_gain) {
+                                second_gain = gain[gp];
+                                sg_pos = gp;
+                            }
+                            if (lp >= 0 &&
+                                loss[lp] < second_loss) {
+                                second_loss = loss[lp];
+                                sl_pos = lp;
+                            }
+                        }
+                    } else
                     for (j = 0; j < npresent; j++) {
                         if (j != bj_pos &&
                             gain[j] > second_gain) {
@@ -23466,7 +23543,31 @@ static uint64_t __attribute__((aligned(64), hot,
                 best = UINT64_MAX;
                 f1_best = f1_norm;
                 table_opt = 0;
-                for (d = -2; d <= 2; d++) {
+                {
+                    /* v0.96 encode speed: evaluate the
+                     * proportional split first, then
+                     * +-1, then +-2, so the part >=
+                     * best prune can skip the far
+                     * candidates' table/small terms
+                     * when the larger count makes
+                     * their qent term alone reach the
+                     * incumbent. Exact ties keep the
+                     * original ascending-d winner via
+                     * best_d (a tie at a smaller d
+                     * replaces, exactly as the
+                     * ascending strict-< scan kept the
+                     * first attaining d; a pruned
+                     * candidate cannot tie, since its
+                     * table term alone is >= COST_SCALE
+                     * as BIN_TB_Q >= 1), so best /
+                     * f1_best / table_opt and the
+                     * bcand priority -1 are unchanged. */
+                    static const int ford[5] = {
+                        0, -1, 1, -2, 2
+                    };
+                    int oi3, best_d = 3;
+                    for (oi3 = 0; oi3 < 5; oi3++) {
+                    d = ford[oi3];
                     int f1 = fstar + d, f0;
                     uint64_t cost;
                     size_t tab_q;
@@ -23487,10 +23588,13 @@ static uint64_t __attribute__((aligned(64), hot,
                                         << quant_shift] +
                                (uint64_t)tab_q * COST_SCALE;
                     }
-                    if (cost < best) {
+                    if (cost < best ||
+                        (cost == best && d < best_d)) {
                         best = cost;
+                        best_d = d;
                         f1_best = f1;
                         table_opt = tab_q;
+                    }
                     }
                 }
                 {
@@ -24147,6 +24251,56 @@ static uint64_t __attribute__((aligned(64), hot,
                     int sg_pos = -1, sl_pos = -1;
                     int64_t second_gain = INT64_MIN / 4;
                     int64_t second_loss = INT64_MAX / 4;
+                    if (use_blk) {
+                        /* v0.96 encode speed: runner-ups
+                         * from the block winners instead
+                         * of a full present-list rescan.
+                         * Every block other than the
+                         * winner's contributes its cached
+                         * first-attaining winner; the
+                         * winner's own block (8 positions)
+                         * is rescanned excluding the
+                         * winner. Blocks are visited in
+                         * order with strict comparisons,
+                         * so the first position attaining
+                         * each runner-up value is exactly
+                         * the full rescan's. */
+                        int b;
+                        for (b = 0; b < nblk; b++) {
+                            int gp, lp;
+                            if (b == (bj_pos >> 3)) {
+                                int j0 = b << 3;
+                                int j1 = j0 + 8 < npresent
+                                             ? j0 + 8
+                                             : npresent;
+                                gp = -1;
+                                lp = -1;
+                                for (j = j0; j < j1; j++) {
+                                    if (j == bj_pos)
+                                        continue;
+                                    if (gp < 0 ||
+                                        gain[j] > gain[gp])
+                                        gp = j;
+                                    if (lp < 0 ||
+                                        loss[j] < loss[lp])
+                                        lp = j;
+                                }
+                            } else {
+                                gp = blk_gpos[b];
+                                lp = blk_lpos[b];
+                            }
+                            if (gp >= 0 &&
+                                gain[gp] > second_gain) {
+                                second_gain = gain[gp];
+                                sg_pos = gp;
+                            }
+                            if (lp >= 0 &&
+                                loss[lp] < second_loss) {
+                                second_loss = loss[lp];
+                                sl_pos = lp;
+                            }
+                        }
+                    } else
                     for (j = 0; j < npresent; j++) {
                         if (j != bj_pos &&
                             gain[j] > second_gain) {

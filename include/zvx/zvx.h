@@ -11,7 +11,7 @@ extern "C" {
 #endif
 
 #define ZVX_VERSION_MAJOR 0
-#define ZVX_VERSION_MINOR 95
+#define ZVX_VERSION_MINOR 96
 #define ZVX_VERSION_PATCH 0
 
 /* Magic bytes at the start of every .zvx file: "ZVX1" */
@@ -95,10 +95,34 @@ typedef struct {
 typedef struct zvx_encoder zvx_encoder;
 typedef struct zvx_decoder zvx_decoder;
 
-/* Library version as "0.95.0". */
+/* Library version as "0.96.0". */
 const char *zvx_version_string(void);
 
-/* --- Encoder (v0.95: encoder-only audio level 21, no
+/* --- Encoder (v0.96: speed recovery only, bitstream
+ * unchanged, byte-identical to v0.95 -- containers
+ * stay v45 with audio (payload v19 unchanged),
+ * v32/v3 video-only; bench sizes unchanged, footage
+ * 24,831,859 bytes, 29.94% of raw, 0.85x FFV1; audio
+ * suite level 21 5,629,524 bytes unchanged). Audio:
+ * shared parent banks in fused costing (modes 4-7
+ * share the parent-context update rule, so
+ * cost_quad4576, the fused pairs and cost_seg_pair47
+ * step one shared bank per coded bit; intervals,
+ * abort points and results identical by construction);
+ * level-21 encode 0.9416x v0.95 total paired
+ * same-binary toggle (per-signal 0.9235 live-room to
+ * 0.9768 ambient, none regressed; level 20 0.9366x;
+ * A/A control 0.9973), byte-identical at all levels
+ * 0-21, decode untouched. Video: center-first
+ * binary-row split search (part prune skips far
+ * fstar candidates, tie rule preserved) + wide-row
+ * swap runner-up from cached block winners (scalar
+ * and AVX2 copies in sync), byte-identical; texture
+ * encode CPU 0.9862 single-thread same-binary,
+ * footage neutral disclosed (0.9998-1.0057 within
+ * A/A drift), pan 1.0085 / ball 1.0036 disclosed;
+ * decode untouched.
+ * v0.95: encoder-only audio level 21, no
  * format change -- container stays v45 with audio
  * (payload v19 unchanged), v32/v3 video-only; levels
  * 0-20 byte-identical, earlier decoders read level-21
@@ -759,7 +783,7 @@ int zvx_encode_keyframe(zvx_encoder *enc, const zvx_frame *frame,
 zvx_decoder *zvx_decoder_create(void);
 void zvx_decoder_destroy(zvx_decoder *dec);
 /* Container version of the files this decoder reads: 45
- * (v0.88-v0.95 with audio; v25 payload codec for 8-bit RGB,
+ * (v0.88-v0.96 with audio; v25 payload codec for 8-bit RGB,
  * v3 payload codec for HDR/alpha -- set the stream's video
  * info with zvx_decoder_set_video_info so HDR/alpha v45
  * payloads dispatch to the v3 codec, or set version 3),
