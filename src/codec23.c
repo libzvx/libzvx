@@ -10752,11 +10752,13 @@ encode_new_fused_impl(tile_enc_job *job, size_t n,
         /* Reverse raster walk: hardware prefetchers
          * track it poorly once the pf table loads
          * interleave, so pull the packed/aux/feat lines
-         * 24 symbols ahead explicitly. */
-        if (i >= 24) {
-            ZVX_PREFETCH(packed + i - 24);
-            ZVX_PREFETCH(aux + i - 24);
-            ZVX_PREFETCH(feat + i - 24);
+         * ahead explicitly (v0.101: 48 symbols, was 24;
+         * encode CPU ~0.990x texture/footage t1
+         * same-binary, prefetch only, same bytes). */
+        if (i >= 48) {
+            ZVX_PREFETCH(packed + i - 48);
+            ZVX_PREFETCH(aux + i - 48);
+            ZVX_PREFETCH(feat + i - 48);
         }
         uint32_t pk = packed[i];
         uint32_t sym = pk & 0xffffu;
@@ -25182,11 +25184,13 @@ encode_new_fused_impl_avx2(tile_enc_job *job, size_t n,
         /* Reverse raster walk: hardware prefetchers
          * track it poorly once the pf table loads
          * interleave, so pull the packed/aux/feat lines
-         * 24 symbols ahead explicitly. */
-        if (i >= 24) {
-            ZVX_PREFETCH(packed + i - 24);
-            ZVX_PREFETCH(aux + i - 24);
-            ZVX_PREFETCH(feat + i - 24);
+         * ahead explicitly (v0.101: 48 symbols, was 24;
+         * encode CPU ~0.990x texture/footage t1
+         * same-binary, prefetch only, same bytes). */
+        if (i >= 48) {
+            ZVX_PREFETCH(packed + i - 48);
+            ZVX_PREFETCH(aux + i - 48);
+            ZVX_PREFETCH(feat + i - 48);
         }
         uint32_t pk = packed[i];
         uint32_t sym = pk & 0xffffu;

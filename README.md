@@ -11,7 +11,7 @@ decodes faster.
 
 | | |
 |---|---|
-| **Version** | v0.100 (container v45 with audio; v32/v3 video-only) |
+| **Version** | v0.101 (container v45 with audio; v32/v3 video-only) |
 | **Extension / magic** | `.zvx` / `ZVX1` |
 | **Implementation** | C11, no dependencies |
 | **License** | MIT |
@@ -255,6 +255,25 @@ ERR_BUFFER. Intra residuals are now wrapped modulo the
 alphabet size and unwrapped on decode (a no-op for every
 previously valid pixel, so bench output is unchanged);
 a correlated-noise regression test covers it.
+v0.101 is speed recovery only, bitstream unchanged, every
+output byte-identical to v0.100 (containers stay v45 with
+audio, v32/v3 video-only, payload v19 unchanged; bench sizes
+unchanged, footage 24,831,859 bytes, 29.94% of raw, 0.85x
+FFV1; audio suite level 21 5,629,524 bytes, level 20
+5,640,656 bytes, unchanged). Audio: shared context states
+in fused costing walks (pc<7 rows of pc7+pc11 pairs stepped
+once for both modes, extending v0.99 parent sharing);
+level-21 encode 0.9148x v0.100 total paired same-binary
+toggle (per-signal 0.8624-0.9910, piano24 1.0094 disclosed;
+level 20 0.9181x, A/A 0.9957), byte-identical at all levels
+0-21, decode untouched. Video: fused-encode prefetch
+distance 24 -> 48 symbols (scalar and AVX2 copies in sync),
+byte-identical; same-binary encode CPU texture 0.9901 /
+footage 0.9903 single-thread, texture default 0.9736,
+noise 0.9807, ball 0.9963, pan 1.0058 single-thread
+disclosed; decode untouched. Packed class table,
+branchless fad/sad, adaptive prefetch and histogram
+prefetch were measured slower and rejected.
 v0.100 is speed recovery only, bitstream unchanged, every
 output byte-identical to v0.99 (containers stay v45 with
 audio, v32/v3 video-only, payload v19 unchanged; bench sizes
@@ -1931,16 +1950,18 @@ ideas that were measured and rejected, is in [SPEC.md](SPEC.md).
 
 ZVX is developed in small, measured, incremental releases
 (v0.2, v0.3, …), each one benchmarked against FFV1 and lossless
-x264rgb before it ships. Current state: **v0.100** — smaller than
+x264rgb before it ships. Current state: **v0.101** — smaller than
 FFV1 on real footage (0.85×), still slower; closing the speed
-gap is the active work. (v0.100 is byte-identical speed
-recovery: audio AVX-512 pitch proxy walks, level-21
-encode 0.8850x v0.99 paired same-binary (level 20
-0.8864x, A/A 0.9876, sizes unchanged, decode
-untouched; scalar fallback without AVX-512F+DQ+CD),
-video branchless adaptive range update, texture
-encode CPU 0.9947 / footage 0.9946 single-thread
-same-binary (pan/noise slightly slower disclosed);
+gap is the active work. (v0.101 is byte-identical speed
+recovery: audio shared context states in fused
+costing walks, level-21 encode 0.9148x v0.100 paired
+same-binary (level 20 0.9181x, A/A 0.9957, sizes
+unchanged, decode untouched), video fused-encode
+prefetch distance 48, texture encode CPU 0.9901 /
+footage 0.9903 single-thread same-binary (pan
+slightly slower disclosed); v0.100 was audio AVX-512
+pitch proxy walks, level-21 encode 0.8850x, video
+branchless adaptive range update;
 v0.99 was audio pc<7 parent sharing + unrolled pitch
 proxy walks, level-21 encode 0.9776x, video cached
 dominant snap terms + unrolled snap loop; v0.98 was

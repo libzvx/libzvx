@@ -1,15 +1,16 @@
-/* zvx.c - libzvx implementation (v0.100: speed
+/* zvx.c - libzvx implementation (v0.101: speed
  * recovery, bitstream unchanged, byte-identical to
- * v0.99 -- audio AVX-512 pitch proxy walks
- * (AVX-512F+DQ+CD gated, scalar fallback), level-21
- * encode 0.8850x v0.99 paired same-binary (level 20
- * 0.8864x, A/A 0.9876, sizes unchanged, decode
- * untouched); video branchless adaptive range update
- * + always_inline context helpers, byte-identical,
- * texture encode CPU 0.9947 / footage 0.9946
- * single-thread same-binary, pan/noise slightly
- * slower disclosed; containers v45/v32/v3, payload
- * v19.
+ * v0.100 -- audio shared context states in fused
+ * costing walks, level-21 encode 0.9148x v0.100
+ * paired same-binary (level 20 0.9181x, A/A 0.9957,
+ * sizes unchanged, decode untouched); video
+ * fused-encode prefetch distance 48, byte-identical,
+ * texture encode CPU 0.9901 / footage 0.9903
+ * single-thread same-binary, pan slightly slower
+ * disclosed; containers v45/v32/v3, payload v19.
+ * v0.100: audio AVX-512 pitch proxy walks, level-21
+ * encode 0.8850x; video branchless adaptive range
+ * update, byte-identical.
  * v0.99: audio pc<7 parent sharing + unrolled pitch
  * proxy walks, level-21 encode 0.9776x; video cached
  * dominant snap terms + unrolled snap loop,
