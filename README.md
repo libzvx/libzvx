@@ -11,7 +11,7 @@ decodes faster.
 
 | | |
 |---|---|
-| **Version** | v0.99 (container v45 with audio; v32/v3 video-only) |
+| **Version** | v0.100 (container v45 with audio; v32/v3 video-only) |
 | **Extension / magic** | `.zvx` / `ZVX1` |
 | **Implementation** | C11, no dependencies |
 | **License** | MIT |
@@ -255,6 +255,27 @@ ERR_BUFFER. Intra residuals are now wrapped modulo the
 alphabet size and unwrapped on decode (a no-op for every
 previously valid pixel, so bench output is unchanged);
 a correlated-noise regression test covers it.
+v0.100 is speed recovery only, bitstream unchanged, every
+output byte-identical to v0.99 (containers stay v45 with
+audio, v32/v3 video-only, payload v19 unchanged; bench sizes
+unchanged, footage 24,831,859 bytes, 29.94% of raw, 0.85x
+FFV1; audio suite level 21 5,629,524 bytes, level 20
+5,640,656 bytes, unchanged). Audio: AVX-512 forms of the
+three pitch proxy walks (runtime-gated on AVX-512F+DQ+CD,
+v0.99 scalar walks as fallback on other CPUs);
+level-21 encode 0.8850x v0.99 total paired same-binary
+toggle (per-signal 0.7475-0.9788, none regressed; level 20
+0.8864x, none regressed; A/A control 0.9876), byte-identical
+at all levels 0-21, decode untouched. Video: branchless
+mask-arithmetic adaptive range update in the flag/sign
+streams plus always_inline scheme-context helpers,
+byte-identical; same-binary encode CPU texture 0.9947 /
+footage 0.9946 single-thread, texture default 0.9873,
+footage default 0.9706, ball 0.9976, pan 1.0079 and noise
+1.0013 single-thread disclosed; decode untouched.
+Table_norm fusion, snap dominant-term cache, small-row
+block winners and AVX-512 present-scan were measured
+slower or mixed and rejected.
 v0.99 is speed recovery only, bitstream unchanged, every
 output byte-identical to v0.98 (containers stay v45 with
 audio, v32/v3 video-only, payload v19 unchanged; bench sizes
@@ -1910,27 +1931,25 @@ ideas that were measured and rejected, is in [SPEC.md](SPEC.md).
 
 ZVX is developed in small, measured, incremental releases
 (v0.2, v0.3, …), each one benchmarked against FFV1 and lossless
-x264rgb before it ships. Current state: **v0.99** — smaller than
+x264rgb before it ships. Current state: **v0.100** — smaller than
 FFV1 on real footage (0.85×), still slower; closing the speed
-gap is the active work. (v0.99 is byte-identical speed
-recovery: audio pc<7 parent sharing + unrolled pitch
-proxy walks, level-21 encode 0.9776x v0.98 paired
-same-binary (level 20 0.9624x, A/A 1.0054, sizes
-unchanged, decode untouched), video cached dominant
-snap terms + unrolled snap loop, texture encode CPU
-0.9852 / footage 0.9891 single-thread same-binary
-(pan/ball/noise faster disclosed); v0.98 was audio
-pitch fast paths for every coupling, level-21 encode
-0.9507x, video exact batched-swap other-marginals;
-v0.97 was audio register-blocked LPC sums + AVX2
-cand_proxy, level-21 encode 0.9825x, video lazy binary
-candidates + snap delta hoist; v0.96 was audio shared
-parent banks, level-21 encode 0.9416x, video
-center-first binary split search + wide-row runner-up
-from block winners,
-texture encode CPU 0.9862 single-thread same-binary,
-footage neutral and pan/ball slightly slower
-disclosed, sizes unchanged.)
+gap is the active work. (v0.100 is byte-identical speed
+recovery: audio AVX-512 pitch proxy walks, level-21
+encode 0.8850x v0.99 paired same-binary (level 20
+0.8864x, A/A 0.9876, sizes unchanged, decode
+untouched; scalar fallback without AVX-512F+DQ+CD),
+video branchless adaptive range update, texture
+encode CPU 0.9947 / footage 0.9946 single-thread
+same-binary (pan/noise slightly slower disclosed);
+v0.99 was audio pc<7 parent sharing + unrolled pitch
+proxy walks, level-21 encode 0.9776x, video cached
+dominant snap terms + unrolled snap loop; v0.98 was
+audio pitch fast paths for every coupling, level-21
+encode 0.9507x, video exact batched-swap
+other-marginals; v0.97 was audio register-blocked LPC
+sums + AVX2 cand_proxy, level-21 encode 0.9825x,
+video lazy binary candidates + snap delta hoist,
+sizes unchanged.)
 v0.90 is encoder-only audio
 level 19 (FIR proxy trial gate 1024/2048 -> 256/512,
 exact-chosen vs level 18; container stays v45, payload

@@ -6761,11 +6761,221 @@ static AUDIO_ALWAYS_INLINE uint64_t pitch_proxy8(int64_t r)
     bl = bitlen64(m);
     return (uint64_t)(8 * bl) + (m >> (bl > 3 ? bl - 3 : 0));
 }
+
+/* AVX-512 pitch proxy walks (v0.100, encode speed only).
+ * The three pitch walks below (base proxy, 1-tap gain
+ * walk, 3-tap walk) are exact integer recurrences; with
+ * lag >= 8 (gain) / lag >= 9 (3-tap) a block of 8
+ * residuals reads only f entries before the block, so
+ * the block vectorises lane-wise with identical f
+ * values. floor_shift(v, 5) is exactly the arithmetic
+ * v >> 5 (floor division by 32), which is vpsraq.
+ * pitch_proxy8 vectorises as 8*bl + (m >> max(bl-3,0))
+ * with bl = 64 - lzcnt(m), plus 4 where m == 0 (bl = 0
+ * there, so the formula gives 0 + 4). The early break
+ * is checked once per 16 residuals instead of per
+ * residual (v0.99 checked per 4): proxy terms are
+ * positive, so a block-end sum below the incumbent
+ * means no scalar break would have fired inside the
+ * block either, a completing walk returns the exact
+ * sum, and a breaking walk returns a larger partial
+ * sum that callers use only for the >= incumbent
+ * comparison, with the extra f entries correct and
+ * overwritten before they are read. Output is
+ * byte-identical at every level.
+ * ZVX_V100_PITCHVEC=0 restores the v0.99 walks (A/B
+ * toggle; read once per thread). */
+static int v100_pitchvec(void)
+{
+    static _Thread_local int tog = -1;
+    if (tog < 0) {
+        const char *e = getenv("ZVX_V100_PITCHVEC");
+        tog = !(e != NULL && e[0] == '0');
+#if AUDIO_HAVE_AVX2_RT
+        if (tog)
+            tog = __builtin_cpu_supports("avx512f") &&
+                  __builtin_cpu_supports("avx512dq") &&
+                  __builtin_cpu_supports("avx512cd");
+#else
+        tog = 0;
+#endif
+    }
+    return tog;
+}
+#if AUDIO_HAVE_AVX2_RT
+static AUDIO_ALWAYS_INLINE
+    __attribute__((target("avx512f,avx512dq,avx512cd")))
+    __m512i pitch_proxy8_vec(__m512i r)
+{
+    __m512i m = _mm512_abs_epi64(r);
+    __m512i bl = _mm512_sub_epi64(_mm512_set1_epi64(64),
+                                  _mm512_lzcnt_epi64(m));
+    __m512i sh = _mm512_max_epi64(
+        _mm512_sub_epi64(bl, _mm512_set1_epi64(3)),
+        _mm512_setzero_si512());
+    __m512i p = _mm512_add_epi64(
+        _mm512_slli_epi64(bl, 3), _mm512_srlv_epi64(m, sh));
+    return _mm512_mask_add_epi64(
+        p, _mm512_cmpeq_epi64_mask(m, _mm512_setzero_si512()),
+        p, _mm512_set1_epi64(4));
+}
+static __attribute__((target("avx512f,avx512dq,avx512cd")))
+uint64_t pitch_base_proxy8_vec(const int64_t *e, size_t rs,
+                               size_t re)
+{
+    __m512i acc = _mm512_setzero_si512();
+    uint64_t sum;
+    size_t i = rs;
+    for (; i + 16 <= re; i += 16) {
+        acc = _mm512_add_epi64(
+            acc, pitch_proxy8_vec(_mm512_loadu_si512(e + i)));
+        acc = _mm512_add_epi64(
+            acc,
+            pitch_proxy8_vec(_mm512_loadu_si512(e + i + 8)));
+    }
+    for (; i + 8 <= re; i += 8)
+        acc = _mm512_add_epi64(
+            acc, pitch_proxy8_vec(_mm512_loadu_si512(e + i)));
+    sum = (uint64_t)_mm512_reduce_add_epi64(acc);
+    for (; i < re; i++)
+        sum += pitch_proxy8(e[i]);
+    return sum;
+}
+static __attribute__((target("avx512f,avx512dq,avx512cd")))
+uint64_t pitch_gain_walk8_vec(const int64_t *e, int64_t *f,
+                              size_t rs, size_t re, int lag,
+                              int q, uint64_t best8)
+{
+    uint64_t proxy = 0;
+    size_t i;
+    size_t head = re < (size_t)lag ? re : (size_t)lag;
+    __m512i acc = _mm512_setzero_si512();
+    __m512i qv = _mm512_set1_epi64(q);
+    if (head < rs)
+        head = rs;
+    for (i = rs; i < head; i++) {
+        f[i] = e[i];
+        proxy += pitch_proxy8(e[i]);
+        if (proxy >= best8)
+            return proxy;
+    }
+    for (; i + 16 <= re; i += 16) {
+        __m512i fv = _mm512_sub_epi64(
+            _mm512_loadu_si512(e + i),
+            _mm512_srai_epi64(
+                _mm512_mullo_epi64(
+                    qv, _mm512_loadu_si512(
+                            f + i - (size_t)lag)),
+                5));
+        _mm512_storeu_si512(f + i, fv);
+        acc = _mm512_add_epi64(acc, pitch_proxy8_vec(fv));
+        fv = _mm512_sub_epi64(
+            _mm512_loadu_si512(e + i + 8),
+            _mm512_srai_epi64(
+                _mm512_mullo_epi64(
+                    qv, _mm512_loadu_si512(
+                            f + i + 8 - (size_t)lag)),
+                5));
+        _mm512_storeu_si512(f + i + 8, fv);
+        acc = _mm512_add_epi64(acc, pitch_proxy8_vec(fv));
+        if (proxy + (uint64_t)_mm512_reduce_add_epi64(acc) >=
+            best8)
+            return proxy +
+                   (uint64_t)_mm512_reduce_add_epi64(acc);
+    }
+    if (i + 8 <= re) {
+        __m512i fv = _mm512_sub_epi64(
+            _mm512_loadu_si512(e + i),
+            _mm512_srai_epi64(
+                _mm512_mullo_epi64(
+                    qv, _mm512_loadu_si512(
+                            f + i - (size_t)lag)),
+                5));
+        _mm512_storeu_si512(f + i, fv);
+        acc = _mm512_add_epi64(acc, pitch_proxy8_vec(fv));
+        i += 8;
+        if (proxy + (uint64_t)_mm512_reduce_add_epi64(acc) >=
+            best8)
+            return proxy +
+                   (uint64_t)_mm512_reduce_add_epi64(acc);
+    }
+    proxy += (uint64_t)_mm512_reduce_add_epi64(acc);
+    for (; i < re; i++) {
+        int64_t fv = e[i] - floor_shift(
+            (int64_t)q * f[i - (size_t)lag], 5);
+        f[i] = fv;
+        proxy += pitch_proxy8(fv);
+        if (proxy >= best8)
+            break;
+    }
+    return proxy;
+}
+static __attribute__((target("avx512f,avx512dq,avx512cd")))
+uint64_t pitch_proxy3_walk8_vec(const int64_t *e, int64_t *f,
+                                size_t rs, size_t re, int lag,
+                                const int q3[3], uint64_t base8)
+{
+    uint64_t proxy = 0;
+    size_t i;
+    size_t head = re < (size_t)lag + 1 ? re : (size_t)lag + 1;
+    __m512i acc = _mm512_setzero_si512();
+    __m512i q0 = _mm512_set1_epi64(q3[0]);
+    __m512i q1 = _mm512_set1_epi64(q3[1]);
+    __m512i q2 = _mm512_set1_epi64(q3[2]);
+    if (head < rs)
+        head = rs;
+    for (i = rs; i < head; i++) {
+        f[i] = e[i];
+        proxy += pitch_proxy8(e[i]);
+        if (proxy >= base8)
+            return proxy;
+    }
+    for (; i + 8 <= re; i += 8) {
+        __m512i s = _mm512_add_epi64(
+            _mm512_add_epi64(
+                _mm512_mullo_epi64(
+                    q0, _mm512_loadu_si512(
+                            f + i - (size_t)lag + 1)),
+                _mm512_mullo_epi64(
+                    q1, _mm512_loadu_si512(
+                            f + i - (size_t)lag))),
+            _mm512_mullo_epi64(
+                q2, _mm512_loadu_si512(
+                        f + i - (size_t)lag - 1)));
+        __m512i fv = _mm512_sub_epi64(
+            _mm512_loadu_si512(e + i),
+            _mm512_srai_epi64(s, 5));
+        _mm512_storeu_si512(f + i, fv);
+        acc = _mm512_add_epi64(acc, pitch_proxy8_vec(fv));
+        if (proxy + (uint64_t)_mm512_reduce_add_epi64(acc) >=
+            base8)
+            return proxy +
+                   (uint64_t)_mm512_reduce_add_epi64(acc);
+    }
+    proxy += (uint64_t)_mm512_reduce_add_epi64(acc);
+    for (; i < re; i++) {
+        int64_t fv = e[i] - floor_shift(
+            (int64_t)q3[0] * f[i - (size_t)lag + 1] +
+                (int64_t)q3[1] * f[i - (size_t)lag] +
+                (int64_t)q3[2] * f[i - (size_t)lag - 1],
+            5);
+        f[i] = fv;
+        proxy += pitch_proxy8(fv);
+        if (proxy >= base8)
+            break;
+    }
+    return proxy;
+}
+#endif
 static uint64_t pitch_base_proxy8(const int64_t *e, size_t rs,
                                   size_t re)
 {
     uint64_t sum = 0;
     size_t i;
+#if AUDIO_HAVE_AVX2_RT
+    if (v100_pitchvec() && re - rs >= 8)
+        return pitch_base_proxy8_vec(e, rs, re);
+#endif
     if (v099_pitchwalk()) {
         /* Four independent accumulators (v0.99): integer
          * addition is exact and associative, so the sum is
@@ -6792,6 +7002,11 @@ static uint64_t pitch_gain_walk8(const int64_t *e, int64_t *f,
 {
     uint64_t proxy = 0;
     size_t i;
+#if AUDIO_HAVE_AVX2_RT
+    if (v100_pitchvec() && lag >= 8 && re - rs >= 16)
+        return pitch_gain_walk8_vec(e, f, rs, re, lag, q,
+                                    best8);
+#endif
     if (v099_pitchwalk()) {
         /* Head/main split + 4-wide unroll (v0.99). The
          * recurrence values written to f are the same;
@@ -6863,6 +7078,11 @@ static uint64_t pitch_proxy3_walk8(const int64_t *e, int64_t *f,
 {
     uint64_t proxy = 0;
     size_t i;
+#if AUDIO_HAVE_AVX2_RT
+    if (v100_pitchvec() && lag >= 9 && re - rs >= 16)
+        return pitch_proxy3_walk8_vec(e, f, rs, re, lag, q3,
+                                      base8);
+#endif
     if (v099_pitchwalk()) {
         /* As pitch_gain_walk8 (v0.99): head/main split +
          * 4-wide unroll, break checked per 4 residuals;

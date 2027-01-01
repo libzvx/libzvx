@@ -775,7 +775,7 @@ static const uint8_t flag3_hi_add[21] = {
 
 /* Scheme context from the aux-packed rich contexts plus
  * the W features (phase B / small-tile qent / staged). */
-static inline int flag_scheme_ctx_aux(int flagrich, int wmag7,
+static inline __attribute__((always_inline)) int flag_scheme_ctx_aux(int flagrich, int wmag7,
                                       int nmag3, int phase,
                                       int scheme, int wwnz,
                                       int nenez)
@@ -831,7 +831,7 @@ static inline int flag_scheme_ctx_aux(int flagrich, int wmag7,
         return scheme == 0 ? base : base * 7 + wmag7;
     }
 }
-static inline int sign_scheme_ctx_aux(int signrich, int wsign3,
+static inline __attribute__((always_inline)) int sign_scheme_ctx_aux(int signrich, int wsign3,
                                       int nnsign3, int scheme,
                                       int nmag2, int wwsign3)
 {
@@ -867,7 +867,7 @@ static inline int sign_scheme_ctx_aux(int signrich, int wsign3,
         return base * 6 + wsign3 * 2 + ((signrich % 4) == 3);
     }
 }
-static inline int mag_scheme_ctx_comp(int magbase, int prevmag6,
+static inline __attribute__((always_inline)) int mag_scheme_ctx_comp(int magbase, int prevmag6,
                                       int wmag7, int nmag3,
                                       int scheme, int phase)
 {
@@ -890,7 +890,7 @@ static inline int mag_scheme_ctx_comp(int magbase, int prevmag6,
                wmag7 * 3 + nmag3;
     return mag_s2_tab[magbase * 6 + prevmag6] + wmag7;
 }
-static inline int tail_scheme_ctx_comp(int tailctx, int grad,
+static inline __attribute__((always_inline)) int tail_scheme_ctx_comp(int tailctx, int grad,
                                        int wmag7, int nmag5,
                                        int scheme, int nwnz)
 {
@@ -11597,11 +11597,15 @@ ad_encode_tile_both_impl(tile_enc_job *job, size_t n,
                 }
                 bound = (f_range >> 12) *
                         fad_prob0_update_enc(fst->cnt, fctx, bit);
-                if (bit) {
-                    f_low += bound;
-                    f_range -= bound;
-                } else {
-                    f_range = bound;
+                /* v0.100 encode speed: branchless range
+                 * update. bit == 1: low += bound, range -=
+                 * bound; bit == 0: range = bound. The mask
+                 * form is the same integer update. */
+                {
+                    uint32_t m = (uint32_t)-(int32_t)bit;
+                    f_low += bound & m;
+                    f_range = bound +
+                              ((f_range - 2u * bound) & m);
                 }
                 if (f_range < 0x01000000u) {
                     f_range <<= 8;
@@ -11660,11 +11664,13 @@ ad_encode_tile_both_impl(tile_enc_job *job, size_t n,
                             sad_prob0_update_enc(
                                 sst->slot, sctx, pctx, div,
                                 (int)(sym & 1u));
-                    if (sym & 1u) {
-                        s_low += bound;
-                        s_range -= bound;
-                    } else {
-                        s_range = bound;
+                    /* Branchless range update, as above. */
+                    {
+                        uint32_t m =
+                            (uint32_t)-(int32_t)(sym & 1u);
+                        s_low += bound & m;
+                        s_range = bound +
+                                  ((s_range - 2u * bound) & m);
                     }
                     if (s_range < 0x01000000u) {
                         s_range <<= 8;

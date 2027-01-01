@@ -11,7 +11,7 @@ extern "C" {
 #endif
 
 #define ZVX_VERSION_MAJOR 0
-#define ZVX_VERSION_MINOR 99
+#define ZVX_VERSION_MINOR 100
 #define ZVX_VERSION_PATCH 0
 
 /* Magic bytes at the start of every .zvx file: "ZVX1" */
@@ -95,31 +95,29 @@ typedef struct {
 typedef struct zvx_encoder zvx_encoder;
 typedef struct zvx_decoder zvx_decoder;
 
-/* Library version as "0.99.0". */
+/* Library version as "0.100.0". */
 const char *zvx_version_string(void);
 
-/* --- Encoder (v0.99: speed recovery only, bitstream
- * unchanged, byte-identical to v0.98 -- containers
+/* --- Encoder (v0.100: speed recovery only, bitstream
+ * unchanged, byte-identical to v0.99 -- containers
  * stay v45 with audio (payload v19 unchanged),
  * v32/v3 video-only; bench sizes unchanged, footage
  * 24,831,859 bytes, 29.94% of raw, 0.85x FFV1; audio
  * suite level 21 5,629,524 bytes unchanged). Audio:
- * pc<7 flag/sign parent sharing in fused costing +
- * unrolled pitch proxy walks + pending==0 fast emit;
- * level-21 encode 0.9776x v0.98 total paired
- * same-binary toggle (per-signal 0.9514-0.9977,
- * rock/speech16 disclosed, level 20 0.9624x,
- * A/A 1.0054), byte-identical at all levels 0-21,
- * decode untouched. Video: cached dominant snap
- * terms + unrolled snap loop + table gap EG length
- * (scalar and AVX2 copies in sync), byte-identical;
- * texture encode CPU 0.9852 / footage 0.9891
- * single-thread same-binary, pan/ball/noise faster
- * disclosed; decode untouched.
- * v0.98: speed recovery only, bitstream unchanged,
- * byte-identical to v0.97 -- audio pitch fast paths
- * for every coupling, level-21 encode 0.9507x; video
- * exact batched-swap other-marginals.
+ * AVX-512 pitch proxy walks (AVX-512F+DQ+CD gated,
+ * scalar fallback); level-21 encode 0.8850x v0.99
+ * total paired same-binary toggle (per-signal
+ * 0.7475-0.9788, none regressed, level 20 0.8864x,
+ * A/A 0.9876), byte-identical at all levels 0-21,
+ * decode untouched. Video: branchless adaptive range
+ * update + always_inline context helpers,
+ * byte-identical; texture encode CPU 0.9947 /
+ * footage 0.9946 single-thread same-binary, pan/noise
+ * slightly slower disclosed; decode untouched.
+ * v0.99: speed recovery only, bitstream unchanged,
+ * byte-identical to v0.98 -- audio pc<7 parent sharing
+ * + unrolled pitch proxy walks, level-21 encode
+ * 0.9776x; video cached dominant snap terms.
  * (v0.95: encoder-only audio level 21, no
  * format change -- container stays v45 with audio
  * (payload v19 unchanged), v32/v3 video-only; levels
@@ -781,7 +779,7 @@ int zvx_encode_keyframe(zvx_encoder *enc, const zvx_frame *frame,
 zvx_decoder *zvx_decoder_create(void);
 void zvx_decoder_destroy(zvx_decoder *dec);
 /* Container version of the files this decoder reads: 45
- * (v0.88-v0.99 with audio; v25 payload codec for 8-bit RGB,
+ * (v0.88-v0.100 with audio; v25 payload codec for 8-bit RGB,
  * v3 payload codec for HDR/alpha -- set the stream's video
  * info with zvx_decoder_set_video_info so HDR/alpha v45
  * payloads dispatch to the v3 codec, or set version 3),

@@ -1,17 +1,19 @@
-/* zvx.c - libzvx implementation (v0.99: speed recovery,
- * bitstream unchanged, byte-identical to v0.98 --
- * audio pc<7 parent sharing in fused costing +
- * unrolled pitch proxy walks, level-21 encode
- * 0.9776x v0.98 paired same-binary (level 20 0.9624x,
- * A/A 1.0054, sizes unchanged, decode untouched);
- * video cached dominant snap terms + unrolled snap
- * loop, byte-identical, texture encode CPU 0.9852 /
- * footage 0.9891 single-thread same-binary,
- * pan/ball/noise faster disclosed; containers
- * v45/v32/v3, payload v19.
- * v0.98: audio pitch fast paths for every coupling,
- * level-21 encode 0.9507x; video exact batched-swap
- * other-marginals, byte-identical.
+/* zvx.c - libzvx implementation (v0.100: speed
+ * recovery, bitstream unchanged, byte-identical to
+ * v0.99 -- audio AVX-512 pitch proxy walks
+ * (AVX-512F+DQ+CD gated, scalar fallback), level-21
+ * encode 0.8850x v0.99 paired same-binary (level 20
+ * 0.8864x, A/A 0.9876, sizes unchanged, decode
+ * untouched); video branchless adaptive range update
+ * + always_inline context helpers, byte-identical,
+ * texture encode CPU 0.9947 / footage 0.9946
+ * single-thread same-binary, pan/noise slightly
+ * slower disclosed; containers v45/v32/v3, payload
+ * v19.
+ * v0.99: audio pc<7 parent sharing + unrolled pitch
+ * proxy walks, level-21 encode 0.9776x; video cached
+ * dominant snap terms + unrolled snap loop,
+ * byte-identical.
  * v0.95: encoder-only
  * audio level 21, no format change -- extra LPC
  * candidates from a widened analysis pool; suite
