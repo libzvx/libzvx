@@ -18,6 +18,7 @@
 #include <string.h>
 #if (defined(__x86_64__) || defined(__i386__)) && \
     (defined(__GNUC__) || defined(__clang__))
+#include <cpuid.h>
 #include <immintrin.h>
 #define AUDIO_HAVE_AVX2_RT 1
 #else
@@ -259,6 +260,90 @@ static AUDIO_ALWAYS_INLINE void seg_hist_init(seg_hist *h, size_t n)
     memset(h, 0, sizeof(*h));
     h->n = n;
 }
+
+#if AUDIO_HAVE_AVX2_RT
+/* Packed PDEP histograms (v0.102, encode speed only).
+ * hist_add1/hist_add2 add each zz bit into cnt[j] with
+ * up to 16 memory RMWs per histogram; the _hp clones of
+ * the histogram loops below (fixed_hist, fixed_hist_prune,
+ * lpc_hist_avx2, lpc_hist_avx2_prune) instead accumulate
+ * four 16-bit counters per 64-bit word with PDEP (bit j
+ * of zz deposited at field j%4 of word j/4) and flush
+ * the packed words into cnt[] once per 256-residual
+ * block (a block adds at most 256 to any counter, far
+ * below the 16-bit field limit). Counts, maxzz, excess,
+ * context chains and every prune decision are identical,
+ * so output is byte-identical at every level. Needs BMI2
+ * at runtime; other CPUs keep the v0.101 path. AMD Zen1/
+ * Zen2 (family 0x17) also keep the v0.101 path: PDEP is
+ * microcoded there and would regress encode.
+ * ZVX_V102_HISTPACK=0 disables it. */
+static int v102_histpack(void)
+{
+    static _Thread_local int tog = -1;
+    if (tog < 0) {
+        const char *e = getenv("ZVX_V102_HISTPACK");
+        tog = !(e != NULL && e[0] == '0') &&
+              __builtin_cpu_supports("bmi2");
+        if (tog) {
+            unsigned int eax, ebx, ecx, edx;
+            if (__get_cpuid(0, &eax, &ebx, &ecx, &edx) &&
+                ebx == 0x68747541u && edx == 0x69746e65u &&
+                ecx == 0x444d4163u && eax >= 1 &&
+                __get_cpuid(1, &eax, &ebx, &ecx, &edx)) {
+                unsigned int fam = (eax >> 8) & 0xfu;
+                if (fam == 0xfu)
+                    fam += (eax >> 20) & 0xffu;
+                if (fam == 0x17u)
+                    tog = 0;
+            }
+        }
+    }
+    return tog;
+}
+typedef struct {
+    uint64_t w[9]; /* counters 4w..4w+3 in 16-bit fields */
+    uint64_t maxzz;
+} histpack;
+static AUDIO_ALWAYS_INLINE __attribute__((target("bmi2"))) void
+histpack_add(histpack *p, uint64_t zz)
+{
+    if (zz > p->maxzz)
+        p->maxzz = zz;
+    p->w[0] += _pdep_u64(zz, 0x0001000100010001ull);
+    if (zz >= 16) {
+        p->w[1] += _pdep_u64(zz >> 4, 0x0001000100010001ull);
+        if (zz >= 256) {
+            p->w[2] += _pdep_u64(zz >> 8, 0x0001000100010001ull);
+            p->w[3] += _pdep_u64(zz >> 12, 0x0001000100010001ull);
+            if (zz >= 65536) {
+                int w;
+                for (w = 4; w < 9; w++)
+                    p->w[w] += _pdep_u64(
+                        zz >> (4 * w), 0x0001000100010001ull);
+            }
+        }
+    }
+}
+/* Merge packed counters into h and reset. Callers flush
+ * at least every 65535 adds (the 16-bit field limit);
+ * the loops below flush every 256 residuals. */
+static AUDIO_ALWAYS_INLINE void histpack_flush(histpack *p,
+                                               seg_hist *h)
+{
+    int words = (bitlen64(p->maxzz) + 3) / 4;
+    int w, f;
+    if (p->maxzz > h->maxzz)
+        h->maxzz = p->maxzz;
+    for (w = 0; w < words; w++) {
+        uint64_t pw = p->w[w];
+        for (f = 0; f < 4; f++)
+            h->cnt[4 * w + f] +=
+                (uint32_t)(pw >> (16 * f)) & 0xffffu;
+    }
+    memset(p, 0, sizeof(*p));
+}
+#endif
 
 /* Add zz to a segment histogram and a context histogram in
  * one set-bit pass (the two histograms always receive the
@@ -604,10 +689,26 @@ static size_t seg_start(size_t rn, int s, int nseg)
  * histograms ctx[0..4). Residuals are the same values
  * predict() produces sample by sample, in raster order, so
  * the previous-residual context chain is exact. */
+#if AUDIO_HAVE_AVX2_RT
+static void fixed_hist_hp(const int32_t *x, size_t n, int type,
+                          int nseg, seg_hist *seg,
+                          seg_hist ctx[4]);
+static int fixed_hist_prune_hp(const int32_t *x, size_t n,
+                               int type, int nseg,
+                               seg_hist *seg,
+                               uint64_t excess_limit,
+                               uint64_t hist_limit);
+#endif
 static void fixed_hist(const int32_t *x, size_t n, int type,
                        int nseg, seg_hist *seg, seg_hist ctx[4])
 {
     size_t rn = n - (size_t)type;
+#if AUDIO_HAVE_AVX2_RT
+    if (v102_histpack()) {
+        fixed_hist_hp(x, n, type, nseg, seg, ctx);
+        return;
+    }
+#endif
     int prev_ctx = 0; /* ctx_of(0) */
     int s, c;
     for (c = 0; c < 4; c++)
@@ -696,6 +797,11 @@ static int fixed_hist_prune(const int32_t *x, size_t n, int type,
                             uint64_t hist_limit)
 {
     size_t rn = n - (size_t)type;
+#if AUDIO_HAVE_AVX2_RT
+    if (v102_histpack())
+        return fixed_hist_prune_hp(x, n, type, nseg, seg,
+                                   excess_limit, hist_limit);
+#endif
     uint64_t excess = 0, seg_lb = 0;
     int s;
     for (s = 0; s < nseg; s++) {
@@ -735,6 +841,96 @@ static int fixed_hist_prune(const int32_t *x, size_t n, int type,
     }
     return 0;
 }
+
+
+#if AUDIO_HAVE_AVX2_RT
+/* Packed-histogram clones of fixed_hist/fixed_hist_prune
+ * (see v102_histpack); residual sequence, context chain,
+ * excess and prune checks at the same residuals. */
+#define FIXED_ZZ(TYPE, I)                                             \
+    ((TYPE) == 0   ? zigzag64(x[I])                                   \
+     : (TYPE) == 1 ? zigzag64((int64_t)x[(I) + 1] - x[I])             \
+     : (TYPE) == 2 ? zigzag64((int64_t)x[(I) + 2] -                   \
+                              2 * (int64_t)x[(I) + 1] + x[I])         \
+                   : zigzag64((int64_t)x[(I) + 3] -                   \
+                              3 * (int64_t)x[(I) + 2] +               \
+                              3 * (int64_t)x[(I) + 1] - x[I]))
+static __attribute__((target("bmi2"))) void
+fixed_hist_hp(const int32_t *x, size_t n, int type, int nseg,
+              seg_hist *seg, seg_hist ctx[4])
+{
+    size_t rn = n - (size_t)type;
+    int prev_ctx = 0;
+    int s, c;
+    histpack hpctx[4] = { { { 0 }, 0 } };
+    for (c = 0; c < 4; c++)
+        seg_hist_init(&ctx[c], 0);
+    for (s = 0; s < nseg; s++) {
+        size_t start = seg_start(rn, s, nseg);
+        size_t end = seg_start(rn, s + 1, nseg);
+        size_t bs;
+        seg_hist *h = &seg[s];
+        histpack hp = { { 0 }, 0 };
+        seg_hist_init(h, end - start);
+        for (bs = start; bs < end; bs += 256) {
+            size_t be = bs + 256 < end ? bs + 256 : end;
+            size_t i;
+            for (i = bs; i < be; i++) {
+                uint64_t zz = FIXED_ZZ(type, i);
+                histpack_add(&hp, zz);
+                histpack_add(&hpctx[prev_ctx], zz);
+                ctx[prev_ctx].n++;
+                prev_ctx = bitlen64(zz) >> 1;
+                if (prev_ctx > 3)
+                    prev_ctx = 3;
+            }
+            histpack_flush(&hp, h);
+            for (c = 0; c < 4; c++)
+                histpack_flush(&hpctx[c], &ctx[c]);
+        }
+        seg_hist_finish(h);
+    }
+    for (c = 0; c < 4; c++)
+        seg_hist_finish(&ctx[c]);
+}
+static __attribute__((target("bmi2"))) int
+fixed_hist_prune_hp(const int32_t *x, size_t n, int type,
+                    int nseg, seg_hist *seg,
+                    uint64_t excess_limit, uint64_t hist_limit)
+{
+    size_t rn = n - (size_t)type;
+    uint64_t excess = 0, seg_lb = 0;
+    int s;
+    for (s = 0; s < nseg; s++) {
+        size_t start = seg_start(rn, s, nseg);
+        size_t end = seg_start(rn, s + 1, nseg);
+        size_t bs;
+        seg_hist *h = &seg[s];
+        histpack hp = { { 0 }, 0 };
+        seg_hist_init(h, end - start);
+        for (bs = start; bs < end; bs += 256) {
+            size_t be = bs + 256 < end ? bs + 256 : end;
+            size_t i;
+            for (i = bs; i < be; i++) {
+                uint64_t zz = FIXED_ZZ(type, i);
+                histpack_add(&hp, zz);
+                excess += (uint64_t)bitlen64(zz);
+                if ((i & 255) == 255 && excess >= excess_limit)
+                    return 1;
+            }
+            histpack_flush(&hp, h);
+        }
+        seg_hist_finish(h);
+        if (excess >= excess_limit)
+            return 1;
+        seg_lb += hist_min_bits(h);
+        if (seg_lb + (uint64_t)(rn - end) >= hist_limit)
+            return 1;
+    }
+    return 0;
+}
+#undef FIXED_ZZ
+#endif
 
 /* Fold the residuals of nv (1..3) shift variants of one LPC
  * order into seg[v][0..nseg) and ctx[v][0..4), sharing the
@@ -796,6 +992,7 @@ static inline int audio_cpu_avx512f(void)
         cached = __builtin_cpu_supports("avx512f");
     return cached;
 }
+
 
 
 /* Register-blocked LPC prediction-sum blocks (v0.97,
@@ -968,6 +1165,61 @@ lpc_hist_avx2(const int32_t *x, size_t n, int order, int nv,
         for (c = 0; c < 4; c++)
             seg_hist_finish(&ctx[v][c]);
 }
+
+static __attribute__((target("avx2,fma,bmi2"))) void
+lpc_hist_avx2_hp(const int32_t *x, size_t n, int order, int nv,
+                 const int16_t coef[3][AUDIO_MAX_ORDER],
+                 const int shift[3], int nseg,
+                 seg_hist seg[3][8], seg_hist ctx[3][4])
+{
+    size_t rn = n - (size_t)order;
+    int prev_ctx[3] = { 0, 0, 0 };
+    int s, v, c;
+    histpack hpctx[3][4] = { { { { 0 }, 0 } } };
+    for (v = 0; v < nv; v++)
+        for (c = 0; c < 4; c++)
+            seg_hist_init(&ctx[v][c], 0);
+    for (s = 0; s < nseg; s++) {
+        size_t start = seg_start(rn, s, nseg);
+        size_t end = seg_start(rn, s + 1, nseg);
+        size_t bs;
+        for (v = 0; v < nv; v++)
+            seg_hist_init(&seg[v][s], end - start);
+        for (bs = start; bs < end; bs += 256) {
+            double sums[3][256];
+            histpack hp[3] = { { { 0 }, 0 } };
+            size_t be = bs + 256 < end ? bs + 256 : end;
+            size_t bn = be - bs, i;
+            for (v = 0; v < nv; v++)
+                lpc_sums_block(x + (size_t)order + bs - 1, bn,
+                               coef[v], order, sums[v]);
+            for (i = 0; i < bn; i++) {
+                int64_t xv = x[(size_t)order + bs + i];
+                for (v = 0; v < nv; v++) {
+                    uint64_t zz = zigzag64(
+                        xv - floor_shift((int64_t)sums[v][i],
+                                         shift[v]));
+                    histpack_add(&hp[v], zz);
+                    histpack_add(&hpctx[v][prev_ctx[v]], zz);
+                    ctx[v][prev_ctx[v]].n++;
+                    prev_ctx[v] = bitlen64(zz) >> 1;
+                    if (prev_ctx[v] > 3)
+                        prev_ctx[v] = 3;
+                }
+            }
+            for (v = 0; v < nv; v++) {
+                histpack_flush(&hp[v], &seg[v][s]);
+                for (c = 0; c < 4; c++)
+                    histpack_flush(&hpctx[v][c], &ctx[v][c]);
+            }
+        }
+        for (v = 0; v < nv; v++)
+            seg_hist_finish(&seg[v][s]);
+    }
+    for (v = 0; v < nv; v++)
+        for (c = 0; c < 4; c++)
+            seg_hist_finish(&ctx[v][c]);
+}
 #endif
 
 static void lpc_hist(const int32_t *x, size_t n, int order,
@@ -979,8 +1231,12 @@ static void lpc_hist(const int32_t *x, size_t n, int order,
     int s, v;
 #if AUDIO_HAVE_AVX2_RT
     if (audio_cpu_avx2_fma()) {
-        lpc_hist_avx2(x, n, order, nv, coef, shift, nseg, seg,
-                      ctx);
+        if (v102_histpack())
+            lpc_hist_avx2_hp(x, n, order, nv, coef, shift,
+                             nseg, seg, ctx);
+        else
+            lpc_hist_avx2(x, n, order, nv, coef, shift, nseg,
+                          seg, ctx);
         return;
     }
 #endif
@@ -1132,6 +1388,80 @@ lpc_hist_avx2_prune(const int32_t *x, size_t n, int order, int nv,
     for (v = 0; v < nv; v++)
         pruned_out[v] = dead[v];
 }
+
+static __attribute__((target("avx2,fma,bmi2"))) void
+lpc_hist_avx2_prune_hp(const int32_t *x, size_t n, int order,
+                       int nv,
+                       const int16_t coef[3][AUDIO_MAX_ORDER],
+                       const int shift[3], int nseg,
+                       seg_hist seg[3][8],
+                       const uint64_t excess_limit[3],
+                       const uint64_t hist_limit[3],
+                       int pruned_out[3])
+{
+    size_t rn = n - (size_t)order;
+    uint64_t excess[3] = { 0, 0, 0 };
+    uint64_t seg_lb[3] = { 0, 0, 0 };
+    int dead[3] = { 0, 0, 0 };
+    int alive = 0;
+    int s, v;
+    for (v = 0; v < nv; v++) {
+        dead[v] = excess_limit[v] == 0;
+        alive += !dead[v];
+    }
+    for (s = 0; s < nseg && alive > 0; s++) {
+        size_t start = seg_start(rn, s, nseg);
+        size_t end = seg_start(rn, s + 1, nseg);
+        size_t bs;
+        for (v = 0; v < nv; v++)
+            seg_hist_init(&seg[v][s], end - start);
+        for (bs = start; bs < end && alive > 0; bs += 256) {
+            double sums[3][256];
+            histpack hp[3] = { { { 0 }, 0 } };
+            size_t be = bs + 256 < end ? bs + 256 : end;
+            size_t bn = be - bs, i;
+            for (v = 0; v < nv; v++) {
+                if (dead[v])
+                    continue;
+                lpc_sums_block(x + (size_t)order + bs - 1, bn,
+                               coef[v], order, sums[v]);
+            }
+            for (i = 0; i < bn; i++) {
+                int64_t xv = x[(size_t)order + bs + i];
+                for (v = 0; v < nv; v++) {
+                    uint64_t zz;
+                    if (dead[v])
+                        continue;
+                    zz = zigzag64(
+                        xv - floor_shift((int64_t)sums[v][i],
+                                         shift[v]));
+                    histpack_add(&hp[v], zz);
+                    excess[v] += (uint64_t)bitlen64(zz);
+                }
+            }
+            for (v = 0; v < nv; v++)
+                if (!dead[v])
+                    histpack_flush(&hp[v], &seg[v][s]);
+            for (v = 0; v < nv; v++)
+                if (!dead[v] && excess[v] >= excess_limit[v]) {
+                    dead[v] = 1;
+                    alive--;
+                }
+        }
+        for (v = 0; v < nv; v++)
+            seg_hist_finish(&seg[v][s]);
+        for (v = 0; v < nv; v++)
+            if (!dead[v] &&
+                (seg_lb[v] += hist_min_bits(&seg[v][s])) +
+                        (uint64_t)(rn - end) >=
+                    hist_limit[v]) {
+                dead[v] = 1;
+                alive--;
+            }
+    }
+    for (v = 0; v < nv; v++)
+        pruned_out[v] = dead[v];
+}
 #endif
 
 static void lpc_hist_prune(const int32_t *x, size_t n, int order,
@@ -1147,9 +1477,15 @@ static void lpc_hist_prune(const int32_t *x, size_t n, int order,
     int s, v;
 #if AUDIO_HAVE_AVX2_RT
     if (audio_cpu_avx2_fma()) {
-        lpc_hist_avx2_prune(x, n, order, nv, coef, shift, nseg,
-                            seg, excess_limit, hist_limit,
-                            pruned_out);
+        if (v102_histpack())
+            lpc_hist_avx2_prune_hp(x, n, order, nv, coef,
+                                   shift, nseg, seg,
+                                   excess_limit, hist_limit,
+                                   pruned_out);
+        else
+            lpc_hist_avx2_prune(x, n, order, nv, coef, shift,
+                                nseg, seg, excess_limit,
+                                hist_limit, pruned_out);
         return;
     }
 #endif

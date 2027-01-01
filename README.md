@@ -11,7 +11,7 @@ decodes faster.
 
 | | |
 |---|---|
-| **Version** | v0.101 (container v45 with audio; v32/v3 video-only) |
+| **Version** | v0.102 (container v45 with audio; v32/v3 video-only) |
 | **Extension / magic** | `.zvx` / `ZVX1` |
 | **Implementation** | C11, no dependencies |
 | **License** | MIT |
@@ -255,6 +255,30 @@ ERR_BUFFER. Intra residuals are now wrapped modulo the
 alphabet size and unwrapped on decode (a no-op for every
 previously valid pixel, so bench output is unchanged);
 a correlated-noise regression test covers it.
+v0.102 is speed recovery only, bitstream unchanged, every
+output byte-identical to v0.101 (containers stay v45 with
+audio, v32/v3 video-only, payload v19 unchanged; bench sizes
+unchanged, footage 24,831,859 bytes, 29.94% of raw, 0.85x
+FFV1; audio suite level 21 5,629,524 bytes, level 20
+5,640,656 bytes, unchanged). Audio: packed PDEP histograms
+in the four Rice-costing histogram loops (four 16-bit
+counters per 64-bit word, flushed every 256 residuals;
+BMI2-gated with v0.101 fallback, decoder untouched);
+level-21 encode 0.9874x v0.101 total paired same-binary
+toggle (per-signal 0.9776-0.9993, none regressed; level 20
+0.9803x, A/A 0.9977), byte-identical at all levels 0-21.
+AMD Zen1/Zen2 (family 0x17), where PDEP is
+microcoded, are gated off and keep the v0.101 path.
+Video: linear-form nonzero-symbol histogram indices
+in new_mode_emit (flag increments keep the nested form;
+full-linear measured footage +1.4% and rejected) plus
+adaptive-trial trims (branchless range update in the
+separate sign/flag impls, multiply-free parent contexts
+for sign schemes 3/7/8), byte-identical; same-binary
+encode CPU pan 0.9886, footage 0.9947 (linear) / 0.9899
+(adaptive trims), texture ~1.00, ball 1.0001, noise 1.0054
+disclosed (host contended, A/A 1.0093, so ~1% effects are
+directional); decode untouched.
 v0.101 is speed recovery only, bitstream unchanged, every
 output byte-identical to v0.100 (containers stay v45 with
 audio, v32/v3 video-only, payload v19 unchanged; bench sizes
@@ -1950,16 +1974,19 @@ ideas that were measured and rejected, is in [SPEC.md](SPEC.md).
 
 ZVX is developed in small, measured, incremental releases
 (v0.2, v0.3, …), each one benchmarked against FFV1 and lossless
-x264rgb before it ships. Current state: **v0.101** — smaller than
+x264rgb before it ships. Current state: **v0.102** — smaller than
 FFV1 on real footage (0.85×), still slower; closing the speed
-gap is the active work. (v0.101 is byte-identical speed
-recovery: audio shared context states in fused
-costing walks, level-21 encode 0.9148x v0.100 paired
-same-binary (level 20 0.9181x, A/A 0.9957, sizes
-unchanged, decode untouched), video fused-encode
-prefetch distance 48, texture encode CPU 0.9901 /
-footage 0.9903 single-thread same-binary (pan
-slightly slower disclosed); v0.100 was audio AVX-512
+gap is the active work. (v0.102 is byte-identical speed
+recovery: audio packed PDEP histograms in Rice
+costing, level-21 encode 0.9874x v0.101 paired
+same-binary (level 20 0.9803x, A/A 0.9977, sizes
+unchanged, decode untouched), video linear-form
+histogram indices + adaptive-trial trims, pan
+encode CPU 0.9886 same-binary (noise slightly
+slower disclosed, host contended); v0.101 was
+audio shared context states in fused costing
+walks, level-21 encode 0.9148x, video fused-encode
+prefetch distance 48; v0.100 was audio AVX-512
 pitch proxy walks, level-21 encode 0.8850x, video
 branchless adaptive range update;
 v0.99 was audio pc<7 parent sharing + unrolled pitch

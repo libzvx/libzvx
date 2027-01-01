@@ -1,13 +1,16 @@
-/* zvx.c - libzvx implementation (v0.101: speed
+/* zvx.c - libzvx implementation (v0.102: speed
  * recovery, bitstream unchanged, byte-identical to
- * v0.100 -- audio shared context states in fused
- * costing walks, level-21 encode 0.9148x v0.100
- * paired same-binary (level 20 0.9181x, A/A 0.9957,
- * sizes unchanged, decode untouched); video
- * fused-encode prefetch distance 48, byte-identical,
- * texture encode CPU 0.9901 / footage 0.9903
- * single-thread same-binary, pan slightly slower
- * disclosed; containers v45/v32/v3, payload v19.
+ * v0.101 -- audio packed PDEP histograms in Rice
+ * costing, level-21 encode 0.9874x v0.101 paired
+ * same-binary (level 20 0.9803x, A/A 0.9977, sizes
+ * unchanged, decode untouched); video linear-form
+ * histogram indices + adaptive-trial trims,
+ * byte-identical, pan encode CPU 0.9886 same-binary,
+ * noise slightly slower disclosed; containers
+ * v45/v32/v3, payload v19.
+ * v0.101: audio shared context states in fused
+ * costing walks, level-21 encode 0.9148x; video
+ * fused-encode prefetch distance 48, byte-identical.
  * v0.100: audio AVX-512 pitch proxy walks, level-21
  * encode 0.8850x; video branchless adaptive range
  * update, byte-identical.

@@ -745,6 +745,15 @@ static const uint16_t mag_s2_tab[378] = {
  * tables_init; values are the formulas'. */
 static uint16_t mag3_tab[378];
 static uint16_t sign3_tab[3240];
+/* v0.102 encode speed: sr / 12, the sign-3 parent
+ * context: ctx = sign3_tab[sr] + nnsign3 with
+ * sign3_tab[sr] = (sr/12)*9 + ((sr%12)/4)*3 and
+ * ((sr%12)/4)*3 + nnsign3 <= 8 < 9, so ctx / 9 =
+ * sr / 12 exactly. Scheme 8's parent is
+ * sign3_tab[sr] + nnsign3 (ctx = parent*3 + ww3,
+ * ww3 < 3) and scheme 7's is ctx >> 1 (div 2), so
+ * those trials need no parent multiply either. */
+static uint16_t sign3_pctx_tab[3240];
 /* v0.37 encode speed: scheme-4 context bases, same
  * pattern: mag4_tab[magbase * 6 + prevmag6] =
  * mag_s0_tab[...] * 21 (before + wmag7 * 3 + nmag3);
@@ -5480,14 +5489,23 @@ static ZVX_ALWAYS_INLINE void new_mode_emit(uint32_t sym, uint32_t ctx234,
              * increment per nonzero symbol; identical
              * counts). Small frames keep histogramming it
              * (see flag 6 hi above). */
-            if (!uni)
-                nc[NC_MAG1_OFF + (size_t)(magbase * 6 + p6) *
-                       ZVX_MAG_SYMS +
-                   (mag < ZVX_MAG_CAP ? mag : ZVX_MAG_CAP)]++;
-            nc[(uni ? NC_MAG7_OFF : NC_MAG7_OLD_OFF) +
-               (size_t)((magbase * 6 + p6) * 2 + phase) *
-                   ZVX_MAG_SYMS +
-               (mag < ZVX_MAG_CAP ? mag : ZVX_MAG_CAP)]++;
+            /* v0.102 encode speed: expanded linear form
+             * of the nonzero-symbol histogram indices
+             * below (identical indices, shorter multiply
+             * chains before each RMW); the flag
+             * increments above keep the nested form --
+             * linearising those measured slower on
+             * footage. */
+            {
+                uint32_t magcap =
+                    mag < ZVX_MAG_CAP ? mag : ZVX_MAG_CAP;
+                if (!uni)
+                    nc[NC_MAG1_OFF + magbase * 54 + p6 * 9 +
+                       magcap]++;
+                nc[(uni ? NC_MAG7_OFF : NC_MAG7_OLD_OFF) +
+                   magbase * 108 + p6 * 18 + phase * 9 +
+                   magcap]++;
+            }
             /* v0.41 encode speed: mag schemes 4/5/6 are
              * summations of one union (base x wmag7 x
              * nemag5 x nmag3, 26460 rows) and sign scheme
@@ -5497,62 +5515,41 @@ static ZVX_ALWAYS_INLINE void new_mode_emit(uint32_t sym, uint32_t ctx234,
              * scheme count is the identical integer
              * summation, so costs, winners and bytes are
              * unchanged. */
-            if (uni) {
-                nc[NC_MAGU_OFF +
-                   (size_t)(((magbase * 4 + pmc) * 7 + wmag7) *
-                                15 +
-                            nemag5 * 3 + nmag3) *
-                       ZVX_MAG_SYMS +
-                   (mag < ZVX_MAG_CAP ? mag
-                                      : ZVX_MAG_CAP)]++;
-                nc[NC_SIGN_MEGA_OFF +
-                   (((((signctx * 3 + echsign) * 4 + curmag4) *
-                          9 +
-                      nnsign3 * 3 + wsign3) *
-                         2 +
-                     (nmag5 >= 2)) *
-                        3 +
-                    wwsign3) *
-                           2 +
+            {
+                uint32_t magcap =
+                    mag < ZVX_MAG_CAP ? mag : ZVX_MAG_CAP;
+                int mb4 = magbase * 4 + pmc;
+                if (uni) {
+                    nc[NC_MAGU_OFF + mb4 * 945 + wmag7 * 135 +
+                       nemag5 * 27 + nmag3 * 9 + magcap]++;
+                    nc[NC_SIGN_MEGA_OFF + signctx * 1296 +
+                       echsign * 432 + curmag4 * 108 +
+                       nnsign3 * 36 + wsign3 * 12 +
+                       (nmag5 >= 2) * 6 + wwsign3 * 2 +
                        (sym & 1u)]++;
-            } else {
-                nc[NC_MAG4_OLD_OFF +
-                   (size_t)((magbase * 4 + pmc) * 21 +
-                            wmag7 * 3 + nmag3) *
-                       ZVX_MAG_SYMS +
-                   (mag < ZVX_MAG_CAP ? mag
-                                      : ZVX_MAG_CAP)]++;
-                nc[NC_MAG56_OLD_OFF +
-                   (size_t)((magbase * 4 + pmc) * 35 +
-                            wmag7 * 5 + nemag5) *
-                       ZVX_MAG_SYMS +
-                   (mag < ZVX_MAG_CAP ? mag
-                                      : ZVX_MAG_CAP)]++;
-                nc[NC_SIGN_MEGA_OFF +
-                   (((signctx * 3 + echsign) * 4 + curmag4) *
-                        9 +
-                    nnsign3 * 3 + wsign3) *
-                           2 +
+                } else {
+                    nc[NC_MAG4_OLD_OFF + mb4 * 189 +
+                       wmag7 * 27 + nmag3 * 9 + magcap]++;
+                    nc[NC_MAG56_OLD_OFF + mb4 * 315 +
+                       wmag7 * 45 + nemag5 * 9 + magcap]++;
+                    nc[NC_SIGN_MEGA_OFF + signctx * 216 +
+                       echsign * 72 + curmag4 * 18 +
+                       nnsign3 * 6 + wsign3 * 2 +
                        (sym & 1u)]++;
-                nc[NC_SIGN6_OLD_OFF +
-                   (((signctx * 9 + nnsign3 * 3 + wsign3) *
-                         2 +
-                     (curmag4 == 3)) *
-                        2 +
-                    (nmag5 >= 2)) *
-                       2 +
-                   (sym & 1u)]++;
+                    nc[NC_SIGN6_OLD_OFF + signctx * 72 +
+                       nnsign3 * 24 + wsign3 * 8 +
+                       (curmag4 == 3) * 4 + (nmag5 >= 2) * 2 +
+                       (sym & 1u)]++;
+                }
             }
             /* Sign 8 (v23): sign 3 x WW-sign class. On uni
              * frames it derives from the mega union's
              * wwsign3 split (v0.46); small frames keep
              * histogramming it directly. */
             if (!uni)
-                nc[NC_SIGN8_OLD_OFF +
-                   ((signctx * 9 + echsign * 3 + nnsign3) * 3 +
-                    wwsign3) *
-                           2 +
-                       (sym & 1u)]++;
+                nc[NC_SIGN8_OLD_OFF + signctx * 54 +
+                   echsign * 18 + nnsign3 * 6 + wwsign3 * 2 +
+                   (sym & 1u)]++;
             if (mag >= ZVX_MAG_CAP) {
                 int tctx3 = (tailctx * 10 + grad * 5 + nmag5) *
                                 5 +
@@ -11251,12 +11248,13 @@ sign_ad_encode_tile_impl(tile_enc_job *job, size_t n,
             int ch;
             for (ch = 0; ch < 3; ch++, i++) {
                 uint32_t sym = packed[i] & 0xffffu;
-                int ctx, pctx;
+                int ctx, pctx, sr_g = 0, ctx_base_g = 0;
                 uint32_t bound;
                 if (sym == 0)
                     continue;
                 {
                     int sr = (int)((aux[i] >> 12) & 0xfffu);
+                    sr_g = sr;
                     uint32_t ft = feat[i];
                     int nnsign3 = (int)((ft >> 7) & 3u);
                     if (SCHEME == 8) {
@@ -11265,8 +11263,8 @@ sign_ad_encode_tile_impl(tile_enc_job *job, size_t n,
                                     (packed[i - 6] & 0xffffu) != 0
                                 ? 1 + (int)(packed[i - 6] & 1u)
                                 : 0;
-                        ctx = (sign3_tab[sr] + nnsign3) * 3 +
-                              wwsign3;
+                        ctx_base_g = sign3_tab[sr] + nnsign3;
+                        ctx = ctx_base_g * 3 + wwsign3;
                     } else if (SCHEME == 3) {
                         ctx = sign3_tab[sr] + nnsign3;
                     } else {
@@ -11284,16 +11282,22 @@ sign_ad_encode_tile_impl(tile_enc_job *job, size_t n,
                             wwsign3);
                     }
                 }
-                pctx = (ctx * mult) >> 16;
+                pctx = SCHEME == 3 ? sign3_pctx_tab[sr_g]
+                       : SCHEME == 8 ? ctx_base_g
+                       : SCHEME == 7 ? ctx >> 1
+                                     : (ctx * mult) >> 16;
                 bound = (range >> 12) *
                         sad_prob0_update_enc(
                             st->slot, ctx, pctx, div,
                             (int)(sym & 1u));
-                if (sym & 1u) {
-                    low += bound;
-                    range -= bound;
-                } else {
-                    range = bound;
+                /* Branchless range update, as in the
+                 * combined trial (v0.100). */
+                {
+                    uint32_t m =
+                        (uint32_t)-(int32_t)(sym & 1u);
+                    low += bound & m;
+                    range = bound +
+                            ((range - 2u * bound) & m);
                 }
                 if (range < 0x01000000u) {
                     range <<= 8;
@@ -11426,11 +11430,13 @@ flag_ad_encode_tile_impl(tile_enc_job *job, size_t n,
                 }
                 bound = (range >> 12) *
                         fad_prob0_update_enc(st->cnt, ctx, bit);
-                if (bit) {
-                    low += bound;
-                    range -= bound;
-                } else {
-                    range = bound;
+                /* Branchless range update, as in the
+                 * combined trial (v0.100). */
+                {
+                    uint32_t m = (uint32_t)-(int32_t)bit;
+                    low += bound & m;
+                    range = bound +
+                            ((range - 2u * bound) & m);
                 }
                 if (range < 0x01000000u) {
                     range <<= 8;
@@ -11661,7 +11667,10 @@ ad_encode_tile_both_impl(tile_enc_job *job, size_t n,
                             sr, wsign3, nnsign3, SS, nmag2,
                             cur_ww3);
                     }
-                    pctx = (sctx * mult) >> 16;
+                    pctx = SS == 3 ? sign3_pctx_tab[sr]
+                           : SS == 8 ? sign3_tab[sr] + nnsign3
+                           : SS == 7 ? sctx >> 1
+                                     : (sctx * mult) >> 16;
                     bound = (s_range >> 12) *
                             sad_prob0_update_enc(
                                 sst->slot, sctx, pctx, div,
@@ -18415,6 +18424,7 @@ static void tables_init(void)
     for (f = 0; f < 3240; f++) {
         sign3_tab[f] =
             (uint16_t)((f / 12) * 9 + ((f % 12) / 4) * 3);
+        sign3_pctx_tab[f] = (uint16_t)(f / 12);
         sign4_tab[f] = (uint16_t)((f / 12) * 9);
         sign5_tab[f] =
             (uint16_t)((f / 12) * 18 + ((f % 4) == 3));
