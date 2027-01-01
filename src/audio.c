@@ -417,6 +417,45 @@ static int v101_ctxshare(void)
     }
     return tog;
 }
+/* Compile-time-specialised fused costing clones and
+ * per-mode encode/cost loop functions (v0.103, encode
+ * speed only). The pair/quad/segmented-pair costing
+ * walks branch per coded bit on the sharing flags
+ * (share/share_fs/share7/share7ctx), which are fixed
+ * for the whole walk by the v0.96/v0.99/v0.101 toggles;
+ * the _fast clones instantiate the same macros with
+ * those flags as compile-time constants, so the dead
+ * sharing paths and their branches are gone. The
+ * dispatchers take a _fast clone exactly when the
+ * runtime flags would have selected the same sharing
+ * form in the _new walk, so every interval, result
+ * code and resid4 fill is identical. Likewise
+ * encode_channel_adaptive and cost_channel_adaptive
+ * each contained all six ADAPT_LOOP mode expansions in
+ * one ~93 KB function; the per-mode loop functions
+ * below run the identical macro body with its own
+ * register allocation. Output is byte-identical at
+ * every level. ZVX_V103_SHARECLONE=0 disables the
+ * clones, ZVX_V103_LOOPSPLIT=0 restores the combined
+ * encode/cost functions (A/B toggles). */
+static int v103_shareclone(void)
+{
+    static _Thread_local int tog = -1;
+    if (tog < 0) {
+        const char *e = getenv("ZVX_V103_SHARECLONE");
+        tog = !(e != NULL && e[0] == '0');
+    }
+    return tog;
+}
+static int v103_loopsplit(void)
+{
+    static _Thread_local int tog = -1;
+    if (tog < 0) {
+        const char *e = getenv("ZVX_V103_LOOPSPLIT");
+        tog = !(e != NULL && e[0] == '0');
+    }
+    return tog;
+}
 static int v099_pitchwalk(void)
 {
     static _Thread_local int tog = -1;
@@ -4118,107 +4157,6 @@ static void adapt_resid_block_avx2(const int32_t *x,
  * tpos + w + delta > trial_cap was rejected there
  * even when the finished payload would have won; the
  * caller reapplies that exact rejection. */
-static size_t encode_channel_adaptive(const int32_t *x, size_t n,
-                                      int depth,
-                                      const adapt_cand *ch,
-                                      uint8_t *out, size_t cap,
-                                      int mode, size_t w_max,
-                                      int64_t *resid,
-                                      int *resid_done,
-                                      int64_t *resid4,
-                                      int *resid4_done,
-                                      int *delta_out)
-{
-    size_t pos = 0, i, rn, warm_bytes, len_pos;
-    size_t prefix = 0; /* costing macro parameter, unused */
-    size_t dummy_lo, dummy_hi;
-    int dummy_dlo, dummy_dhi;
-    size_t *lo_out = &dummy_lo, *hi_out = &dummy_hi;
-    int *delta_lo_out = &dummy_dlo;
-    int *delta_hi_out = &dummy_dhi;
-    adapt_state st;
-    arith_enc ae;
-    bit_writer bw;
-    uint64_t cost_acc = 0, cost_pend = 0; /* ADAPT_LOOP dummies */
-    int v098 = v099_aeemit(); /* ae_bit fast-emit flag */
-    /* Header (type byte + LPC order/shift + coefficients)
-     * must fit before anything is written: at small caps
-     * fail cleanly like the Rice paths. */
-    if (cap < 1 + (ch->type == 4 ? 1 + 2 * (size_t)ch->order
-                   : ch->type == 6 ? 2 + 2 * (size_t)ch->order
-                                   : 0))
-        return 0;
-    out[pos++] = (uint8_t)ch->type; /* k field zero */
-    if (ch->type == 4 || ch->type == 6) {
-        int j;
-        if (ch->type == 4) {
-            out[pos++] = (uint8_t)((ch->order - 1) |
-                                   ((ch->shift - 8) << 5));
-        } else {
-            /* Long LPC: order-1 byte, shift byte. */
-            out[pos++] = (uint8_t)(ch->order - 1);
-            out[pos++] = (uint8_t)ch->shift;
-        }
-        for (j = 0; j < ch->order; j++) {
-            uint16_t u = (uint16_t)ch->coef[j];
-            out[pos++] = (uint8_t)u;
-            out[pos++] = (uint8_t)(u >> 8);
-        }
-    }
-    if (pos + 5 > cap)
-        return 0;
-    len_pos = pos;
-    pos += 5; /* uvarint length, backpatched (may shrink) */
-    bw.out = out;
-    bw.cap = cap;
-    bw.pos = pos;
-    bw.acc = 0;
-    bw.nbits = 0;
-    bw.err = 0;
-    if (ch->type == 5) {
-        bw_put(&bw, (uint32_t)x[0] & ((1u << depth) - 1u), depth);
-        bw_flush(&bw);
-        if (bw.err)
-            return 0;
-        /* length 0: single-byte uvarint, shift substream up */
-        memmove(out + len_pos + 1, out + pos, bw.pos - pos);
-        out[len_pos] = 0;
-        *delta_out = 4;
-        return bw.pos - 4;
-    }
-    for (i = 0; i < (size_t)ch->order; i++)
-        bw_put(&bw, (uint32_t)x[i] & ((1u << depth) - 1u), depth);
-    bw_flush(&bw);
-    if (bw.err)
-        return 0;
-    warm_bytes = bw.pos - pos;
-    {
-        int filled4 = 0;
-    adapt_init(&st, mode);
-    ae.low = 0;
-    ae.high = 0xffffffffu;
-    ae.pending = 0;
-    ae.out = out;
-    ae.cap = cap;
-    ae.pos = bw.pos;
-    ae.acc = 0;
-    ae.nbits = 0;
-    ae.err = 0;
-    rn = n - (size_t)ch->order;
-    (void)lo_out; (void)hi_out;
-    (void)delta_lo_out; (void)delta_hi_out;
-    /* Residual loop specialised per mode. The context
-     * inputs (pc, zero pattern, sign classes) are hoisted
-     * into locals updated once per residual; the context
-     * numbers follow the format's context formulas for
-     * the same history (residuals before the first are
-     * zero: pc 0, pattern 1111, sign class 1). Early abort: the finished arithmetic length is
-     * at least the bits already emitted plus the pending
-     * E3 bits plus the flush (pending + 2 bits in total:
-     * the resolving bit and its pending opposites, or
-     * the flush's pending + 2), so once that lower bound
-     * puts the substream past w_max the trial cannot win
-     * and stops; checked every 32 residuals. */
 #define ADAPT_LOOP(MODE, AE_BIT, COST)                                     \
     do {                                                             \
         int pc = 0, pc2 = 0, zpat = 15, s1 = 1, s2 = 1, s3 = 1;              \
@@ -4437,7 +4375,206 @@ static size_t encode_channel_adaptive(const int32_t *x, size_t n,
         }                                                            \
         filled4 = fill4 || MODE >= 4;                                \
     } while (0)
-    if (mode == 2)
+
+#define ENC_LOOP_FN(NAME, MODE, AE_BIT)                                    \
+    static AUDIO_NOINLINE int NAME(                                        \
+        const int32_t *x, const adapt_cand *ch, size_t rn,                 \
+        arith_enc *aep, adapt_state *stp, size_t bw_pos,                   \
+        size_t len_pos, size_t warm_bytes, size_t w_max,                   \
+        int64_t *resid, int *resid_done, int64_t *resid4,                  \
+        int *resid4_done, int v098)                                        \
+    {                                                                      \
+        size_t i, prefix = 0;                                              \
+        size_t dummy_lo, dummy_hi;                                         \
+        int dummy_dlo, dummy_dhi;                                          \
+        size_t *lo_out = &dummy_lo, *hi_out = &dummy_hi;                   \
+        int *delta_lo_out = &dummy_dlo;                                    \
+        int *delta_hi_out = &dummy_dhi;                                    \
+        uint64_t cost_acc = 0, cost_pend = 0;                              \
+        int filled4 = 0;                                                   \
+        bit_writer bw;                                                     \
+        bw.pos = bw_pos;                                                   \
+        (void)prefix; (void)lo_out; (void)hi_out;                           \
+        (void)delta_lo_out; (void)delta_hi_out;                            \
+        (void)cost_acc; (void)cost_pend;                                   \
+        ADAPT_LOOP(MODE, AE_BIT, 0);                                       \
+        return filled4 + 1;                                                \
+    }
+#define ae (*aep)
+#define st (*stp)
+ENC_LOOP_FN(enc_loop2, 2, ae_bit2)
+ENC_LOOP_FN(enc_loop3, 3, ae_bit3)
+ENC_LOOP_FN(enc_loop4, 4, ae_bit4)
+ENC_LOOP_FN(enc_loop5, 5, ae_bit5)
+ENC_LOOP_FN(enc_loop6, 6, ae_bit6)
+ENC_LOOP_FN(enc_loop7, 7, ae_bit7)
+#undef ae
+#undef st
+#undef ENC_LOOP_FN
+#define COST_LOOP_FN(NAME, MODE, AE_BIT)                                   \
+    static AUDIO_NOINLINE int NAME(                                        \
+        const int32_t *x, const adapt_cand *ch, size_t rn,                 \
+        arith_enc *aep, adapt_state *stp, size_t bw_pos,                   \
+        size_t prefix, size_t len_pos, size_t warm_bytes,                  \
+        size_t w_max, int64_t *resid, int *resid_done,                     \
+        int64_t *resid4, int *resid4_done, int v098,                       \
+        size_t *lo_out, size_t *hi_out, int *delta_lo_out,                 \
+        int *delta_hi_out, uint64_t *acc_out,                              \
+        uint64_t *pend_out)                                                \
+    {                                                                      \
+        size_t i;                                                          \
+        uint64_t cost_acc = 0, cost_pend = 0;                              \
+        int filled4 = 0;                                                   \
+        bit_writer bw;                                                     \
+        bw.pos = bw_pos;                                                   \
+        ADAPT_LOOP(MODE, AE_BIT, 1);                                       \
+        *acc_out = cost_acc;                                               \
+        *pend_out = cost_pend;                                             \
+        return filled4 + 1;                                                \
+    }
+#define ae (*aep)
+#define st (*stp)
+COST_LOOP_FN(cost_loop2, 2, cost_bit2)
+COST_LOOP_FN(cost_loop3, 3, cost_bit3)
+COST_LOOP_FN(cost_loop4, 4, cost_bit4)
+COST_LOOP_FN(cost_loop5, 5, cost_bit5)
+COST_LOOP_FN(cost_loop6, 6, cost_bit6)
+COST_LOOP_FN(cost_loop7, 7, cost_bit7)
+#undef ae
+#undef st
+#undef COST_LOOP_FN
+
+static size_t encode_channel_adaptive(const int32_t *x, size_t n,
+                                      int depth,
+                                      const adapt_cand *ch,
+                                      uint8_t *out, size_t cap,
+                                      int mode, size_t w_max,
+                                      int64_t *resid,
+                                      int *resid_done,
+                                      int64_t *resid4,
+                                      int *resid4_done,
+                                      int *delta_out)
+{
+    size_t pos = 0, i, rn, warm_bytes, len_pos;
+    size_t prefix = 0; /* costing macro parameter, unused */
+    size_t dummy_lo, dummy_hi;
+    int dummy_dlo, dummy_dhi;
+    size_t *lo_out = &dummy_lo, *hi_out = &dummy_hi;
+    int *delta_lo_out = &dummy_dlo;
+    int *delta_hi_out = &dummy_dhi;
+    adapt_state st;
+    arith_enc ae;
+    bit_writer bw;
+    uint64_t cost_acc = 0, cost_pend = 0; /* ADAPT_LOOP dummies */
+    int v098 = v099_aeemit(); /* ae_bit fast-emit flag */
+    /* Header (type byte + LPC order/shift + coefficients)
+     * must fit before anything is written: at small caps
+     * fail cleanly like the Rice paths. */
+    if (cap < 1 + (ch->type == 4 ? 1 + 2 * (size_t)ch->order
+                   : ch->type == 6 ? 2 + 2 * (size_t)ch->order
+                                   : 0))
+        return 0;
+    out[pos++] = (uint8_t)ch->type; /* k field zero */
+    if (ch->type == 4 || ch->type == 6) {
+        int j;
+        if (ch->type == 4) {
+            out[pos++] = (uint8_t)((ch->order - 1) |
+                                   ((ch->shift - 8) << 5));
+        } else {
+            /* Long LPC: order-1 byte, shift byte. */
+            out[pos++] = (uint8_t)(ch->order - 1);
+            out[pos++] = (uint8_t)ch->shift;
+        }
+        for (j = 0; j < ch->order; j++) {
+            uint16_t u = (uint16_t)ch->coef[j];
+            out[pos++] = (uint8_t)u;
+            out[pos++] = (uint8_t)(u >> 8);
+        }
+    }
+    if (pos + 5 > cap)
+        return 0;
+    len_pos = pos;
+    pos += 5; /* uvarint length, backpatched (may shrink) */
+    bw.out = out;
+    bw.cap = cap;
+    bw.pos = pos;
+    bw.acc = 0;
+    bw.nbits = 0;
+    bw.err = 0;
+    if (ch->type == 5) {
+        bw_put(&bw, (uint32_t)x[0] & ((1u << depth) - 1u), depth);
+        bw_flush(&bw);
+        if (bw.err)
+            return 0;
+        /* length 0: single-byte uvarint, shift substream up */
+        memmove(out + len_pos + 1, out + pos, bw.pos - pos);
+        out[len_pos] = 0;
+        *delta_out = 4;
+        return bw.pos - 4;
+    }
+    for (i = 0; i < (size_t)ch->order; i++)
+        bw_put(&bw, (uint32_t)x[i] & ((1u << depth) - 1u), depth);
+    bw_flush(&bw);
+    if (bw.err)
+        return 0;
+    warm_bytes = bw.pos - pos;
+    {
+        int filled4 = 0;
+    adapt_init(&st, mode);
+    ae.low = 0;
+    ae.high = 0xffffffffu;
+    ae.pending = 0;
+    ae.out = out;
+    ae.cap = cap;
+    ae.pos = bw.pos;
+    ae.acc = 0;
+    ae.nbits = 0;
+    ae.err = 0;
+    rn = n - (size_t)ch->order;
+    (void)lo_out; (void)hi_out;
+    (void)delta_lo_out; (void)delta_hi_out;
+    /* Residual loop specialised per mode. The context
+     * inputs (pc, zero pattern, sign classes) are hoisted
+     * into locals updated once per residual; the context
+     * numbers follow the format's context formulas for
+     * the same history (residuals before the first are
+     * zero: pc 0, pattern 1111, sign class 1). Early abort: the finished arithmetic length is
+     * at least the bits already emitted plus the pending
+     * E3 bits plus the flush (pending + 2 bits in total:
+     * the resolving bit and its pending opposites, or
+     * the flush's pending + 2), so once that lower bound
+     * puts the substream past w_max the trial cannot win
+     * and stops; checked every 32 residuals. */
+    if (v103_loopsplit()) {
+        int rc;
+        if (mode == 2)
+            rc = enc_loop2(x, ch, rn, &ae, &st, bw.pos, len_pos,
+                           warm_bytes, w_max, resid, resid_done,
+                           resid4, resid4_done, v098);
+        else if (mode == 3)
+            rc = enc_loop3(x, ch, rn, &ae, &st, bw.pos, len_pos,
+                           warm_bytes, w_max, resid, resid_done,
+                           resid4, resid4_done, v098);
+        else if (mode == 4)
+            rc = enc_loop4(x, ch, rn, &ae, &st, bw.pos, len_pos,
+                           warm_bytes, w_max, resid, resid_done,
+                           resid4, resid4_done, v098);
+        else if (mode == 6)
+            rc = enc_loop6(x, ch, rn, &ae, &st, bw.pos, len_pos,
+                           warm_bytes, w_max, resid, resid_done,
+                           resid4, resid4_done, v098);
+        else if (mode == 7)
+            rc = enc_loop7(x, ch, rn, &ae, &st, bw.pos, len_pos,
+                           warm_bytes, w_max, resid, resid_done,
+                           resid4, resid4_done, v098);
+        else
+            rc = enc_loop5(x, ch, rn, &ae, &st, bw.pos, len_pos,
+                           warm_bytes, w_max, resid, resid_done,
+                           resid4, resid4_done, v098);
+        if (rc == 0)
+            return 0;
+        filled4 = rc - 1;
+    } else if (mode == 2)
         ADAPT_LOOP(2, ae_bit2, 0);
     else if (mode == 3)
         ADAPT_LOOP(3, ae_bit3, 0);
@@ -4539,7 +4676,54 @@ static int cost_channel_adaptive(const int32_t *x, size_t n,
         ae.nbits = 0;
         ae.err = 0;
         rn = n - (size_t)ch->order;
-        if (mode == 2)
+        if (v103_loopsplit()) {
+            int rc;
+            if (mode == 2)
+                rc = cost_loop2(x, ch, rn, &ae, &st, bw.pos,
+                                prefix, len_pos, warm_bytes,
+                                w_max, resid, resid_done, resid4,
+                                resid4_done, v098, lo_out, hi_out,
+                                delta_lo_out, delta_hi_out,
+                                &cost_acc, &cost_pend);
+            else if (mode == 3)
+                rc = cost_loop3(x, ch, rn, &ae, &st, bw.pos,
+                                prefix, len_pos, warm_bytes,
+                                w_max, resid, resid_done, resid4,
+                                resid4_done, v098, lo_out, hi_out,
+                                delta_lo_out, delta_hi_out,
+                                &cost_acc, &cost_pend);
+            else if (mode == 4)
+                rc = cost_loop4(x, ch, rn, &ae, &st, bw.pos,
+                                prefix, len_pos, warm_bytes,
+                                w_max, resid, resid_done, resid4,
+                                resid4_done, v098, lo_out, hi_out,
+                                delta_lo_out, delta_hi_out,
+                                &cost_acc, &cost_pend);
+            else if (mode == 6)
+                rc = cost_loop6(x, ch, rn, &ae, &st, bw.pos,
+                                prefix, len_pos, warm_bytes,
+                                w_max, resid, resid_done, resid4,
+                                resid4_done, v098, lo_out, hi_out,
+                                delta_lo_out, delta_hi_out,
+                                &cost_acc, &cost_pend);
+            else if (mode == 7)
+                rc = cost_loop7(x, ch, rn, &ae, &st, bw.pos,
+                                prefix, len_pos, warm_bytes,
+                                w_max, resid, resid_done, resid4,
+                                resid4_done, v098, lo_out, hi_out,
+                                delta_lo_out, delta_hi_out,
+                                &cost_acc, &cost_pend);
+            else
+                rc = cost_loop5(x, ch, rn, &ae, &st, bw.pos,
+                                prefix, len_pos, warm_bytes,
+                                w_max, resid, resid_done, resid4,
+                                resid4_done, v098, lo_out, hi_out,
+                                delta_lo_out, delta_hi_out,
+                                &cost_acc, &cost_pend);
+            if (rc == 0)
+                return 0;
+            filled4 = rc - 1;
+        } else if (mode == 2)
             ADAPT_LOOP(2, cost_bit2, 1);
         else if (mode == 3)
             ADAPT_LOOP(3, cost_bit3, 1);
@@ -4698,7 +4882,7 @@ static int cost_channel_adaptive(const int32_t *x, size_t n,
 #define PAIR_LOWER_PAR(MODE, LCTX)                                \
     (((MODE) == 6 ? 2364 : (MODE) == 5 ? 1580                     \
                   : (MODE) == 7 ? 1560 : 1052) + (LCTX))
-#define COST_PAIR_FN(NAME, MODEA, MODEB, V098)                          \
+#define COST_PAIR_FN(NAME, MODEA, MODEB, V098, SHAREMODE)                          \
 static int NAME(const int32_t *x, size_t n, int depth,            \
                 const adapt_cand *ch, size_t w_max_a,             \
                 size_t w_max_b, int64_t *resid4,                  \
@@ -4714,14 +4898,24 @@ static int NAME(const int32_t *x, size_t n, int depth,            \
     int pca = 0, pc2a = 0, pcb = 0, pc2b = 0;                    \
     int zpat = 15, s1 = 1, s2 = 1, s3 = 1;                       \
     int64_t rbuf[256];                                            \
-    int share = v096_parshare();                                  \
+    int share = SHAREMODE ? 1 : v096_parshare();                  \
     int v098 = V098;                                    \
     uint64_t acca = 0, accb = 0, pend = 0;            \
-    int share_fs = share && MODEA == 4 && MODEB == 5;             \
-    int share7 = share && v099_parshare7() &&                     \
-                 ((MODEA == 4 && MODEB == 7) ||                   \
-                  (MODEA == 5 && MODEB == 6));                    \
-    int share7ctx = share7 && V098 && v101_ctxshare();            \
+    int share_fs = SHAREMODE == 2 ? 1                             \
+                   : SHAREMODE == 1 ? 0                           \
+                                    : share && MODEA == 4 &&      \
+                                          MODEB == 5;             \
+    int share7 = SHAREMODE == 1 ? 1                               \
+                 : SHAREMODE == 2 ? 0                             \
+                                  : share && v099_parshare7() &&  \
+                                        ((MODEA == 4 &&           \
+                                          MODEB == 7) ||          \
+                                         (MODEA == 5 &&           \
+                                          MODEB == 6));           \
+    int share7ctx = SHAREMODE == 1 ? 1                            \
+                    : SHAREMODE == 2 ? 0                          \
+                                     : share7 && V098 &&          \
+                                           v101_ctxshare();       \
     uint32_t par_fs[64], par_cl[82];                              \
     if ((size_t)ch->order > n) {                                  \
         *rcb_out = -1;                                            \
@@ -5088,8 +5282,15 @@ static int NAME(const int32_t *x, size_t n, int depth,            \
     *rcb_out = rcb;                                               \
     return rca;                                                   \
 }
-COST_PAIR_FN(cost_channel_adaptive45_old, 4, 5, 0)
-COST_PAIR_FN(cost_channel_adaptive45_new, 4, 5, 1)
+static int v103_share_fast(void)
+{
+    return v103_shareclone() && v098_costacc() &&
+           v096_parshare() && v099_parshare7() &&
+           v101_ctxshare();
+}
+COST_PAIR_FN(cost_channel_adaptive45_old, 4, 5, 0, 0)
+COST_PAIR_FN(cost_channel_adaptive45_new, 4, 5, 1, 0)
+COST_PAIR_FN(cost_channel_adaptive45_fast, 4, 5, 1, 2)
 static int cost_channel_adaptive45(const int32_t *x, size_t n, int depth,
                 const adapt_cand *ch, size_t w_max_a,
                 size_t w_max_b, int64_t *resid4,
@@ -5097,6 +5298,11 @@ static int cost_channel_adaptive45(const int32_t *x, size_t n, int depth,
                 int *dloa, int *dhia, size_t *lob, size_t *hib,
                 int *dlob, int *dhib, int *rcb_out)
 {
+    if (v103_shareclone() && v098_costacc() &&
+            v096_parshare())
+        return cost_channel_adaptive45_fast(x, n, depth, ch, w_max_a, w_max_b, resid4,
+                resid4_done, loa, hia, dloa, dhia, lob,
+                hib, dlob, dhib, rcb_out);
     return v098_costacc()
                ? cost_channel_adaptive45_new(x, n, depth, ch, w_max_a, w_max_b, resid4,
                 resid4_done, loa, hia, dloa, dhia, lob,
@@ -5105,8 +5311,9 @@ static int cost_channel_adaptive45(const int32_t *x, size_t n, int depth,
                 resid4_done, loa, hia, dloa, dhia, lob,
                 hib, dlob, dhib, rcb_out);
 }
-COST_PAIR_FN(cost_pair47_old, 4, 7, 0)
-COST_PAIR_FN(cost_pair47_new, 4, 7, 1)
+COST_PAIR_FN(cost_pair47_old, 4, 7, 0, 0)
+COST_PAIR_FN(cost_pair47_new, 4, 7, 1, 0)
+COST_PAIR_FN(cost_pair47_fast, 4, 7, 1, 1)
 static int cost_pair47(const int32_t *x, size_t n, int depth,
                 const adapt_cand *ch, size_t w_max_a,
                 size_t w_max_b, int64_t *resid4,
@@ -5114,6 +5321,10 @@ static int cost_pair47(const int32_t *x, size_t n, int depth,
                 int *dloa, int *dhia, size_t *lob, size_t *hib,
                 int *dlob, int *dhib, int *rcb_out)
 {
+    if (v103_share_fast())
+        return cost_pair47_fast(x, n, depth, ch, w_max_a, w_max_b, resid4,
+                resid4_done, loa, hia, dloa, dhia, lob,
+                hib, dlob, dhib, rcb_out);
     return v098_costacc()
                ? cost_pair47_new(x, n, depth, ch, w_max_a, w_max_b, resid4,
                 resid4_done, loa, hia, dloa, dhia, lob,
@@ -5122,8 +5333,9 @@ static int cost_pair47(const int32_t *x, size_t n, int depth,
                 resid4_done, loa, hia, dloa, dhia, lob,
                 hib, dlob, dhib, rcb_out);
 }
-COST_PAIR_FN(cost_pair56_old, 5, 6, 0)
-COST_PAIR_FN(cost_pair56_new, 5, 6, 1)
+COST_PAIR_FN(cost_pair56_old, 5, 6, 0, 0)
+COST_PAIR_FN(cost_pair56_new, 5, 6, 1, 0)
+COST_PAIR_FN(cost_pair56_fast, 5, 6, 1, 1)
 static int cost_pair56(const int32_t *x, size_t n, int depth,
                 const adapt_cand *ch, size_t w_max_a,
                 size_t w_max_b, int64_t *resid4,
@@ -5131,6 +5343,10 @@ static int cost_pair56(const int32_t *x, size_t n, int depth,
                 int *dloa, int *dhia, size_t *lob, size_t *hib,
                 int *dlob, int *dhib, int *rcb_out)
 {
+    if (v103_share_fast())
+        return cost_pair56_fast(x, n, depth, ch, w_max_a, w_max_b, resid4,
+                resid4_done, loa, hia, dloa, dhia, lob,
+                hib, dlob, dhib, rcb_out);
     return v098_costacc()
                ? cost_pair56_new(x, n, depth, ch, w_max_a, w_max_b, resid4,
                 resid4_done, loa, hia, dloa, dhia, lob,
@@ -5206,7 +5422,7 @@ static int cost_pair56(const int32_t *x, size_t n, int depth,
         LIVE = 0;                                                 \
         RC = 0;                                                   \
     }
-#define COST_QUAD_FN(NAME, V098) \
+#define COST_QUAD_FN(NAME, V098, SHAREMODE) \
 static int NAME(const int32_t *x, size_t n, int depth, \
                          const adapt_cand *ch, size_t w_max4, \
                          size_t w_max5, size_t w_max7, \
@@ -5229,9 +5445,10 @@ static int NAME(const int32_t *x, size_t n, int depth, \
     int pc_lo = 0, pc2_lo = 0, pc_hi = 0, pc2_hi = 0; \
     int zpat = 15, s1 = 1, s2 = 1, s3 = 1; \
     int64_t rbuf[256]; \
-    int share = v096_parshare(); \
-    int share7 = share && v099_parshare7(); \
-    int share7ctx = share7 && V098 && v101_ctxshare(); \
+    int share = SHAREMODE ? 1 : v096_parshare(); \
+    int share7 = SHAREMODE ? 1 : share && v099_parshare7(); \
+    int share7ctx = SHAREMODE ? 1 \
+                    : share7 && V098 && v101_ctxshare(); \
     int v098 = V098; \
     uint64_t acc4 = 0, acc5 = 0, acc7 = 0, acc6 = 0; \
     uint64_t pend = 0; \
@@ -5557,8 +5774,9 @@ static int NAME(const int32_t *x, size_t n, int depth, \
     *rc6_out = rc6; \
     return rc4; \
 }
-COST_QUAD_FN(cost_quad4576_old, 0)
-COST_QUAD_FN(cost_quad4576_new, 1)
+COST_QUAD_FN(cost_quad4576_old, 0, 0)
+COST_QUAD_FN(cost_quad4576_new, 1, 0)
+COST_QUAD_FN(cost_quad4576_fast, 1, 1)
 static int cost_quad4576(const int32_t *x, size_t n, int depth,
                          const adapt_cand *ch, size_t w_max4,
                          size_t w_max5, size_t w_max7,
@@ -5572,6 +5790,12 @@ static int cost_quad4576(const int32_t *x, size_t n, int depth,
                          int *rc5_out, int *rc7_out,
                          int *rc6_out)
 {
+    if (v103_share_fast())
+        return cost_quad4576_fast(x, n, depth, ch, w_max4, w_max5, w_max7, w_max6,
+                resid4, resid4_done, lo4, hi4, dlo4, dhi4,
+                lo5, hi5, dlo5, dhi5, lo7, hi7, dlo7, dhi7,
+                lo6, hi6, dlo6, dhi6, rc5_out, rc7_out,
+                rc6_out);
     return v098_costacc()
                ? cost_quad4576_new(x, n, depth, ch, w_max4, w_max5, w_max7, w_max6,
                 resid4, resid4_done, lo4, hi4, dlo4, dhi4,
@@ -5994,7 +6218,7 @@ static int cost_channel_seg_adaptive(const int32_t *x,
  * context features are shared; pc/pc2 are tracked per
  * mode (caps 7 and 11). Returns the ctx-4 result; the
  * ctx-7 result is in *rcb_out. */
-#define COST_SEG_PAIR_FN(NAME, V098) \
+#define COST_SEG_PAIR_FN(NAME, V098, SHAREMODE) \
 static int NAME(const int32_t *x, size_t n, \
                            int depth, const seg_cands *seg, \
                            int waste, size_t w_max_a, \
@@ -6012,9 +6236,10 @@ static int NAME(const int32_t *x, size_t n, \
     int pca = 0, pcb = 0; \
     int zpat = 15, s1 = 1, s2 = 1, s3 = 1; \
     int64_t rbuf[256]; \
-    int share = v096_parshare(); \
-    int share7 = share && v099_parshare7(); \
-    int share7ctx = share7 && V098 && v101_ctxshare(); \
+    int share = SHAREMODE ? 1 : v096_parshare(); \
+    int share7 = SHAREMODE ? 1 : share && v099_parshare7(); \
+    int share7ctx = SHAREMODE ? 1 \
+                    : share7 && V098 && v101_ctxshare(); \
     int v098 = V098; \
     uint64_t acca = 0, accb = 0, pend = 0; \
     uint32_t par_cl[82], par_fs[64]; \
@@ -6359,8 +6584,9 @@ static int NAME(const int32_t *x, size_t n, \
     *rcb_out = rcb; \
     return rca; \
 }
-COST_SEG_PAIR_FN(cost_seg_pair47_old, 0)
-COST_SEG_PAIR_FN(cost_seg_pair47_new, 1)
+COST_SEG_PAIR_FN(cost_seg_pair47_old, 0, 0)
+COST_SEG_PAIR_FN(cost_seg_pair47_new, 1, 0)
+COST_SEG_PAIR_FN(cost_seg_pair47_fast, 1, 1)
 static int cost_seg_pair47(const int32_t *x, size_t n,
                            int depth, const seg_cands *seg,
                            int waste, size_t w_max_a,
@@ -6369,6 +6595,10 @@ static int cost_seg_pair47(const int32_t *x, size_t n,
                            size_t *lob, size_t *hib,
                            int *dlob, int *dhib, int *rcb_out)
 {
+    if (v103_share_fast())
+        return cost_seg_pair47_fast(x, n, depth, seg, waste, w_max_a, w_max_b, loa,
+                hia, dloa, dhia, lob, hib, dlob, dhib,
+                rcb_out);
     return v098_costacc()
                ? cost_seg_pair47_new(x, n, depth, seg, waste, w_max_a, w_max_b, loa,
                 hia, dloa, dhia, lob, hib, dlob, dhib,

@@ -11,7 +11,7 @@ decodes faster.
 
 | | |
 |---|---|
-| **Version** | v0.102 (container v45 with audio; v32/v3 video-only) |
+| **Version** | v0.103 (container v45 with audio; v32/v3 video-only) |
 | **Extension / magic** | `.zvx` / `ZVX1` |
 | **Implementation** | C11, no dependencies |
 | **License** | MIT |
@@ -255,6 +255,34 @@ ERR_BUFFER. Intra residuals are now wrapped modulo the
 alphabet size and unwrapped on decode (a no-op for every
 previously valid pixel, so bench output is unchanged);
 a correlated-noise regression test covers it.
+v0.103 is speed recovery only, bitstream unchanged, every
+output byte-identical to v0.102 (containers stay v45 with
+audio, v32/v3 video-only, payload v19 unchanged; bench sizes
+unchanged, footage 24,831,859 bytes, 29.94% of raw, 0.85x
+FFV1; audio suite level 21 5,629,524 bytes, level 20
+5,640,656 bytes, unchanged). Audio: compile-time-specialised
+fused-costing clones (the pair/quad/segmented-pair costing
+walks instantiated with their sharing flags as constants, so
+the dead sharing paths and per-bit branches are eliminated)
+plus per-mode noinline encode/cost loop functions split out
+of the combined adaptive loops; level-21 encode 0.9760x
+v0.102 total paired same-binary toggle over 4 rounds (A/A
+1.0034; speech16 1.0534 on the shortest run disclosed as
+noise, its A/A 1.2108; level 20 0.9856x over 2 rounds, rock
+1.0268 and speech stereo 1.0189 disclosed), byte-identical
+at all levels 0-21, decode untouched. Video: sampled-gate
+kind-skip (single-mode tiles zero and scan only the
+intra/inter histogram kind they actually sample; mixed tiles
+keep the full path) plus a branchless mask-arithmetic range
+update in the adaptive flag/sign decode steps, the decode
+mirror of the v0.100 encode form, byte-identical; same-binary
+encode CPU t1 footage 0.9899, texture 0.9908 (default threads
+0.9849), pan 0.9971, ball 0.9844, noise 0.9807 (A/A texture
+0.9986); decode harness (encode + 4 decodes, so diluted)
+texture t1 0.9590 (~0.93 decode-only implied), footage
+0.9911, noise 1.0118 on short runs disclosed. Packed byte
+feature rows, counts-split, finer abort-check granularity and
+a uint16 log table were measured slower and rejected.
 v0.102 is speed recovery only, bitstream unchanged, every
 output byte-identical to v0.101 (containers stay v45 with
 audio, v32/v3 video-only, payload v19 unchanged; bench sizes
@@ -1974,16 +2002,20 @@ ideas that were measured and rejected, is in [SPEC.md](SPEC.md).
 
 ZVX is developed in small, measured, incremental releases
 (v0.2, v0.3, …), each one benchmarked against FFV1 and lossless
-x264rgb before it ships. Current state: **v0.102** — smaller than
+x264rgb before it ships. Current state: **v0.103** — smaller than
 FFV1 on real footage (0.85×), still slower; closing the speed
-gap is the active work. (v0.102 is byte-identical speed
-recovery: audio packed PDEP histograms in Rice
-costing, level-21 encode 0.9874x v0.101 paired
-same-binary (level 20 0.9803x, A/A 0.9977, sizes
-unchanged, decode untouched), video linear-form
-histogram indices + adaptive-trial trims, pan
-encode CPU 0.9886 same-binary (noise slightly
-slower disclosed, host contended); v0.101 was
+gap is the active work. (v0.103 is byte-identical speed
+recovery: audio compile-time-specialised fused-costing
+clones + per-mode encode/cost loop functions,
+level-21 encode 0.9760x v0.102 paired same-binary
+(level 20 0.9856x, A/A 1.0034, sizes unchanged,
+decode untouched), video sampled-gate kind-skip +
+branchless adaptive flag/sign decode, encode CPU t1
+footage 0.9899 / texture 0.9908 same-binary (decode
+noise 1.0118 disclosed, host contended); v0.102 was
+audio packed PDEP histograms in Rice costing,
+level-21 encode 0.9874x, video linear-form
+histogram indices; v0.101 was
 audio shared context states in fused costing
 walks, level-21 encode 0.9148x, video fused-encode
 prefetch distance 48; v0.100 was audio AVX-512

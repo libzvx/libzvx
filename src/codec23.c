@@ -4795,6 +4795,35 @@ sad_prob0_update_enc(uint16_t *__restrict__ slot, int ctx,
     return q;
 }
 
+/* v0.103 speed toggles (env =0 disables, for A/B):
+ * GATEKIND: the sampled transform gate only zeroes and
+ * scans the intra/inter histogram kind the tile actually
+ * samples (single-mode tiles never touch the other kind;
+ * its histograms are all zero and contribute no bits or
+ * distinct symbols to the estimates, so skipping them is
+ * exact). DBL: branchless range update in the adaptive
+ * flag/sign decode steps, as the encode trials have had
+ * since v0.100 (mask form of the same integer update). */
+static inline int zvx_v103_toggle(const char *name,
+                                  int *slot)
+{
+    if (*slot < 0) {
+        const char *e = getenv(name);
+        *slot = !e || e[0] != '0';
+    }
+    return *slot;
+}
+static inline int zvx_v103_gatekind(void)
+{
+    static _Thread_local int v = -1;
+    return zvx_v103_toggle("ZVX_V103_GATEKIND", &v);
+}
+static inline int zvx_v103_dbl(void)
+{
+    static _Thread_local int v = -1;
+    return zvx_v103_toggle("ZVX_V103_DBL", &v);
+}
+
 /* MV-difference zigzag value, stage binarisation shared by
  * both sides. Value-bit contexts start at 17, laid out as
  * stage*8 + bit position from the top. */
@@ -9133,7 +9162,7 @@ static void gate_sample(const uint8_t *rgb, const uint8_t *ref,
  * decision, which aggregates est[] over the frame. */
 static void gate_estimates(const gate_state *gs, uint32_t tw,
                            uint32_t th, int top[2],
-                           double est[ZVX_NDOM])
+                           double est[ZVX_NDOM], int kind_mask)
 {
     double scale = (double)tw * (double)th / (double)gs->sampled;
     int dom, kind, ch;
@@ -9165,6 +9194,8 @@ static void gate_estimates(const gate_state *gs, uint32_t tw,
         double bits = 0.0;
         int distinct = 0;
         for (kind = 0; kind < 2; kind++) {
+            if (!(kind_mask & (1 << kind)))
+                continue;
             for (ch = 0; ch < 3; ch++) {
                 /* Aliased channels (see gate_sample): Gdiff
                  * ch0 = RGB ch1 histogram, Rdiff ch0 = RGB
@@ -9304,6 +9335,7 @@ typedef struct {
     int hist;               /* v0.27: TILE_RESIDUALS HIST */
     double est[ZVX_NDOM];   /* phase A1 gate estimates */
     int gate_top[2];        /* phase A1 gate4 winner/runner-up */
+    int gate_kind_mask;     /* v0.103: kinds sampled */
     int tpolicy;            /* frame policy: 0 gate4, 1 Ylift */
     int uni;                /* v0.41 union histogram layout */
     int edge_variant;       /* v19 tile-edge neighbour rule */
@@ -9542,7 +9574,21 @@ static void tile_phase_a1(void *arg)
                                  job->tx0, job->ty0, job->tw,
                                  job->th);
 
-    memset(&gs, 0, sizeof(gs));
+    {
+        int kind_mask = tile_mode == 1 ? 1
+                        : tile_mode == 2 ? 2 : 3;
+        if (zvx_v103_gatekind() && kind_mask != 3) {
+            int d;
+            gs.sampled = 0;
+            for (d = 0; d < ZVX_NDOM; d++)
+                memset(gs.hist[d][kind_mask - 1], 0,
+                       sizeof(gs.hist[d][0]));
+        } else {
+            memset(&gs, 0, sizeof(gs));
+            kind_mask = 3;
+        }
+        job->gate_kind_mask = kind_mask;
+    }
     gate_sample(job->rgb, job->ref, job->tframe, job->modes,
                 job->mvs,
                 job->w, job->h, job->tx0, job->ty0, job->tw,
@@ -9552,7 +9598,7 @@ static void tile_phase_a1(void *arg)
                 job->w, job->h, job->tx0, job->ty0, job->tw,
                 job->th, 5, 2, 1, 1, &gs, tile_mode);
     gate_estimates(&gs, job->tw, job->th, job->gate_top,
-                   job->est);
+                   job->est, job->gate_kind_mask);
     job->dom = job->gate_top[0];
 }
 
@@ -12944,16 +12990,23 @@ static const int8_t w7_tab[9] = { 0, 1, 2, 3, 4, 4, 5, 5, 6 };
              * per-tile-reset KT model, serial arithmetic chain.        \
              * Renorm if-if: q0 in [1,4095] makes the new range         \
              * >= 4096, so at most two shifts restore >= 2^24. */       \
-            uint32_t bound = (fad_range >> 12) *                        \
-                             fad_prob0(fad, flagctx);                   \
-            if (fad_code >= bound) {                                    \
-                flag = 1;                                               \
-                fad_code -= bound;                                      \
-                fad_range -= bound;                                     \
-            } else {                                                    \
-                flag = 0;                                               \
-                fad_range = bound;                                      \
-            }                                                           \
+            uint32_t bound = (fad_range >> 12) * \
+                             fad_prob0(fad, flagctx); \
+            if (v103_dbl) { \
+                uint32_t m; \
+                flag = fad_code >= bound; \
+                m = (uint32_t)-(int32_t)flag; \
+                fad_code -= bound & m; \
+                fad_range = bound + \
+                            ((fad_range - 2u * bound) & m); \
+            } else if (fad_code >= bound) { \
+                flag = 1; \
+                fad_code -= bound; \
+                fad_range -= bound; \
+            } else { \
+                flag = 0; \
+                fad_range = bound; \
+            } \
             fad_update(fad, flagctx, flag);                             \
             if (fad_range < 0x01000000u) {                              \
                 fad_code = (fad_code << 8) |                            \
@@ -13183,16 +13236,23 @@ static const int8_t w7_tab[9] = { 0, 1, 2, 3, 4, 4, 5, 5, 6 };
                  * per-tile-reset capped-count parent-mixed model,      \
                  * serial arithmetic chain. */                 \
                 int sad_pctx = (signctx * sad_div) >> 16;              \
-                uint32_t bound = (sad_range >> 12) *                   \
-                    sad_prob0(sad, signctx, sad_pctx);                 \
-                if (sad_code >= bound) {                               \
-                    sign = 1;                                          \
-                    sad_code -= bound;                                 \
-                    sad_range -= bound;                                \
-                } else {                                               \
-                    sign = 0;                                          \
-                    sad_range = bound;                                 \
-                }                                                      \
+                uint32_t bound = (sad_range >> 12) * \
+                    sad_prob0(sad, signctx, sad_pctx); \
+                if (v103_dbl) { \
+                    uint32_t m; \
+                    sign = sad_code >= bound; \
+                    m = (uint32_t)-(int32_t)sign; \
+                    sad_code -= bound & m; \
+                    sad_range = bound + \
+                                ((sad_range - 2u * bound) & m); \
+                } else if (sad_code >= bound) { \
+                    sign = 1; \
+                    sad_code -= bound; \
+                    sad_range -= bound; \
+                } else { \
+                    sign = 0; \
+                    sad_range = bound; \
+                } \
                 sad_update(sad, signctx, sad_pctx, sign);               \
                 /* One renorm byte always suffices: q0 is in          \
                  * [32, 4064] (counts <= 62), so the new range is      \
@@ -13362,6 +13422,8 @@ static const int8_t w7_tab[9] = { 0, 1, 2, 3, 4, 4, 5, 5, 6 };
         (void)sad; (void)sad_code; (void)sad_range;                     \
         (void)sad_overrun;                                             \
         fad_state *fad = &fad_tls;                                     \
+        int v103_dbl = zvx_v103_dbl();                                 \
+        (void)v103_dbl;                                                \
         uint32_t fad_code = 0, fad_range = 0xffffffffu;                \
         uint32_t fad_overrun = 0;                                      \
         (void)fad; (void)fad_code; (void)fad_range;                    \

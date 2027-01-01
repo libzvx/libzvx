@@ -11,7 +11,7 @@ extern "C" {
 #endif
 
 #define ZVX_VERSION_MAJOR 0
-#define ZVX_VERSION_MINOR 102
+#define ZVX_VERSION_MINOR 103
 #define ZVX_VERSION_PATCH 0
 
 /* Magic bytes at the start of every .zvx file: "ZVX1" */
@@ -95,24 +95,30 @@ typedef struct {
 typedef struct zvx_encoder zvx_encoder;
 typedef struct zvx_decoder zvx_decoder;
 
-/* Library version as "0.102.0". */
+/* Library version as "0.103.0". */
 const char *zvx_version_string(void);
 
-/* --- Encoder (v0.102: speed recovery only, bitstream
- * unchanged, byte-identical to v0.101 -- containers
+/* --- Encoder (v0.103: speed recovery only, bitstream
+ * unchanged, byte-identical to v0.102 -- containers
  * stay v45 with audio (payload v19 unchanged),
  * v32/v3 video-only; bench sizes unchanged, footage
  * 24,831,859 bytes, 29.94% of raw, 0.85x FFV1; audio
  * suite level 21 5,629,524 bytes unchanged). Audio:
- * packed PDEP histograms in Rice costing (BMI2-gated,
- * v0.101 fallback); level-21 encode 0.9874x v0.101
- * total paired same-binary toggle (per-signal
- * 0.9776-0.9993, level 20 0.9803x, A/A 0.9977),
+ * compile-time-specialised fused-costing clones +
+ * per-mode encode/cost loop functions; level-21
+ * encode 0.9760x v0.102 paired same-binary (level 20
+ * 0.9856x, A/A 1.0034, speech16 noise disclosed),
  * byte-identical at all levels 0-21, decode
- * untouched. Video: linear-form nonzero-symbol
- * histogram indices + adaptive-trial trims,
- * byte-identical; pan encode CPU 0.9886 same-binary,
- * noise slightly slower disclosed; decode untouched.
+ * untouched. Video: sampled-gate kind-skip +
+ * branchless adaptive flag/sign decode, byte-
+ * identical; encode CPU t1 footage 0.9899, texture
+ * 0.9908, pan 0.9971, ball 0.9844, noise 0.9807
+ * same-binary; decode texture ~0.93 implied,
+ * footage ~0.99, noise 1.0118 disclosed.
+ * v0.102: speed recovery only, bitstream unchanged,
+ * byte-identical to v0.101 -- audio packed PDEP
+ * histograms in Rice costing, level-21 encode
+ * 0.9874x; video linear-form histogram indices.
  * v0.101: speed recovery only, bitstream unchanged,
  * byte-identical to v0.100 -- audio shared context
  * states in fused costing walks, level-21 encode
@@ -778,7 +784,7 @@ int zvx_encode_keyframe(zvx_encoder *enc, const zvx_frame *frame,
 zvx_decoder *zvx_decoder_create(void);
 void zvx_decoder_destroy(zvx_decoder *dec);
 /* Container version of the files this decoder reads: 45
- * (v0.88-v0.102 with audio; v25 payload codec for 8-bit RGB,
+ * (v0.88-v0.103 with audio; v25 payload codec for 8-bit RGB,
  * v3 payload codec for HDR/alpha -- set the stream's video
  * info with zvx_decoder_set_video_info so HDR/alpha v45
  * payloads dispatch to the v3 codec, or set version 3),
