@@ -1103,7 +1103,7 @@ lpc_sums_avx2(const int32_t *xb, size_t bn,
     for (; i < bn; i++) {
         double acc = 0;
         for (j = 0; j < order; j++)
-            acc += (double)coef[j] * (double)xb[i - (size_t)j];
+            acc += (double)coef[j] * (double)xb[(ptrdiff_t)i - j];
         sums[i] = acc;
     }
 }
@@ -1428,6 +1428,15 @@ lpc_hist_avx2_prune(const int32_t *x, size_t n, int order, int nv,
         pruned_out[v] = dead[v];
 }
 
+static int v104_histnv3(void)
+{
+    static _Thread_local int tog = -1;
+    if (tog < 0) {
+        const char *e = getenv("ZVX_V104_HISTNV3");
+        tog = !(e != NULL && e[0] == '0');
+    }
+    return tog;
+}
 static __attribute__((target("avx2,fma,bmi2"))) void
 lpc_hist_avx2_prune_hp(const int32_t *x, size_t n, int order,
                        int nv,
@@ -1465,6 +1474,34 @@ lpc_hist_avx2_prune_hp(const int32_t *x, size_t n, int order,
                 lpc_sums_block(x + (size_t)order + bs - 1, bn,
                                coef[v], order, sums[v]);
             }
+            if (nv == 3 && alive == 3 && v104_histnv3()) {
+                /* Unrolled three-variant form (v0.104,
+                 * encode speed only): identical residuals,
+                 * histogram adds and excess sums as the
+                 * generic loop below when no variant is
+                 * dead (dead only changes at block
+                 * boundaries, so the check is exact for
+                 * the whole block). ZVX_V104_HISTNV3=0
+                 * disables it (A/B toggle). */
+                for (i = 0; i < bn; i++) {
+                    int64_t xv = x[(size_t)order + bs + i];
+                    uint64_t zz0 = zigzag64(
+                        xv - floor_shift((int64_t)sums[0][i],
+                                         shift[0]));
+                    uint64_t zz1 = zigzag64(
+                        xv - floor_shift((int64_t)sums[1][i],
+                                         shift[1]));
+                    uint64_t zz2 = zigzag64(
+                        xv - floor_shift((int64_t)sums[2][i],
+                                         shift[2]));
+                    histpack_add(&hp[0], zz0);
+                    excess[0] += (uint64_t)bitlen64(zz0);
+                    histpack_add(&hp[1], zz1);
+                    excess[1] += (uint64_t)bitlen64(zz1);
+                    histpack_add(&hp[2], zz2);
+                    excess[2] += (uint64_t)bitlen64(zz2);
+                }
+            } else
             for (i = 0; i < bn; i++) {
                 int64_t xv = x[(size_t)order + bs + i];
                 for (v = 0; v < nv; v++) {
@@ -9443,6 +9480,76 @@ cand_proxy_lim_avx2(const int32_t *x, size_t n,
     score += overhead;
     return score;
 }
+/* AVX-512 form of cand_proxy_lim_avx2 (v0.104, encode
+ * speed only): eight doubles per FMA instead of four.
+ * The sampled prediction sum is an exact integer in
+ * double (see cand_proxy_lim_avx2), so the wider
+ * accumulation order gives the identical sum, residual,
+ * score and limit-abort point. Runtime-gated on
+ * AVX-512F+DQ+FMA (audio_cpu_avx512dq); other CPUs run
+ * the AVX2 form. ZVX_V104_CANDPROXY512=0 disables it
+ * (A/B toggle). */
+static __attribute__((target("avx512f,fma"))) double
+cand_proxy_lim_avx512(const int32_t *x, size_t n,
+                      const adapt_cand *cd, int depth,
+                      double limit)
+{
+    size_t step = n > 8192 ? 8 : 4;
+    size_t t;
+    double score = 0;
+    double overhead = (2.0 * cd->order + 4 +
+                       (double)cd->order * depth / 8.0) *
+                      8.0 / (double)step;
+    double rcd[AUDIO_MAX_ORDER4];
+    int since_check = 0, k;
+    for (k = 0; k < cd->order; k++)
+        rcd[k] = (double)cd->coef[cd->order - 1 - k];
+    for (t = (size_t)cd->order; t < n; t += step) {
+        const int32_t *xp = x + t - (size_t)cd->order;
+        __m512d acc = _mm512_setzero_pd();
+        double sum;
+        int64_t r;
+        uint64_t m;
+        for (k = 0; k + 8 <= cd->order; k += 8)
+            acc = _mm512_fmadd_pd(
+                _mm512_loadu_pd(rcd + k),
+                _mm512_cvtepi32_pd(_mm256_loadu_si256(
+                    (const __m256i *)(xp + k))),
+                acc);
+        {
+            __m256d lo = _mm512_castpd512_pd256(acc);
+            __m256d hi = _mm512_extractf64x4_pd(acc, 1);
+            __m256d pair = _mm256_add_pd(lo, hi);
+            __m128d plo = _mm256_castpd256_pd128(pair);
+            __m128d phi = _mm256_extractf128_pd(pair, 1);
+            __m128d ps = _mm_add_pd(plo, phi);
+            sum = _mm_cvtsd_f64(ps) +
+                  _mm_cvtsd_f64(_mm_shuffle_pd(ps, ps, 1));
+        }
+        for (; k < cd->order; k++)
+            sum += rcd[k] * (double)xp[k];
+        r = (int64_t)x[t] -
+            floor_shift((int64_t)sum +
+                            (cd->shift > 0
+                                 ? (1ll << (cd->shift - 1))
+                                 : 0),
+                        cd->shift);
+        m = r > 0 ? (uint64_t)r : (uint64_t)(-r);
+        if (m) {
+            int bl = bitlen64(m);
+            score += bl + (double)(m >> (bl > 3 ? bl - 3 : 0)) / 8.0;
+        } else {
+            score += 0.5;
+        }
+        if (++since_check == 64) {
+            since_check = 0;
+            if (score + overhead > limit)
+                return limit + 1.0;
+        }
+    }
+    score += overhead;
+    return score;
+}
 #endif
 
 static double cand_proxy_lim(const int32_t *x, size_t n,
@@ -9457,8 +9564,18 @@ static double cand_proxy_lim(const int32_t *x, size_t n,
             const char *e = getenv("ZVX_V097_CANDPROXY");
             tog = !(e != NULL && e[0] == '0');
         }
-        if (tog)
+        if (tog) {
+            static _Thread_local int tog512 = -1;
+            if (tog512 < 0) {
+                const char *e =
+                    getenv("ZVX_V104_CANDPROXY512");
+                tog512 = !(e != NULL && e[0] == '0');
+            }
+            if (tog512 && audio_cpu_avx512dq())
+                return cand_proxy_lim_avx512(x, n, cd, depth,
+                                             limit);
             return cand_proxy_lim_avx2(x, n, cd, depth, limit);
+        }
     }
 #endif
     size_t step = n > 8192 ? 8 : 4;
@@ -9803,6 +9920,22 @@ static uint64_t wa_proxy_scan_scalar(const int32_t *base,
 }
 
 #if AUDIO_HAVE_AVX2_RT
+/* AVX-512 forms of the weighted-coupling proxy scans
+ * below (v0.104, encode speed only): sixteen int32
+ * lanes instead of eight, identical integer terms, so
+ * proxy values, abort lower bounds and tap selection
+ * are unchanged. Runtime-gated on AVX-512F; other CPUs
+ * run the AVX2 forms. ZVX_V104_WAPROXY512=0 disables
+ * them (A/B toggle). */
+static int v104_waproxy512(void)
+{
+    static _Thread_local int tog = -1;
+    if (tog < 0) {
+        const char *e = getenv("ZVX_V104_WAPROXY512");
+        tog = !(e != NULL && e[0] == '0');
+    }
+    return tog;
+}
 /* AVX2 form of the scan above: identical integer terms.
  * bitlen(m) for m >= 1 comes from the float exponent
  * (bl = exponent - 126); conversion rounding can push
@@ -9899,6 +10032,97 @@ wa_proxy_scan_avx2(const int32_t *base, const int32_t *doth,
     }
     return proxy;
 }
+
+static __attribute__((target("avx512f"))) uint64_t
+wa_proxy_scan_avx512(const int32_t *base, const int32_t *doth,
+                     size_t n, int a, int gshift, uint64_t best,
+                     int besta, int *aborted, uint64_t *lb_out)
+{
+    int a1 = a >= 0 ? a >> gshift
+                    : -((-a + (1 << gshift) - 1) >> gshift);
+    int a0 = a - a1 * (1 << gshift);
+    const __m512i va0 = _mm512_set1_epi32(a0);
+    const __m512i va1 = _mm512_set1_epi32(a1);
+    const __m512i vzero = _mm512_setzero_si512();
+    const __m512i vone = _mm512_set1_epi32(1);
+    const __m512i vthree = _mm512_set1_epi32(3);
+    const __m512i vfour = _mm512_set1_epi32(4);
+    uint64_t proxy = 0;
+    size_t i = 1;
+    *aborted = 0;
+    while (i < n) {
+        size_t end = i + 256 < n ? i + 256 : n;
+        __m512i sum = vzero;
+        size_t j = i;
+        for (; j + 16 <= end; j += 16) {
+            __m512i b = _mm512_loadu_si512(base + j);
+            __m512i bp = _mm512_loadu_si512(base + j - 1);
+            __m512i d = _mm512_loadu_si512(doth + j);
+            __m512i t = _mm512_add_epi32(
+                _mm512_mullo_epi32(va1, b),
+                gshift == 5
+                    ? _mm512_srai_epi32(
+                          _mm512_mullo_epi32(va0, b), 5)
+                    : _mm512_srai_epi32(
+                          _mm512_mullo_epi32(va0, b), 7));
+            __m512i tp = _mm512_add_epi32(
+                _mm512_mullo_epi32(va1, bp),
+                gshift == 5
+                    ? _mm512_srai_epi32(
+                          _mm512_mullo_epi32(va0, bp), 5)
+                    : _mm512_srai_epi32(
+                          _mm512_mullo_epi32(va0, bp), 7));
+            __m512i r = _mm512_sub_epi32(
+                d, _mm512_sub_epi32(t, tp));
+            __m512i m = _mm512_abs_epi32(r);
+            __m512i e = _mm512_and_si512(
+                _mm512_srli_epi32(
+                    _mm512_castps_si512(
+                        _mm512_cvtepi32_ps(m)),
+                    23),
+                _mm512_set1_epi32(255));
+            __m512i bl = _mm512_sub_epi32(
+                e, _mm512_set1_epi32(126));
+            __m512i pow2 = _mm512_sllv_epi32(
+                vone, _mm512_sub_epi32(bl, vone));
+            bl = _mm512_mask_sub_epi32(
+                bl, _mm512_cmpgt_epi32_mask(pow2, m), bl,
+                vone);
+            __m512i sh = _mm512_max_epi32(
+                _mm512_sub_epi32(bl, vthree), vzero);
+            __m512i term = _mm512_add_epi32(
+                _mm512_slli_epi32(bl, 3),
+                _mm512_srlv_epi32(m, sh));
+            term = _mm512_mask_blend_epi32(
+                _mm512_cmpeq_epi32_mask(m, vzero), term,
+                vfour);
+            sum = _mm512_add_epi32(sum, term);
+        }
+        {
+            /* aligned: GCC ASan stack frames fault on
+             * unaligned 64-byte stores to plain arrays */
+            __attribute__((aligned(64))) int32_t lanes[16];
+            int k;
+            _mm512_store_si512(lanes, sum);
+            for (k = 0; k < 16; k++)
+                proxy += (uint32_t)lanes[k];
+        }
+        if (j < end)
+            proxy += wa_proxy_block_scalar(base, doth, j, end,
+                                           a1, a0, gshift);
+        i = end;
+        if (i < n && best != (uint64_t)-1) {
+            uint64_t floor_sum = proxy + 4 * (uint64_t)(n - i);
+            if (a > besta ? floor_sum >= best
+                          : floor_sum > best) {
+                *aborted = 1;
+                *lb_out = floor_sum;
+                return proxy;
+            }
+        }
+    }
+    return proxy;
+}
 #endif
 
 static uint64_t wa_proxy_scan(const int32_t *base,
@@ -9908,6 +10132,10 @@ static uint64_t wa_proxy_scan(const int32_t *base,
                               uint64_t *lb_out)
 {
 #if AUDIO_HAVE_AVX2_RT
+    if (n >= 64 && v104_waproxy512() && audio_cpu_avx512f())
+        return wa_proxy_scan_avx512(base, doth, n, a, gshift,
+                                    best, besta, aborted,
+                                    lb_out);
     if (n >= 64 && audio_cpu_avx2_fma())
         return wa_proxy_scan_avx2(base, doth, n, a, gshift,
                                   best, besta, aborted,
@@ -10071,6 +10299,107 @@ wa_fir_proxy_avx2(const int32_t *base, const int32_t *doth,
     }
     return proxy;
 }
+
+static __attribute__((target("avx512f"))) uint64_t
+wa_fir_proxy_avx512(const int32_t *base, const int32_t *doth,
+                    size_t n, int a, int b, int c,
+                    uint64_t best)
+{
+    const __m512i va = _mm512_set1_epi32(a);
+    const __m512i vb = _mm512_set1_epi32(b);
+    const __m512i vc = _mm512_set1_epi32(c);
+    const __m512i vzero = _mm512_setzero_si512();
+    const __m512i vone = _mm512_set1_epi32(1);
+    const __m512i vthree = _mm512_set1_epi32(3);
+    const __m512i vfour = _mm512_set1_epi32(4);
+    uint64_t proxy = 0;
+    size_t start = 1;
+    int32_t tprev = (a * base[0] +
+                     c * (n > 1 ? base[1] : 0)) >>
+                    7;
+    while (start < n) {
+        size_t end = start + 256 < n ? start + 256 : n;
+        size_t j = start;
+        __m512i sum = vzero;
+        while (j < end && j < 2)
+            proxy += wa_fir_term(base, doth, n, j++, a, b, c,
+                                 &tprev);
+        for (; j + 16 <= end && j + 17 <= n; j += 16) {
+            __m512i b1 = _mm512_loadu_si512(base + j);
+            __m512i b0 = _mm512_loadu_si512(base + j - 1);
+            __m512i bm = _mm512_loadu_si512(base + j - 2);
+            __m512i b2 = _mm512_loadu_si512(base + j + 1);
+            __m512i d = _mm512_loadu_si512(doth + j);
+            __m512i t = _mm512_srai_epi32(
+                _mm512_add_epi32(
+                    _mm512_add_epi32(
+                        _mm512_mullo_epi32(va, b1),
+                        _mm512_mullo_epi32(vb, b0)),
+                    _mm512_mullo_epi32(vc, b2)),
+                7);
+            __m512i tp = _mm512_srai_epi32(
+                _mm512_add_epi32(
+                    _mm512_add_epi32(
+                        _mm512_mullo_epi32(va, b0),
+                        _mm512_mullo_epi32(vb, bm)),
+                    _mm512_mullo_epi32(vc, b1)),
+                7);
+            __m512i r = _mm512_sub_epi32(
+                d, _mm512_sub_epi32(t, tp));
+            __m512i m = _mm512_abs_epi32(r);
+            __m512i e = _mm512_and_si512(
+                _mm512_srli_epi32(
+                    _mm512_castps_si512(
+                        _mm512_cvtepi32_ps(m)),
+                    23),
+                _mm512_set1_epi32(255));
+            __m512i bl = _mm512_sub_epi32(
+                e, _mm512_set1_epi32(126));
+            __m512i pow2 = _mm512_sllv_epi32(
+                vone, _mm512_sub_epi32(bl, vone));
+            bl = _mm512_mask_sub_epi32(
+                bl, _mm512_cmpgt_epi32_mask(pow2, m), bl,
+                vone);
+            __m512i sh = _mm512_max_epi32(
+                _mm512_sub_epi32(bl, vthree), vzero);
+            __m512i term = _mm512_add_epi32(
+                _mm512_slli_epi32(bl, 3),
+                _mm512_srlv_epi32(m, sh));
+            term = _mm512_mask_blend_epi32(
+                _mm512_cmpeq_epi32_mask(m, vzero), term,
+                vfour);
+            sum = _mm512_add_epi32(sum, term);
+        }
+        {
+            /* aligned: GCC ASan stack frames fault on
+             * unaligned 64-byte stores to plain arrays */
+            __attribute__((aligned(64))) int32_t lanes[16];
+            int k;
+            _mm512_store_si512(lanes, sum);
+            for (k = 0; k < 16; k++)
+                proxy += (uint32_t)lanes[k];
+        }
+        if (j > start && j < end) {
+            tprev = (a * base[j - 1] + b * base[j - 2] +
+                     c * base[j]) >>
+                    7;
+        }
+        while (j < end)
+            proxy += wa_fir_term(base, doth, n, j++, a, b, c,
+                                 &tprev);
+        if (end < n) {
+            tprev = (a * base[end - 1] +
+                     b * (end >= 2 ? base[end - 2] : 0) +
+                     c * base[end]) >>
+                    7;
+        }
+        if (end < n &&
+            proxy + 4 * (uint64_t)(n - end) >= best)
+            return proxy + 4 * (uint64_t)(n - end);
+        start = end;
+    }
+    return proxy;
+}
 #endif
 
 static uint64_t wa_fir_proxy(const int32_t *base,
@@ -10084,6 +10413,10 @@ static uint64_t wa_fir_proxy(const int32_t *base,
             (c < 0 ? -c : c) <=
         tap_limit) {
 #if AUDIO_HAVE_AVX2_RT
+        if (n >= 64 && v104_waproxy512() &&
+            audio_cpu_avx512f())
+            return wa_fir_proxy_avx512(base, doth, n, a, b, c,
+                                       best);
         if (n >= 64 && audio_cpu_avx2_fma())
             return wa_fir_proxy_avx2(base, doth, n, a, b, c,
                                      best);

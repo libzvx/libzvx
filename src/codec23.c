@@ -20846,12 +20846,29 @@ size_t zvx_codec23_encode_frame_hint(const uint8_t *rgb,
             int nctx = scheme ? ZVX_NCTX234 : ZVX_NCTX60;
             if (!present[dom])
                 continue;
-            freq_used[dom] =
-                (scheme ? freq[dom] : freq60[dom]) +
-                (size_t)(old_quant * 4 + old_eg + 2) *
-                    (size_t)(scheme ? ZVX_NCTX234
-                                    : ZVX_NCTX60) *
-                    dom_nsyms(dom);
+            /* v0.104: guard the offset against a NULL base
+             * (want == 1 allocates neither freq nor freq60;
+             * forming NULL + offset was UB -- UBSan report
+             * from the v0.103 review -- even though the
+             * pointer is never dereferenced on that path:
+             * pack_dom_job skips want == 1 and the table
+             * writers read freq_used only for the old mode,
+             * which want == 1 excludes). Same pointer value
+             * whenever the base exists; NULL otherwise. */
+            {
+                uint16_t *fbase =
+                    scheme ? freq[dom] : freq60[dom];
+                freq_used[dom] =
+                    fbase == NULL
+                        ? NULL
+                        : fbase +
+                              (size_t)(old_quant * 4 +
+                                       old_eg + 2) *
+                                  (size_t)(scheme
+                                               ? ZVX_NCTX234
+                                               : ZVX_NCTX60) *
+                                  dom_nsyms(dom);
+            }
             if (cjobs[0].present_ok && want != 1) {
                 /* Empty old rows were never costed; zero
                  * their stale frequencies (assembly). */
