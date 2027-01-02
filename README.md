@@ -11,7 +11,7 @@ decodes faster.
 
 | | |
 |---|---|
-| **Version** | v0.104 (container v45 with audio; v32/v3 video-only) |
+| **Version** | v0.105 (container v45 with audio; v32/v3 video-only) |
 | **Extension / magic** | `.zvx` / `ZVX1` |
 | **Implementation** | C11, no dependencies |
 | **License** | MIT |
@@ -255,6 +255,26 @@ ERR_BUFFER. Intra residuals are now wrapped modulo the
 alphabet size and unwrapped on decode (a no-op for every
 previously valid pixel, so bench output is unchanged);
 a correlated-noise regression test covers it.
+v0.105 is speed recovery only, bitstream unchanged, every
+output byte-identical to v0.104 (containers stay v45 with
+audio, v32/v3 video-only, payload v19 unchanged; bench sizes
+unchanged, footage 24,831,859 bytes, 29.94% of raw, 0.85x
+FFV1; audio suite level 21 5,629,524 bytes, level 20
+5,640,656 bytes, unchanged). Audio: single-add shared
+accumulators in the fused-costing walks (the shared
+ideal-length term is added once, the second accumulator
+materialised only where read) plus an AVX-512 residual
+zigzag in the histogram prune (runtime-gated on
+AVX-512F+DQ, other CPUs run the v0.104 scalar form);
+level-21 encode 0.9821x v0.104 total paired same-binary
+toggle over 4 rounds (per-signal 0.9002-0.9928, rock
+1.0146 disclosed; A/A 0.9960 on a contended host; level
+20 0.9799x over 2 rounds, piano24 1.0099 disclosed),
+byte-identical at all levels 0-21, decode untouched.
+Video: no speed change shipped -- a phase-split mag
+union (texture/footage encode CPU 1.0435/1.0488) and
+mag/sign histogram dimension reorders (mixed, within
+noise) were measured and rejected.
 v0.104 is speed recovery only, bitstream unchanged, every
 output byte-identical to v0.103 (containers stay v45 with
 audio, v32/v3 video-only, payload v19 unchanged; bench sizes
@@ -2025,9 +2045,15 @@ ideas that were measured and rejected, is in [SPEC.md](SPEC.md).
 
 ZVX is developed in small, measured, incremental releases
 (v0.2, v0.3, …), each one benchmarked against FFV1 and lossless
-x264rgb before it ships. Current state: **v0.104** — smaller than
+x264rgb before it ships. Current state: **v0.105** — smaller than
 FFV1 on real footage (0.85×), still slower; closing the speed
-gap is the active work. (v0.104 is byte-identical speed
+gap is the active work. (v0.105 is byte-identical speed
+recovery: audio single-add shared accumulators +
+AVX-512 residual zigzag, level-21 encode 0.9821x
+v0.104 paired same-binary (level 20 0.9799x, A/A
+0.9960, sizes unchanged, decode untouched), video no
+speed change (mag histogram layout candidates
+measured/rejected); v0.104 was byte-identical speed
 recovery: audio AVX-512 candidate/weighted proxy scans
 + unrolled histogram prune, level-21 encode 0.9825x
 v0.103 paired same-binary (level 20 0.9765x, A/A

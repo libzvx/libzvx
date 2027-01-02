@@ -417,6 +417,32 @@ static int v101_ctxshare(void)
     }
     return tog;
 }
+/* Single-add shared accumulators in fused costing
+ * (v0.105, encode speed only): in a ctxsh pair walk the
+ * shared ideal-length term was added to both mode
+ * accumulators (two 64-bit adds and two live branches
+ * per coded bit). The walk now adds it once to the low
+ * mode's accumulator and keeps diff = accb - acca,
+ * updated only on non-shared bits (where the modes step
+ * separately); accb is materialised as acca + diff at
+ * the 32-residual abort checks and at the end, the only
+ * places it is read. The invariant holds while mode B
+ * is live (a dead mode's accumulator is never read
+ * again); when mode A is dead its accumulator keeps
+ * absorbing the shared terms so the invariant survives.
+ * The quad walk does the same for its 4+7 and 5+6
+ * halves. Every accumulator value at every read is
+ * identical, so intervals and output are byte-identical.
+ * ZVX_V105_ACCDIFF=0 restores the two-add form. */
+static int v105_accdiff(void)
+{
+    static _Thread_local int tog = -1;
+    if (tog < 0) {
+        const char *e = getenv("ZVX_V105_ACCDIFF");
+        tog = !(e != NULL && e[0] == '0');
+    }
+    return tog;
+}
 /* Compile-time-specialised fused costing clones and
  * per-mode encode/cost loop functions (v0.103, encode
  * speed only). The pair/quad/segmented-pair costing
@@ -1437,6 +1463,58 @@ static int v104_histnv3(void)
     }
     return tog;
 }
+/* AVX-512 residual zigzag for the LPC histogram
+ * (v0.105, encode speed only): eight prediction sums
+ * converted, floor-shifted (arithmetic shift is floor
+ * division by 2^shift), subtracted and zigzagged per
+ * vector instead of scalar cvttsd2si/shift/zigzag per
+ * residual. The sums are exact integers in double, so
+ * truncation conversion gives the identical int64 the
+ * scalar cast gives; every zz is identical, hence the
+ * histograms, excess sums and prune decisions are too.
+ * Runtime-gated on AVX-512F+DQ; other CPUs keep the
+ * scalar form. ZVX_V105_ZZ512=0 disables it. */
+static int v105_zz512(void)
+{
+#if AUDIO_HAVE_AVX2_RT
+    static _Thread_local int tog = -1;
+    if (tog < 0) {
+        const char *e = getenv("ZVX_V105_ZZ512");
+        tog = !(e != NULL && e[0] == '0') &&
+              __builtin_cpu_supports("avx512f") &&
+              __builtin_cpu_supports("avx512dq");
+    }
+    return tog;
+#else
+    return 0;
+#endif
+}
+#if AUDIO_HAVE_AVX2_RT
+static __attribute__((target("avx512f,avx512dq"))) void
+lpc_zz_block_avx512(const int32_t *xp, const double *sums,
+                    int shift, size_t bn, uint64_t *zz)
+{
+    size_t i = 0;
+    __m512i sh = _mm512_set1_epi64(shift);
+    for (; i + 8 <= bn; i += 8) {
+        __m512i si = _mm512_cvttpd_epi64(
+            _mm512_loadu_pd(sums + i));
+        __m512i xv = _mm512_cvtepi32_epi64(
+            _mm256_loadu_si256(
+                (const __m256i *)(xp + i)));
+        __m512i r = _mm512_sub_epi64(
+            xv, _mm512_srav_epi64(si, sh));
+        _mm512_storeu_si512(
+            zz + i,
+            _mm512_xor_si512(_mm512_slli_epi64(r, 1),
+                             _mm512_srai_epi64(r, 63)));
+    }
+    for (; i < bn; i++)
+        zz[i] = zigzag64((int64_t)xp[i] -
+                         floor_shift((int64_t)sums[i],
+                                     shift));
+}
+#endif
 static __attribute__((target("avx2,fma,bmi2"))) void
 lpc_hist_avx2_prune_hp(const int32_t *x, size_t n, int order,
                        int nv,
@@ -1474,7 +1552,26 @@ lpc_hist_avx2_prune_hp(const int32_t *x, size_t n, int order,
                 lpc_sums_block(x + (size_t)order + bs - 1, bn,
                                coef[v], order, sums[v]);
             }
-            if (nv == 3 && alive == 3 && v104_histnv3()) {
+            if (nv == 3 && alive == 3 && v105_zz512()) {
+                __attribute__((aligned(64)))
+                uint64_t zzbuf[3][256];
+                const int32_t *xp =
+                    x + (size_t)order + bs;
+                lpc_zz_block_avx512(xp, sums[0], shift[0],
+                                    bn, zzbuf[0]);
+                lpc_zz_block_avx512(xp, sums[1], shift[1],
+                                    bn, zzbuf[1]);
+                lpc_zz_block_avx512(xp, sums[2], shift[2],
+                                    bn, zzbuf[2]);
+                for (i = 0; i < bn; i++) {
+                    histpack_add(&hp[0], zzbuf[0][i]);
+                    excess[0] += (uint64_t)bitlen64(zzbuf[0][i]);
+                    histpack_add(&hp[1], zzbuf[1][i]);
+                    excess[1] += (uint64_t)bitlen64(zzbuf[1][i]);
+                    histpack_add(&hp[2], zzbuf[2][i]);
+                    excess[2] += (uint64_t)bitlen64(zzbuf[2][i]);
+                }
+            } else if (nv == 3 && alive == 3 && v104_histnv3()) {
                 /* Unrolled three-variant form (v0.104,
                  * encode speed only): identical residuals,
                  * histogram adds and excess sums as the
@@ -4835,17 +4932,28 @@ static int cost_channel_adaptive(const int32_t *x, size_t n,
         if (ctxsh) { \
             uint32_t lg_ = cost_bit##MODEA##_np( \
                 &aea, &sta, CTXA, PPA, BUMP, BIT, v098); \
-            if (livea) \
+            if (accdiff) \
                 acca += lg_; \
-            if (liveb) \
-                accb += lg_; \
+            else { \
+                if (livea) \
+                    acca += lg_; \
+                if (liveb) \
+                    accb += lg_; \
+            } \
         } else { \
-            if (livea) \
-                acca += cost_bit##MODEA##_np( \
+            uint32_t lga_ = 0; \
+            if (livea) { \
+                lga_ = cost_bit##MODEA##_np( \
                     &aea, &sta, CTXA, PPA, BUMP, BIT, v098); \
-            if (liveb) \
-                accb += cost_bit##MODEB##_np( \
+                acca += lga_; \
+            } \
+            if (liveb) { \
+                uint32_t lgb_ = cost_bit##MODEB##_np( \
                     &aeb, &stb, CTXB, PPB, BUMP, BIT, v098); \
+                accb += lgb_; \
+                if (accdiff) \
+                    accdiff_v += (int64_t)lgb_ - (int64_t)lga_; \
+            } \
         } \
     } while (0)
 /* Segmented pair (modes 4+7) form of PAIR_COST2. */
@@ -4859,32 +4967,53 @@ static int cost_channel_adaptive(const int32_t *x, size_t n,
             if (live4 || live7) { \
                 uint32_t lg_ = cost_bit4_np( \
                     &ae4, &st4, CTX4, PPLO, BUMP, BIT, v098); \
-                if (live4) \
+                if (accdiff) \
                     acc4 += lg_; \
-                if (live7) \
-                    acc7 += lg_; \
+                else { \
+                    if (live4) \
+                        acc4 += lg_; \
+                    if (live7) \
+                        acc7 += lg_; \
+                } \
             } \
             if (live5 || live6) { \
                 uint32_t lg_ = cost_bit5_np( \
                     &ae5, &st5, CTX5, PPLO, BUMP, BIT, v098); \
-                if (live5) \
+                if (accdiff) \
                     acc5 += lg_; \
-                if (live6) \
-                    acc6 += lg_; \
+                else { \
+                    if (live5) \
+                        acc5 += lg_; \
+                    if (live6) \
+                        acc6 += lg_; \
+                } \
             } \
         } else { \
-            if (live4) \
-                acc4 += cost_bit4_np(&ae4, &st4, CTX4, PPLO, \
-                                     BUMP, BIT, v098); \
-            if (live5) \
-                acc5 += cost_bit5_np(&ae5, &st5, CTX5, PPLO, \
-                                     BUMP, BIT, v098); \
-            if (live7) \
-                acc7 += cost_bit7_np(&ae7, &st7, CTX7, PPHI, \
-                                     BUMP, BIT, v098); \
-            if (live6) \
-                acc6 += cost_bit6_np(&ae6, &st6, CTX6, PPHI, \
-                                     BUMP, BIT, v098); \
+            uint32_t lg4_ = 0, lg5_ = 0; \
+            if (live4) { \
+                lg4_ = cost_bit4_np(&ae4, &st4, CTX4, PPLO, \
+                                    BUMP, BIT, v098); \
+                acc4 += lg4_; \
+            } \
+            if (live5) { \
+                lg5_ = cost_bit5_np(&ae5, &st5, CTX5, PPLO, \
+                                    BUMP, BIT, v098); \
+                acc5 += lg5_; \
+            } \
+            if (live7) { \
+                uint32_t lg7_ = cost_bit7_np( \
+                    &ae7, &st7, CTX7, PPHI, BUMP, BIT, v098); \
+                acc7 += lg7_; \
+                if (accdiff) \
+                    accdiff74 += (int64_t)lg7_ - (int64_t)lg4_; \
+            } \
+            if (live6) { \
+                uint32_t lg6_ = cost_bit6_np( \
+                    &ae6, &st6, CTX6, PPHI, BUMP, BIT, v098); \
+                acc6 += lg6_; \
+                if (accdiff) \
+                    accdiff65 += (int64_t)lg6_ - (int64_t)lg5_; \
+            } \
         } \
     } while (0)
 #define PAIR_FLAG_CTX(MODE, PC, PC2)                              \
@@ -4937,7 +5066,9 @@ static int NAME(const int32_t *x, size_t n, int depth,            \
     int64_t rbuf[256];                                            \
     int share = SHAREMODE ? 1 : v096_parshare();                  \
     int v098 = V098;                                    \
-    uint64_t acca = 0, accb = 0, pend = 0;            \
+    uint64_t acca = 0, accb = 0, pend = 0; \
+    int64_t accdiff_v = 0; \
+    int accdiff = SHAREMODE == 1 && v105_accdiff();            \
     int share_fs = SHAREMODE == 2 ? 1                             \
                    : SHAREMODE == 1 ? 0                           \
                                     : share && MODEA == 4 &&      \
@@ -5197,7 +5328,8 @@ static int NAME(const int32_t *x, size_t n, int depth,            \
                     accb = aeb.acc;                               \
                     pend = aea.pending > aeb.pending              \
                                ? aea.pending : aeb.pending;       \
-                }                                                 \
+                } else if (accdiff) \
+                    accb = acca + (uint64_t)accdiff_v; \
                 if (livea) {                                      \
                     uint64_t acc_lo =                             \
                         acca > pend           \
@@ -5265,7 +5397,8 @@ static int NAME(const int32_t *x, size_t n, int depth,            \
         accb = aeb.acc;                                           \
         pend = aea.pending > aeb.pending ? aea.pending             \
                                           : aeb.pending;          \
-    }                                                             \
+    } else if (accdiff) \
+        accb = acca + (uint64_t)accdiff_v; \
     if (livea) {                                                  \
         uint64_t acc_lo = acca > pend          \
                               ? acca - pend : 0;         \
@@ -5488,6 +5621,8 @@ static int NAME(const int32_t *x, size_t n, int depth, \
                     : share7 && V098 && v101_ctxshare(); \
     int v098 = V098; \
     uint64_t acc4 = 0, acc5 = 0, acc7 = 0, acc6 = 0; \
+    int64_t accdiff74 = 0, accdiff65 = 0; \
+    int accdiff = SHAREMODE == 1 && v105_accdiff(); \
     uint64_t pend = 0; \
     uint32_t par_lo[32], par_hi[48], par_cl[82]; \
     if ((size_t)ch->order > n) { \
@@ -5766,6 +5901,9 @@ static int NAME(const int32_t *x, size_t n, int depth, \
                     if (ae5.pending > pend) pend = ae5.pending; \
                     if (ae7.pending > pend) pend = ae7.pending; \
                     if (ae6.pending > pend) pend = ae6.pending; \
+                } else if (accdiff) { \
+                    acc7 = acc4 + (uint64_t)accdiff74; \
+                    acc6 = acc5 + (uint64_t)accdiff65; \
                 } \
                 QUAD_ABORT(live4, acc4, pend, w_max4, lo4, hi4, dlo4, \
                            dhi4, rc4) \
@@ -5801,6 +5939,9 @@ static int NAME(const int32_t *x, size_t n, int depth, \
         if (ae5.pending > pend) pend = ae5.pending; \
         if (ae7.pending > pend) pend = ae7.pending; \
         if (ae6.pending > pend) pend = ae6.pending; \
+    } else if (accdiff) { \
+        acc7 = acc4 + (uint64_t)accdiff74; \
+        acc6 = acc5 + (uint64_t)accdiff65; \
     } \
     QUAD_FIN(live4, acc4, pend, w_max4, lo4, hi4, dlo4, dhi4, rc4) \
     QUAD_FIN(live5, acc5, pend, w_max5, lo5, hi5, dlo5, dhi5, rc5) \
@@ -6279,6 +6420,8 @@ static int NAME(const int32_t *x, size_t n, \
                     : share7 && V098 && v101_ctxshare(); \
     int v098 = V098; \
     uint64_t acca = 0, accb = 0, pend = 0; \
+    int64_t accdiff_v = 0; \
+    int accdiff = SHAREMODE == 1 && v105_accdiff(); \
     uint32_t par_cl[82], par_fs[64]; \
     if ((size_t)seg->cand[0].order > n) { \
         *rcb_out = -1; \
@@ -6503,7 +6646,8 @@ static int NAME(const int32_t *x, size_t n, \
                         accb = aeb.acc; \
                         pend = aea.pending > aeb.pending \
                                    ? aea.pending : aeb.pending; \
-                    } \
+                    } else if (accdiff) \
+                        accb = acca + (uint64_t)accdiff_v; \
                     if (livea) { \
                         uint64_t acc_lo = \
                             acca > pend \
@@ -6567,7 +6711,8 @@ static int NAME(const int32_t *x, size_t n, \
         accb = aeb.acc; \
         pend = aea.pending > aeb.pending ? aea.pending \
                                           : aeb.pending; \
-    } \
+    } else if (accdiff) \
+        accb = acca + (uint64_t)accdiff_v; \
     if (livea) { \
         uint64_t acc_lo = acca > pend \
                               ? acca - pend : 0; \

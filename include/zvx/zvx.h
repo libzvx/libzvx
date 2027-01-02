@@ -11,7 +11,7 @@ extern "C" {
 #endif
 
 #define ZVX_VERSION_MAJOR 0
-#define ZVX_VERSION_MINOR 104
+#define ZVX_VERSION_MINOR 105
 #define ZVX_VERSION_PATCH 0
 
 /* Magic bytes at the start of every .zvx file: "ZVX1" */
@@ -95,10 +95,25 @@ typedef struct {
 typedef struct zvx_encoder zvx_encoder;
 typedef struct zvx_decoder zvx_decoder;
 
-/* Library version as "0.104.0". */
+/* Library version as "0.105.0". */
 const char *zvx_version_string(void);
 
-/* --- Encoder (v0.104: speed recovery only, bitstream
+/* --- Encoder (v0.105: speed recovery only, bitstream
+ * unchanged, byte-identical to v0.104 -- containers
+ * stay v45 with audio (payload v19 unchanged),
+ * v32/v3 video-only; bench sizes unchanged, footage
+ * 24,831,859 bytes, 29.94% of raw, 0.85x FFV1; audio
+ * suite level 21 5,629,524 bytes unchanged). Audio:
+ * single-add shared accumulators in the fused-costing
+ * walks + AVX-512 residual zigzag in the histogram
+ * prune (runtime-gated AVX-512F+DQ, scalar fallback);
+ * level-21 encode 0.9821x v0.104 paired same-binary
+ * (level 20 0.9799x, A/A 0.9960, rock 1.0146
+ * disclosed), byte-identical at all levels 0-21,
+ * decode untouched. Video: no speed change shipped
+ * (mag histogram layout changes measured slower/
+ * mixed, rejected).
+ * v0.104: speed recovery only, bitstream
  * unchanged, byte-identical to v0.103 -- containers
  * stay v45 with audio (payload v19 unchanged),
  * v32/v3 video-only; bench sizes unchanged, footage
@@ -789,7 +804,7 @@ int zvx_encode_keyframe(zvx_encoder *enc, const zvx_frame *frame,
 zvx_decoder *zvx_decoder_create(void);
 void zvx_decoder_destroy(zvx_decoder *dec);
 /* Container version of the files this decoder reads: 45
- * (v0.88-v0.104 with audio; v25 payload codec for 8-bit RGB,
+ * (v0.88-v0.105 with audio; v25 payload codec for 8-bit RGB,
  * v3 payload codec for HDR/alpha -- set the stream's video
  * info with zvx_decoder_set_video_info so HDR/alpha v45
  * payloads dispatch to the v3 codec, or set version 3),

@@ -1,4 +1,14 @@
-/* zvx.c - libzvx implementation (v0.104: speed
+/* zvx.c - libzvx implementation (v0.105: speed
+ * recovery, bitstream unchanged, byte-identical to
+ * v0.104 -- audio single-add shared accumulators in
+ * fused-costing walks + AVX-512 residual zigzag
+ * (runtime-gated), level-21 encode 0.9821x v0.104
+ * paired same-binary (level 20 0.9799x, A/A 0.9960,
+ * sizes unchanged, decode untouched); video no
+ * speed change (mag histogram layout candidates
+ * measured slower/mixed, rejected); containers
+ * v45/v32/v3, payload v19.
+ * v0.104: speed
  * recovery, bitstream unchanged, byte-identical to
  * v0.103 -- audio AVX-512 candidate/weighted proxy
  * scans (runtime-gated) + unrolled 3-variant
